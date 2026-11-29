@@ -1,0 +1,74 @@
+# SDP 验收测试配置（入库文件，不含任何密码）。密码一律写 ${VAR:-} 引用，
+# 真值放 .env（复制 .env.example，gitignored）；testkit 启动时把 .env 注入
+# os.environ 后做占位替换。本文件的字段映射与注释即配置的权威说明。
+# default.ssh = SDP 部署节点：默认跑用例的目标，api 域名与 PG 直查都锚定它。
+# 多环境：envs.<名字> 登记其他环境的跳板机（软件发布过去之后上去查进展），
+# 只写要覆盖的段（跳板机=ssh 段）；pytest --testkit-env=<名字> 时深合并进
+# default，api/node 段与 PG 直查仍锚定部署节点。
+
+envs:                               # 其他环境的跳板机登记表（可选；查发布进展用）
+  cloud:
+    ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
+      public_host: ""               # 该环境跳板机公网地址
+      public_port: 30033
+      private_host: ""              # 该环境跳板机私网地址
+      username: "root"
+      password: "${SDP_SSH_CLOUD_PASSWORD:-}"
+
+default:
+  api:                              # hub API 与浏览器访问
+    api_base_url: "https://www.sdpworkflow.com/api/v1"
+    web_base_url: "https://www.sdpworkflow.com"
+    arch_mode: "x86" # x86 / arm / multi-arch
+    timeout: 60.0
+    verify_tls: false
+    user: "admin"
+    password: "${SDP_E2E_PASS:-}"
+    viewer_user: ""                 # 只读访客档（权限对照用例）
+    viewer_password: "${SDP_VIEWER_PASS:-}"
+    normal_username: ""             # 普通用户档（非 admin 权限路径用例）
+    normal_password: "${SDP_NORMAL_PASS:-}"
+    namespace: "sdp-workflow"
+    pg_pod: ""                      # 留空则自动发现 PG pod
+    evidence_dir: "evidence"
+    skip_cleanup_on_failure: false  # 用例失败时跳过资源清理、保留现场
+    log_verbosity: 0                # 日志详细度 0-5：0=WARNING 2=API 摘要 4=完整响应 5=链路追踪
+    wait_timeout: 30.0              # 异步操作统一轮询超时（秒）
+    wait_interval: 1.0              # 异步操作统一轮询间隔（秒）
+    token_refresh_buffer_seconds: 500  # 会话提前刷新缓冲（秒）
+    default_image: ""               # 测试镜像可配（pipeline/task 用例缺省镜像）
+  ssh:                              # SDP 部署节点登录凭据（api 域名与 PG 直查锚定它）
+    public_host: ""                 # 公网地址（优先）
+    public_port: 22
+    private_host: ""                # 私网地址；纯内网环境两个都填私网地址
+    username: "root"
+    password: "${SDP_SSH_PASSWORD:-}"
+    timeout: 10.0
+    wait_command_timeout: 60.0      # 远端命令执行超时（秒）
+    wait_resources_timeout: 120.0   # 资源恢复轮询超时（秒）
+  node:                             # 远端节点工作目录（需要上传的文件都放这里）
+    remote_work: "/root/sdp/"
+version_registry：
+  "26.12.0":
+    hub:
+      type: base
+      version: "26.12.0"
+      packages:
+        main:
+          amd: /root/sdp/26.12.0/hub_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/26.12.0/hub_26.12.0*_arm64*.tar.gz
+    console:
+      type: base
+      version: "26.12.0"
+      packages:
+        main:
+          amd: /root/sdp/26.12.0/console_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/26.12.0/cosnole_26.12.0*_arm64*.tar.gz
+    runner:
+      type: base
+      version: "26.12.0"
+      packages:
+        main:
+          amd: /root/sdp/26.12.0/console_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/26.12.0/console_26.12.0*_arm64*.tar.gz
+

@@ -1,0 +1,77 @@
+name: ci
+
+# L0 验证层 —— 纯检查、零产物、不触发发布。
+# 触发: push main + 任意 PR；文档/设计类改动不排队。
+# 命令: ruff 格式/规则检查 -> pytest 用例收集（conftest/fixture 导入链 + 标记
+#       契约即验证对象；testpaths=TestCase，当前用例陆续生成，空仓不失败）
+#       -> 配置加载冒烟（入库 config.yaml + .env 注入 + envs overlay 链路）。
+# 自包含：单 checkout 本仓即可；testkit 依赖来自公开 GitHub 仓
+#   github.com/rouroumaibing/Pytest（固定 commit pin），无私有凭据需求。
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md', 'assets/**']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md', 'assets/**']
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: lint + collect + config-smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        # pip install -e . 对本仓无意义（packages=[]，不发布包），按清单直装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@234c8e769ed38e08b610227ce0d2c03786d39c72" \
+            "pytest>=7.4" "pytest-playwright>=0.5" "requests>=2.28" \
+            "PyYAML>=6.0" "pydantic>=2.0" "Pillow>=10.0" "hypothesis>=6.100"
+          pip install "ruff>=0.4"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Collect test cases
+        # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证
+        run: pytest --collect-only -q
+
+      - name: Config loading smoke
+        # 配置链路冒烟：入库 config.yaml（密码走 ${VAR:-} 占位） -> 三段模型校验
+        #   -> envs overlay；改动写入临时副本，不弄脏工作区
+        run: |
+          python - <<'EOF'
+          import yaml, pathlib, tempfile
+          doc = yaml.safe_load(pathlib.Path('config.yaml').read_text())
+          doc['envs']['cloud']['ssh']['public_host'] = '203.0.113.10'
+          doc['default']['ssh']['public_host'] = '198.51.100.10'
+          tmp = pathlib.Path(tempfile.mkdtemp()) / 'config.yaml'
+          tmp.write_text(yaml.safe_dump(doc))
+          from testkit import ConfigRegistry
+          from common.config_models import CommonConfig, NodeConfig, SshConfig
+          def load(env):
+              r = ConfigRegistry(tmp, env=env)
+              r.register(['api'], CommonConfig, 'sdp_config')
+              r.register(['ssh'], SshConfig, 'ssh_config')
+              r.register(['node'], NodeConfig, 'node_config')
+              return r.get('sdp_config'), r.get('ssh_config'), r.get('node_config')
+          _, s_env, _ = load('cloud')
+          _, s_def, _ = load('default')
+          assert s_env.public_host == '203.0.113.10', s_env.public_host
+          assert s_def.public_host == '198.51.100.10', s_def.public_host
+          print('config smoke OK: envs overlay 与 default 段解析正常')
+          EOF
