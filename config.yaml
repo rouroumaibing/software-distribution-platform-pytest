@@ -48,7 +48,7 @@ default:
     wait_resources_timeout: 120.0   # 资源恢复轮询超时（秒）
   node:                             # 远端节点工作目录（需要上传的文件都放这里）
     remote_work: "/root/sdp/"
-version_registry：
+version_registry:
   "26.12.0":
     hub:
       type: base
@@ -63,12 +63,12 @@ version_registry：
       packages:
         main:
           amd: /root/sdp/26.12.0/console_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/26.12.0/cosnole_26.12.0*_arm64*.tar.gz
+          arm: /root/sdp/26.12.0/console_26.12.0*_arm64*.tar.gz
     runner:
       type: base
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/26.12.0/console_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/26.12.0/console_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/26.12.0/runner_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/26.12.0/runner_26.12.0*_arm64*.tar.gz
 
