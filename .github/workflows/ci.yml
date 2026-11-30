@@ -47,8 +47,19 @@ jobs:
         run: ruff check .
 
       - name: Collect test cases
-        # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证
-        run: pytest --collect-only -q
+        # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证。
+        # pytest 以 exit 5 表示未收集到用例；当前用例陆续生成，空仓不失败，
+        # 其余非零退出码（导入错误/配置错误等）仍使 CI 失败。
+        run: |
+          set +e
+          output=$(pytest --collect-only -q 2>&1)
+          code=$?
+          printf '%s\n' "$output"
+          if [ "$code" -eq 5 ]; then
+            echo "::notice::No test cases collected yet (exit 5); collect gate skipped"
+            exit 0
+          fi
+          exit "$code"
 
       - name: Config loading smoke
         # 配置链路冒烟：入库 config.yaml（密码走 ${VAR:-} 占位） -> 三段模型校验
