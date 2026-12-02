@@ -66,6 +66,7 @@ pytest ssh -m ssh
 pytest ui
 pytest -m "api or ui"
 pytest ssh --allow-mutate    # 显式允许破坏性部署/清理用例
+pytest ssh --allow-mutate --resume   # 断点续跑：仅跳过已 PASS 且包指纹未变的组合（清理永远全做）
 ```
 
 ## 环境前置
