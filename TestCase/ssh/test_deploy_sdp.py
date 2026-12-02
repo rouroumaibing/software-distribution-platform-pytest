@@ -14,6 +14,7 @@ import shlex
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 from testkit.ssh.executor import SSHExecutor, SSHResult
@@ -76,7 +77,7 @@ def _record_combo_passed(
         + "\n"
     )
 
-# ---------- 安装前清理（真源：env 仓 prod-deplyment/clean-without-harbor.sh 的 T2R+T2U） ----------
+# ---------- 安装前清理（T2R+T2U 清理计划，本用例为部署链清理真源） ----------
 CLEANUP_RELEASES = ("console", "runner", "hub")  # 卸载顺序先应用后数据；hub 最后（连带 keycloak 子 chart）
 CLEANUP_SECRETS = (
     "console-ingress-tls",
@@ -89,7 +90,7 @@ PROTECTED_PVC_NAMES = ("postgres-data",)  # env 仓 postgres.yaml manifest 的 P
 PROTECTED_PVC_PREFIXES = ("data-postgres",)  # helm postgresql chart 的 StatefulSet VCT 数据卷（周边服务不动）
 
 # ---------- 内嵌部署模板（真源：env 仓；用例经 SSH 自包含执行，运行期不回读 env 仓） ----------
-# 真源 = env 仓 prod-deplyment/postgres.yaml；占位符由 deploy_postgresql 渲染。
+# manifest 模板内嵌于下方常量（占位符由 deploy_postgresql 渲染），本用例为部署 manifest 真源。
 # PGDATA 指向挂载点子目录：CCE csi-disk 在挂载点根自动建 lost+found，
 # 直接把 PGDATA 设为挂载根会让 initdb 因目录非空而拒绝启动。
 PG_MANIFEST_TEMPLATE = """\
@@ -342,7 +343,7 @@ spec:
 HARBOR_ENVOY_IMAGE = "quay.io/envoyproxy/envoy:distroless-v1.36.4"
 
 # 节点侧 harbor 镜像拉取可达性（云上多节点）。真源 = env 仓
-# prod-deplyment/harbor-ca-trust.yaml；用例内嵌自包含执行（运行期不回读 env 仓）。
+# 用例内嵌自包含执行（本节即 harbor-ca-trust DaemonSet 真源，运行期无外部文件依赖）。
 # 客户端侧 endpoint 覆盖，不碰 config.toml、不落 CA、不重启 containerd：
 #   ① /etc/hosts 写域名→网关 IP（节点宿主机 DNS 无该记录，NXDOMAIN）；
 #   ② certs.d/<host>/hosts.toml 用 skip_verify=true 跳过自签 CA 校验
@@ -550,7 +551,7 @@ def clean_sdp(
     return evidence
 
 
-# ---------- 证书 secret 重建（真源：env 仓 deploy-without-harbor.sh cert_phase / deploy-local.sh 接线） ----------
+# ---------- 证书 secret 重建（真源：env 仓 local-kind-dev/deploy-local.sh 接线） ----------
 CERTS_DIR = "/root/sdp/certs"
 # (secret 名, 类型, ((secret key, 证书文件名), ...))；key 命名是 chart volume 挂载契约，禁改
 CERT_SECRET_PLAN: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
@@ -770,7 +771,7 @@ def deploy_postgresql(
     timeout: float,
     wait_timeout: float,
 ) -> DeployEvidence:
-    """Deploy the in-cluster postgres (真源 = env 仓 prod-deplyment/postgres.yaml).
+    """Deploy the in-cluster postgres（manifest 模板内嵌于本模块，本用例为部署真源）.
 
     Rollout readiness is proven by polling (``kubectl rollout status``'s 180s
     wait does not fit the per-command SSH timeout); a timeout leaves the last
@@ -896,7 +897,7 @@ def stock_registry_images(
 ) -> list[SSHResult]:
     """Pull/load third-party images and push them into ``registry_base``.
 
-    Semantics mirror the env-repo backflow ``prod-deplyment/stock-images.sh``.
+    Semantics mirror hub-repo ``scripts/sdp-node-ops.sh`` stock subcommand.
     Item keys: ``kind`` ("pull" or "load"), ``source`` (image ref for pull /
     tar path for load), ``source_ref`` (tag to re-tag after load), ``target``
     (repository name without registry), ``tag``.
@@ -1002,7 +1003,7 @@ def _harbor_missing_images(
     """枚举 chart 全部镜像 + envoy 数据面镜像，逐个 manifest inspect；返回缺失清单。
 
     在 helm install 之前核验——缺镜像时安装必然 ImagePullBackOff，提前 SKIP
-    带精确清单（备货入口 = env 仓 stock-images.sh / 手工 push）。渲染必须带
+    带精确清单（备货入口 = hub 仓 scripts/sdp-node-ops.sh stock / 手工 push）。渲染必须带
     安装侧同款 values（含 allowInsecureImages：bitnami 归档 chart 对 registry
     替换有防篡改校验，不带该开关 template/install 直接 fail）。
     """
@@ -1101,7 +1102,7 @@ def ensure_harbor_node_access(
     每节点幂等写 /etc/hosts（域名→网关 IP，Envoy 按 SNI 路由必须保留域名）与
     certs.d/<host>/hosts.toml（skip_verify=true，containerd v2 唯一有效形式）。
     不落 CA 文件、不改 config.toml、不重启 containerd（hosts.toml 热更新）。
-    模板真源 = env 仓 prod-deplyment/harbor-ca-trust.yaml。
+    模板真源 = 本用例内嵌 manifest。
     """
     evidence: dict[str, Any] = {"steps": [], "ready": False}
     steps: list[SSHResult] = []
@@ -1183,7 +1184,7 @@ def check_storage_class(
     executor: SSHExecutor, storage_class: str, timeout: float
 ) -> SSHResult:
     """helm_extra_sets 指定 artifact.storageClassName 时，部署前只读校验该
-    StorageClass 存在（对齐 deploy-without-harbor.sh 阶段 5 预检；缺失属确定性
+    StorageClass 存在（云上部署前置预检；缺失属确定性
     错误，部署必败，早失败省掉整轮清理/安装）。"""
     return executor.execute(
         f"kubectl get storageclass {shlex.quote(storage_class)} -o name",
@@ -1218,13 +1219,233 @@ def check_job_images(
     return {"missing": missing, "steps": [asdict(s) for s in steps]}
 
 
+# ---------- 平台入口网关部署（控制器探测/安装 + Gateway apply + 资源收敛 + hosts 固化） ----------
+
+GATEWAY_CLASS_NAME = "envoy-gateway"
+
+# 平台统一入口 Gateway（云上 CCE Envoy Gateway 插件形态：GatewayClass 用插件
+# 自建的 envoy-gateway，插件按 listeners 自动创建独享型 ELB；hub/console/runner
+# 三仓 chart 自带 HTTPRoute parentRef 到本 Gateway，无需在此重复声明）。
+# 本地 kind 形态（GatewayClass/EnvoyProxy 自建、8443 端口映射）真源是
+# env 仓 local-kind-dev/deploy/gateway-sdp.yaml，不入本用例。
+PLATFORM_GATEWAY_YAML_TEMPLATE = """\
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: sdp-gateway
+  namespace: {namespace}
+spec:
+  gatewayClassName: {gateway_class}
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: {hostname}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {hostname}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: console-ingress-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+"""
+
+# envoy proxy 数据面资源收敛（原脚本 envoy_preflight 双分支）：
+# EnvoyProxy CR 存在 → 直接 patch；CCE 插件不暴露 EnvoyProxy CR → 改
+# kube-system/envoy-gateway-config 的 envoy-gateway.yaml（插件默认 8000m requests
+# 会让 8 核节点 proxy 副本 Insufficient cpu、Gateway 无法 PROGRAMMED）。
+_ENVOY_RESOURCE_TUNE_SH = r"""
+set -e
+ep=$(kubectl get envoyproxy -A -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+ep_ns=$(kubectl get envoyproxy -A -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)
+if [ -n "$ep" ] && [ -n "$ep_ns" ]; then
+    kubectl -n "$ep_ns" patch envoyproxy "$ep" --type=merge \
+        -p '{"spec":{"provider":{"kubernetes":{"envoyDeployment":{"pod":{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}}}}}}'
+    echo "tuned: EnvoyProxy $ep_ns/$ep"
+    exit 0
+fi
+if kubectl -n kube-system get cm envoy-gateway-config >/dev/null 2>&1; then
+    kubectl -n kube-system get cm envoy-gateway-config -o json > /tmp/eg-cm.json
+    python3 - /tmp/eg-cm.json <<'PYCODE'
+import json, sys
+p = sys.argv[1]
+with open(p) as f:
+    d = json.load(f)
+raw = d["data"]["envoy-gateway.yaml"]
+lines = raw.splitlines(keepends=True)
+in_envoy = False
+in_req = False
+done = 0
+for i, line in enumerate(lines):
+    if "envoyDeployment:" in line:
+        in_envoy = True
+    if in_envoy and line.strip() == "requests:":
+        in_req = True
+        continue
+    if in_req and line.strip().startswith("cpu:"):
+        indent = line[:len(line)-len(line.lstrip())]
+        lines[i] = indent + "cpu: 500m\n"
+        done += 1
+    elif in_req and line.strip().startswith("memory:"):
+        indent = line[:len(line)-len(line.lstrip())]
+        lines[i] = indent + "memory: 512Mi\n"
+        done += 1
+        in_req = False
+        in_envoy = False
+if done != 2:
+    sys.exit("expected 2 resource fields, got %d" % done)
+d["data"]["envoy-gateway.yaml"] = "".join(lines)
+with open(p, "w") as f:
+    json.dump(d, f)
+PYCODE
+    kubectl -n kube-system replace -f /tmp/eg-cm.json
+    rm -f /tmp/eg-cm.json
+    kubectl -n kube-system rollout restart deploy/envoy-gateway || true
+    echo "tuned: CCE envoy-gateway-config configmap"
+    exit 0
+fi
+echo "warn: no EnvoyProxy CR nor CCE envoy-gateway-config found; resource tune skipped"
+"""
+
+
+def ensure_platform_gateway(
+    executor: SSHExecutor,
+    namespace: str,
+    hostname: str,
+    gateway_class: str,
+    install_enabled: bool,
+    helm_chart: str,
+    helm_version: str,
+    timeout: float,
+    poll_timeout: float,
+    interval: float,
+) -> dict[str, Any]:
+    """平台入口网关部署动作：探测控制器 → 缺失按开关安装 → 幂等 apply
+    Gateway → envoy 数据面资源收敛 → Gateway address 出来后幂等固化节点 hosts。
+
+    前置：ns 可创建；console-ingress-tls secret 已由 create_certs 建好
+    （Gateway https listener 引用它）。CCE 插件预装形态探测直接命中，
+    安装分支只服务裸集群（gateway_install 开关关闭时缺失即返回未装事实，
+    由调用方带指引 SKIP）。返回 {controller_present, installed,
+    gateway_applied, tuned, address, hosts_fixed, steps}。"""
+    evidence: dict[str, Any] = {"steps": []}
+    evidence["controller_present"] = False
+    evidence["installed"] = False
+
+    gc = executor.execute(
+        f"kubectl get gatewayclass {shlex.quote(gateway_class)} -o name",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(gc))
+    controller_present = gc.ok
+    evidence["controller_present"] = controller_present
+
+    if not controller_present:
+        if not install_enabled:
+            evidence["gateway_applied"] = False
+            evidence["address"] = None
+            evidence["hosts_fixed"] = False
+            return evidence
+        install = executor.execute(
+            f"helm upgrade --install envoy-gateway {shlex.quote(helm_chart)} "
+            f"--version {shlex.quote(helm_version)} -n envoy-gateway-system "
+            f"--create-namespace",
+            timeout=poll_timeout,
+        )
+        evidence["steps"].append(asdict(install))
+        if not install.ok:
+            raise RuntimeError(
+                "gateway: helm install envoy-gateway failed: "
+                f"{install.stderr.strip() or install.stdout.strip()}"
+            )
+        ready = executor.execute(
+            f"kubectl -n envoy-gateway-system wait --for=condition=available "
+            f"deploy/envoy-gateway --timeout={int(poll_timeout)}s",
+            timeout=poll_timeout,
+        )
+        evidence["steps"].append(asdict(ready))
+        if not ready.ok:
+            raise RuntimeError(
+                f"gateway: envoy-gateway controller not available: "
+                f"{ready.stderr.strip() or ready.stdout.strip()}"
+            )
+        evidence["installed"] = True
+
+    ns = executor.execute(
+        f"kubectl create ns {shlex.quote(namespace)} --dry-run=client -o yaml "
+        f"| kubectl apply -f -",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(ns))
+    if not ns.ok:
+        raise RuntimeError(f"gateway: create ns failed: {ns.stderr.strip()}")
+
+    manifest = PLATFORM_GATEWAY_YAML_TEMPLATE.format(
+        namespace=namespace, hostname=hostname, gateway_class=gateway_class
+    )
+    apply_step = executor.execute(
+        f"kubectl apply -f - <<'GATEWAYEOF'\n{manifest}GATEWAYEOF",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(apply_step))
+    if not apply_step.ok:
+        raise RuntimeError(
+            f"gateway: apply Gateway failed: "
+            f"{apply_step.stderr.strip() or apply_step.stdout.strip()}"
+        )
+    evidence["gateway_applied"] = True
+
+    tune = executor.execute(_ENVOY_RESOURCE_TUNE_SH, timeout=poll_timeout)
+    evidence["steps"].append(asdict(tune))
+    evidence["tuned"] = tune.ok
+
+    def _probe() -> bool:
+        addr = executor.execute(
+            f"kubectl get gateway sdp-gateway -n {shlex.quote(namespace)} "
+            f"-o jsonpath='{{.status.addresses[0].value}}'",
+            timeout=timeout,
+        )
+        value = addr.stdout.strip()
+        if addr.ok and value:
+            evidence["address"] = value
+            return True
+        return False
+
+    try:
+        WaitHelper(timeout=poll_timeout, interval=interval).until_true(_probe)
+    except WaitTimeout:
+        evidence["address"] = None
+        evidence["hosts_fixed"] = False
+        return evidence
+
+    address = evidence["address"]
+    # 幂等固化：删旧行再补（防重复累积），Envoy 按 SNI 路由必须保留域名
+    hosts_fix = executor.execute(
+        f"grep -v ' {shlex.quote(hostname)}$' /etc/hosts > /tmp/hosts.sdp || true; "
+        f"printf '%s %s\\n' {shlex.quote(address)} {shlex.quote(hostname)} "
+        f">> /tmp/hosts.sdp && cp /tmp/hosts.sdp /etc/hosts && rm -f /tmp/hosts.sdp",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(hosts_fix))
+    evidence["hosts_fixed"] = hosts_fix.ok
+    return evidence
+
+
 def probe_ingress_gateway(
     executor: SSHExecutor,
     namespace: str,
     api_base_url: str,
     timeout: float,
 ) -> dict[str, Any]:
-    """平台入口网关探针（deploy-without-harbor.sh 阶段 3/4 的验证侧）：
+    """平台入口网关探针（A-gateway 验证侧；部署侧见 ensure_platform_gateway）：
     HTTPRoute 在位（chart 自带 hub/console 路由）+ 入口域名 HTTP 可达
     （api_base_url 取自配置 api 段，空则只做 HTTPRoute 在位检查）。
     返回 {routes, routes_ok, entry_http_code, entry_ok, steps}。"""
@@ -1947,8 +2168,8 @@ def check_prerequisites(
     return version, arch, runtime, packages
 
 
-KEYCLOAK_IMAGE_TAG = "26.7.4"  # chart 子 chart 默认 tag；chart 升级须同步（stock-images.sh 同源）
-PG_IMAGE_TAG = "16-alpine"  # env postgres.yaml 的 PG 版本（stock-images.sh 同源）
+KEYCLOAK_IMAGE_TAG = "26.7.4"  # chart 子 chart 默认 tag；chart 升级须同步（sdp-node-ops.sh stock 同源）
+PG_IMAGE_TAG = "16-alpine"  # PG manifest 模板与 sdp-node-ops.sh stock 同源版本
 PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（单一真源 = env 仓 public-images/postgres_16-alpine.tar，上传到节点此路径）
 HARBOR_READY_POLL_TIMEOUT = 600.0  # env 真源 deploy-local.sh：harbor pods ready 最长 600s
 
@@ -1965,7 +2186,7 @@ def ensure_registry_image(
 
     The pull probe doubles as existence proof (the registry copy is what pods
     will consume) and node-side cache warm-up. ``stock_item`` follows the
-    stock-images.sh semantics (env 仓 prod-deplyment/stock-images.sh).
+    stocking semantics of hub 仓 scripts/sdp-node-ops.sh stock subcommand.
     """
     probe = executor.execute(f"{runtime} pull {shlex.quote(image_ref)}", timeout=timeout)
     if probe.ok:
@@ -2145,6 +2366,40 @@ def test_deploy_sdp(
             ssh_executor, namespace, ssh_config.wait_command_timeout
         )
 
+    # 平台入口网关（A-gateway 部署侧）：控制器探测/安装 + Gateway 幂等 apply +
+    # envoy 数据面资源收敛 + 节点 hosts 固化。console-ingress-tls 依赖 certs 先行，
+    # 三组件 HTTPRoute parentRef 到它，故必须先于组件 helm install。
+    gateway_hostname = urlparse(common_config.web_base_url).hostname or ""
+    gateway_evidence = ensure_platform_gateway(
+        ssh_executor,
+        namespace,
+        gateway_hostname,
+        common_config.gateway_class,
+        common_config.gateway_install,
+        common_config.gateway_helm_chart,
+        common_config.gateway_helm_version,
+        ssh_config.wait_command_timeout,
+        ssh_config.wait_resources_timeout,
+        wait_timing.interval,
+    )
+    if not gateway_evidence["controller_present"] and not common_config.gateway_install:
+        pytest.skip(
+            "A-gateway: GatewayClass envoy-gateway missing and gateway_install=false; "
+            "install the CCE Envoy Gateway plugin (or any envoy-gateway control plane) "
+            "or set gateway_install=true"
+        )
+    assert gateway_evidence["gateway_applied"], (
+        "A-gateway: platform Gateway apply failed (see evidence.gateway.steps)"
+    )
+    assert gateway_evidence["address"], (
+        "A-gateway: Gateway sdp-gateway has no status address (not PROGRAMMED); "
+        "check envoy controller and envoy data-plane resources"
+    )
+    assert gateway_evidence["hosts_fixed"], (
+        "A-gateway: node /etc/hosts entry write failed "
+        f"for {gateway_hostname} -> {gateway_evidence['address']}"
+    )
+
     registry_base = "/".join(
         part
         for part in (
@@ -2192,7 +2447,7 @@ def test_deploy_sdp(
             pytest.skip(
                 "A-images: runner job images missing from harbor "
                 f"{common_config.registry_harbor.addr}/{common_config.registry_harbor.project}: "
-                f"{job_images['missing']}; stock via stock-images.sh --only job-images"
+                f"{job_images['missing']}; stock via sdp-node-ops.sh stock --only job-images"
             )
 
     # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
@@ -2343,6 +2598,7 @@ def test_deploy_sdp(
             "certs": asdict(cert_evidence) if cert_evidence is not None else None,
             "harbor": harbor_evidence,
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
+            "platform_gateway": gateway_evidence,
             "stock": [asdict(step) for step in stock_steps],
             "job_images_missing": harbor_evidence.get("job_images_missing")
             if harbor_evidence is not None

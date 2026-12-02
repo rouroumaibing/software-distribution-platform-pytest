@@ -65,6 +65,10 @@ class CommonConfig(BaseModel):
         "database-local_registry-remote"
     ]  # 当次真跑的部署组合；parametrize 全矩阵生成 4 id，未列出的 SKIP（k8s e2e focus 语义）
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
+    gateway_class: str = "envoy-gateway"  # 平台入口 Gateway 的 GatewayClass（CCE 插件自建同名 class）
+    gateway_install: bool = True  # GatewayClass 缺失时自动 helm 安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件须预装）
+    gateway_helm_chart: str = "oci://docker.io/envoyproxy/gateway-helm"  # 安装分支的 chart 源（可指镜像源）
+    gateway_helm_version: str = "v1.6.1"  # envoy-gateway 控制器版本（与本地 kind 集群基线一致）
     registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
 
 

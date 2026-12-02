@@ -2,7 +2,7 @@
 
 ## 1. 设计目的
 
-生产发布链「大版本软件包从跳板机工作目录取出 → 镜像推送 → helm 提交 → 集群真实 Ready」缺少用例侧独立验证时，只能依赖 env 仓 `prod-deplyment/run.sh` 的执行结果自证，无法独立回答「包是否能部署、部署后环境是否正确」。
+生产发布链「大版本软件包从跳板机工作目录取出 → 镜像推送 → helm 提交 → 集群真实 Ready」缺少用例侧独立验证时，部署正确性只能由执行方自证，无法独立回答「包是否能部署、部署后环境是否正确」。
 
 设计目标：`TestCase/ssh/test_deploy_sdp.py` 在真实跳板机环境上完整执行这条链，用 helm release 与 Pod Ready 证明部署结果；命令执行与状态收敛两阶段分离，失败可归因到具体远端命令。在此之上覆盖发布的全部四种部署形态（自建/外部 DB × 外部/自建 harbor 仓库），并支持断点续跑——重跑时不再重复部署已验证过的组合。
 
@@ -28,7 +28,7 @@
 | bootstrap 仓库 | harbor 组合安装 harbor 之前用于拉取 chart 镜像的外部仓库（common 层 `registry_addr`/`registry_project`） | 不能按 `registry_mode` 解析：local 模式解析结果就是 harbor 自身，拿安装目标当 bootstrap 是鸡生蛋 |
 | 安装前清理 | 卸载三组件 release → 删 5 个 TLS/CA secret → 删非保护 PVC 的收敛动作 | 真源 env 仓 `clean-without-harbor.sh`；postgres 数据卷（`postgres-data`、`data-postgres-*`）在保护名单 |
 | 原子命令 | 经 `SSHExecutor.execute()` 单条下发、产出 `SSHResult` 的远端命令 | 单条命令是失败归因与 evidence 的最小单位 |
-| 部署提交 | 包解压 → 镜像 load/tag/push → `helm upgrade --install` 的命令链 | 对应 run.sh 阶段 1-3 的最小子集，不含网关/cert/清理 |
+| 部署提交 | 包解压 → 镜像 load/tag/push → `helm upgrade --install` 的命令链 | 不含网关/cert/清理（各自独立阶段承接） |
 | 运行收敛 | 提交后 helm release 存在、镜像 tag 正确、Pod Ready 的可观测状态 | 与「部署提交」分离：提交 exit 0 不等于环境可用 |
 | 续跑日志 | evidence 根目录下 `.journal-<combo>.json`，内容 `{passed, stamp}`；stamp 为三组件 `component:build_stamp` 包指纹 | 挂 `evidence_writer.root`（跨运行稳定）；`--resume` 的跳过判据 |
 
@@ -94,7 +94,7 @@ stateDiagram-v2
 
 1. **包选择采用「候选集 + build_stamp 降序取最新」，不依赖 `find_package()` 的第一个匹配。** `SSHExecutor.find_package()` 返回 `sftp.listdir()` 顺序下的首个匹配，顺序不确定；同一版本多次构建会产生多个候选。用例按包名时间戳降序选最新，并把实际选中路径写入 evidence——选择可解释、可复现。
 
-2. **部署语义复刻 run.sh 阶段 1-3，但职责归用例层，两者无调用关系。** run.sh 承担发布执行（含 cert、网关、可选清理等前置与副作用），用例层承担验证；调脚本会引入与验证目标无关的前置条件，且脚本「不等待、不验证安装结果」与用例目标冲突。因此用 Python 函数在跳板机执行同构的原子命令，只保留 `helm template` 确定性预检，不执行 cleanup、不删 PVC、不改 Hub DB。
+2. **部署语义由用例层原子命令承载，不调用任何部署脚本。** 调脚本会引入与验证目标无关的前置条件，且脚本「不等待、不验证安装结果」与用例目标冲突。因此用 Python 函数在跳板机执行同构的原子命令，只保留 `helm template` 确定性预检；退役脚本（run.sh / deploy-without-harbor.sh）的部署职责由本用例承接，节点运维职责由 hub 仓 `scripts/sdp-node-ops.sh` 承接。
 
 3. **提交与收敛分两阶段，收敛阶段用 `WaitHelper` 轮询。** 提交成功不等于环境可用；判据是真实运行状态，提交后独立轮询 `helm list`、`helm get values` 与 `kubectl get pods`。收敛总超时取 `ssh.wait_resources_timeout`，命令超时取 `ssh.wait_command_timeout`，间隔取 `wait_timing.interval`。两阶段分离给出清晰归因：命令链失败落在提交阶段，环境不健康落在收敛阶段。
 
@@ -107,11 +107,11 @@ stateDiagram-v2
 | 本用例负责 | 不负责 |
 | --- | --- |
 | 远端包定位与结构校验、第三方镜像备货、helm 提交、环境 Ready | UI 展示（ui/ 层）、Hub API 编排逻辑（api/ 层） |
-| 安装前清理、证书 secret 重建、自建 harbor/集群内 PG 部署 | run.sh / deploy-without-harbor.sh 的调用与脚本内部副作用 |
+| 安装前清理、证书 secret 重建、平台入口网关部署、自建 harbor/集群内 PG 部署 | 外部部署工具的调用（本用例直接执行原子命令） |
 | 部署动作的可观测证据与失败归因 | release 回滚（不可逆，越界） |
 | 破坏性开关门控与环境缺失时显式 SKIP | registry login（凭据由跳板机环境或 deploy_harbor 内部提供） |
 
-用例与 `run.sh` **无调用关系**：两者共享的是包结构与命令语义。run.sh 的包名解析兼容性修复属独立的消费链闭环，不是本用例的前置条件。
+用例与任何部署脚本**无调用关系**：两者共享的是包结构与命令语义。节点初始化、镜像备货与清理等运维动作真源在 hub 仓 `scripts/sdp-node-ops.sh`；大版本聚合包由 hub 仓 `scripts/release.sh` 产出。
 
 ## 3. 核心数据结构
 
@@ -228,11 +228,11 @@ def clean_sdp(executor, namespace, timeout, interval, poll_timeout) -> CleanEvid
     TLS/CA secret → 删 ns 内全部非保护 PVC（postgres 数据卷受保护）。
     uninstall 不带 --wait（SSH 命令超时装不下 helm 默认 5m 等待），收敛由轮询
     探针证明；超时残留留在 evidence 交 A0 断言。namespace 不存在＝全新集群，
-    直接返回空 evidence。真源：env 仓 clean-without-harbor.sh（T2R+T2U）。"""
+    直接返回空 evidence。T2R+T2U 清理计划，本用例为清理真源。"""
 
 def create_certs(executor, namespace, timeout) -> CertEvidence:
-    """按 CERT_SECRET_PLAN（secret 名 × 类型 × key↔文件映射，真源=
-    deploy-without-harbor.sh cert_phase）把 /root/sdp/certs 证书文件幂等重建为
+    """按 CERT_SECRET_PLAN（secret 名 × 类型 × key↔文件映射，真源=本用例常量；
+    证书文件真源=cert-build 产物 /root/sdp/certs）把证书文件幂等重建为
     console-ingress-tls/console-tls/hub-tls/hub-keycloak-tls/sdp-ca。
     每条 kubectl create secret --dry-run=client -o yaml | kubectl apply -f -；
     前置探针拒绝缺失/空文件，尾部 get secret 验证。与 clean_sdp 配对闭环。"""
@@ -246,7 +246,7 @@ def ensure_pull_secret(executor, namespace, registry_addr, timeout) -> dict:
     命令串无凭据。真源：env pg_phase 的 SA patch 语义。"""
 
 def ensure_registry_image(executor, runtime, image_ref, registry_base, stock, timeout) -> list[SSHResult]:
-    """单镜像在位保证：pull 探针兼存在性证明，缺失时按 stock-images.sh 语义备货。"""
+    """单镜像在位保证：pull 探针兼存在性证明，缺失时按 sdp-node-ops.sh stock 语义备货。"""
 
 def ensure_keycloak_from_bundle(executor, runtime, hub_package, image_ref, upstream_ref, timeout) -> list[SSHResult]:
     """keycloak 镜像直接用 hub 包内已备货 tar 装载，不依赖 quay 可达。"""
@@ -259,7 +259,7 @@ def stock_registry_images(executor, runtime, images, registry_base, timeout) -> 
 
 def deploy_postgresql(executor, namespace, image_ref, pull_secret, storage_class, timeout, poll_timeout) -> DeployEvidence:
     """内嵌 PG manifest 渲染（render_pg_manifest 占位符替换）+ apply + 就绪轮询。
-    真源：env 仓 prod-deplyment/postgres.yaml。"""
+    manifest 模板内嵌于本模块，本用例为部署真源。"""
 
 def check_database_ready(executor, runtime, pg_image_ref, namespace, host, port, user, timeout) -> None:
     """节点一次性 pg client 容器探针（不依赖集群内 postgres pod），覆盖集群内/
@@ -300,17 +300,24 @@ def wait_converged(executor, namespace, components, timeout, interval) -> Conver
 
 def check_storage_class(executor, storage_class, timeout) -> SSHResult:
     """helm_extra_sets 指定 artifact.storageClassName 时部署前只读校验该 SC 存在
-    （对齐 deploy-without-harbor.sh 阶段 5 预检；缺失属确定性错误，变更动作前早失败）。"""
+    （云上部署前置预检；缺失属确定性错误，变更动作前早失败）。"""
 
 def check_job_images(executor, harbor_cfg, timeout) -> dict:
     """harbor 项目内 runner Job 四镜像（git/curl/helm/kubectl，真源=job_builder.go
     Default*）在位核验，防 registry 重装后备货漂移；凭据形态与 deploy_harbor 一致
     （口令在远端 shell 变量内）。missing 非空带清单 SKIP——运行时依赖不阻塞部署。"""
 
+def ensure_platform_gateway(executor, namespace, hostname, gateway_class, install_enabled, helm_chart, helm_version, timeout, poll_timeout, interval) -> dict:
+    """平台入口网关部署动作：GatewayClass/控制器探测（CCE 插件预装形态直接命中）
+    → 缺失按 gateway_install 开关 helm 安装（关闭则 SKIP 带指引）→ Gateway 幂等
+    apply（内嵌云上形态模板，https listener 引 console-ingress-tls）→ envoy 数据面
+    资源收敛 500m/512Mi（EnvoyProxy CR 优先、CCE envoy-gateway-config 兜底）→
+    Gateway address 出来后幂等写节点 /etc/hosts（Envoy 按 SNI 路由必须保留域名）。"""
+
 def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
-    """平台入口网关探针（deploy-without-harbor.sh 阶段 3/4 验证侧）：HTTPRoute 在位
-    （chart 自带 hub/console 路由）+ 入口域名 HTTP 可达（api_base_url 取自配置，
-    200/401/404 均判链路存活；留空则只查 HTTPRoute）。"""
+    """平台入口网关探针（A-gateway 验证侧；部署侧见 ensure_platform_gateway）：
+    HTTPRoute 在位（chart 自带 hub/console 路由）+ 入口域名 HTTP 可达
+    （api_base_url 取自配置，200/401/404 均判链路存活；留空则只查 HTTPRoute）。"""
 ```
 
 **执行链协作总结**（`test_deploy_sdp` 主体的阶段顺序）：
@@ -321,26 +328,29 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 4. `--resume` 且 journal 命中（已 PASS 且包指纹一致）→ SKIP。
 5. `clean_before_install` → `clean_sdp` → A0 断言（清理永远全做，不因续跑跳过）。
 6. `create_cert_secrets` → `create_certs`（5 个 TLS/CA secret 幂等重建）。
-7. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
-8. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
-9. 第三方镜像在位：`ensure_keycloak_from_bundle`（keycloak 用 hub 包内 tar，不依赖 quay）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
-10. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
-11. `check_database_ready`（节点一次性 pg client 探针；selfhosted 在 PG 部署后、external 在部署前）。
-12. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
-13. 逐组件 `commit_deployment`（A3）。
-14. `wait_converged` → 逐组件 A4（release 存在）/ A5（镜像 tag=版本身份）/ A6（Pods Ready）。
-15. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖）→ 记续跑 journal。
+7. 平台入口网关 `ensure_platform_gateway`（控制器探测/安装 + Gateway apply + envoy 资源收敛 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言（gateway_install=false 且无控制器 → SKIP）。
+8. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
+9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
+10. 第三方镜像在位：`ensure_keycloak_from_bundle`（keycloak 用 hub 包内 tar，不依赖 quay）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
+11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
+12. `check_database_ready`（节点一次性 pg client 探针；selfhosted 在 PG 部署后、external 在部署前）。
+13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
+14. 逐组件 `commit_deployment`（A3）。
+15. `wait_converged` → 逐组件 A4（release 存在）/ A5（镜像 tag=版本身份）/ A6（Pods Ready）。
+16. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
+17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖）→ 记续跑 journal。
 
 **函数 → env 仓真源映射**：
 
 | 函数 | env 仓真源 |
 | --- | --- |
-| `clean_sdp` | `prod-deplyment/clean-without-harbor.sh`（T2R+T2U） |
-| `create_certs` | `deploy-without-harbor.sh` cert_phase |
-| `deploy_postgresql` | `prod-deplyment/postgres.yaml` |
+| `clean_sdp` | 本用例（T2R+T2U 清理计划） |
+| `create_certs` | 本用例 CERT_SECRET_PLAN（证书文件真源=cert-build 产物） |
+| `deploy_postgresql` | 本用例内嵌 PG manifest 模板 |
 | `deploy_harbor` | `deploy-local.sh` harbor 段 + `harbor/values.yaml` + `harbor/harbor-gateway.yaml` |
+| `ensure_platform_gateway` | 本用例内嵌 Gateway 模板（CCE 插件形态；本地 kind 形态真源=env 仓 `local-kind-dev/deploy/gateway-sdp.yaml`） |
 | `ensure_pull_secret` | pg_phase 的 SA patch 语义 |
-| `ensure_registry_image` / `stock_registry_images` | `prod-deplyment/stock-images.sh` |
+| `ensure_registry_image` / `stock_registry_images` | hub 仓 `scripts/sdp-node-ops.sh` stock |
 
 **内部约定**：远端临时目录用 `mktemp -d` 创建、命令链以绝对路径引用其内文件；`SSHResult.exit_code` 是提交阶段的唯一成功判据，`helm template` 预检失败视为确定性错误立即中止。证据经 `evidence_writer` 落 evidence，字段为 command/stdout/stderr/exit_code/duration。
 
@@ -351,7 +361,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | 概念一致性 | 版本身份与制品身份全文分离；combo token 全文单一词形（`database-*_registry-*`）；amd/arm 与包名 amd64/arm64 的映射只在 `resolve_arch` 与 `PackageCandidate` 出现 | 闭环 |
 | 状态完备性 | 状态机每个驻留态有后继；SKIP 分支覆盖 combo 未激活/harbor 文件缺失/前置缺失/resume 命中；清理残留、提交失败、DB 探针不通、收敛超时均 FAIL 不假绿 | 闭环 |
 | 接口完备性 | 执行链协作总结中的每个阶段都有对应函数；guard 与安装共享 `render_harbor_values`，无「核验对象 ≠ 安装对象」错位 | 闭环 |
-| 层次一致性 | 用例承担部署组合编排（含集群内 PG/自建 harbor 的部署函数）与状态验证；combo 选择属运行期语义；网关/DNS/ELB 等共享基础设施属环境前置；release 回滚不在本层 | 闭环 |
+| 层次一致性 | 用例承担部署组合编排（含平台入口网关、集群内 PG/自建 harbor 的部署函数）与状态验证；combo 选择属运行期语义；DNS/ELB/CCE 插件等集群共享基础设施属环境前置；release 回滚不在本层 | 闭环 |
 | 安全性 | 凭据全程留在节点（pull secret 远端组装，命令串无凭据、无回显）；harbor admin 口令由 chart 随机生成、只在远端 shell 变量内流转；外部 DB 密码经 `helm --set` 注入（与 env 真源同型，落 release Secret） | 闭环 |
 | 可靠性 | 失败立即中止 + `finally` 回收临时目录；`helm upgrade --install` 幂等；包候选多值按时间戳确定性选取；清理收敛有轮询探针 + A0 断言兜底；未做 release 回滚（不可逆、越界） | 闭环 |
 | 可测试性 | 每步 `SSHResult` 落 evidence；提交/收敛分阶段可独立定位失败；combo 间状态隔离可独立复跑；`--resume` 支持断点续跑 | 已实测 |
@@ -370,9 +380,9 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | A6 | 三组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
 | A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | env 仓 postgres.yaml | 已实测（local 两组合） |
 | A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | env 仓 deploy-local.sh harbor 段 | 已实测（local 两组合） |
-| A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | deploy-without-harbor.sh 阶段 5 预检 | 已实测（配置未指定时不触发） |
-| A-images | runner Job 四镜像在 harbor 项目内（仅 `registry_mode=local`） | git/curl/helm/kubectl 仓库 API 均 200；缺失带清单 SKIP | runner job_builder.go Default* + stock-images.sh | 已实测（local 两组合） |
-| A-gateway | 平台入口网关链路存活 | hub/console HTTPRoute 在位；`<api_base_url>/users` 返回 200/401/404 | deploy-without-harbor.sh 阶段 3/4 + e2e-smoke 先例 | 已实测（四组合，entry 404 判活） |
+| A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | 云上部署前置预检 | 已实测（配置未指定时不触发） |
+| A-images | runner Job 四镜像在 harbor 项目内（仅 `registry_mode=local`） | git/curl/helm/kubectl 仓库 API 均 200；缺失带清单 SKIP | runner job_builder.go Default* + sdp-node-ops.sh stock | 已实测（local 两组合） |
+| A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |
 
 当前验证状态：A0-A6、A-pg、A-harbor 已在四组合真跑中全部实测通过；`--resume` 的跳过（journal 命中）与全量重跑（journal 删除/包指纹变化）两条路径均已实测。
 
@@ -402,3 +412,4 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | 2026-12-02 | 新增 `--resume` 续跑：`.journal-<combo>.json`（evidence 根，`{passed, stamp}` 包指纹），仅跳已 PASS 且指纹未变的组合，清理永远全做；`deploy_harbor` already_ready 探针锚定 helm release 本体（孤儿 Deployment 不构成已部署）+ install 分支残留 PVC 名单清理；keycloak 镜像改从 hub 包内 tar 备货（`ensure_keycloak_from_bundle`，消解 quay 依赖） | 用户裁定用例独立性优先 + 真跑排障（PVC 残留密码错位 / 孤儿 Deployment 误判 / quay 抖动） |
 | 2026-12-02 | 全文重梳：接口定义按当前执行链重写（初版骨架 + 补丁堆叠 → 完整函数面 + 分步协作总结）；功能/状态视图补清理/证书/harbor/备货/PG/续跑阶段；断言验证状态回填实测结果；概念空间补 combo/bootstrap 仓库/续跑日志 | 用户反馈文档堆叠补丁过多不可读，按 software-story-design 迭代原则以最新实现为基线重构 |
 | 2026-12-02 | 集成 prod-deplyment 覆盖缺口三项：A-sc StorageClass 预检（变更动作前早失败）、A-images harbor 组合 job 四镜像在位核验（缺失带清单 SKIP）、A-gateway 平台入口网关探针（HTTPRoute 在位 + 入口域名判活）；runner 独立任务 ns 拉取凭据裁定不集成（目标 ns 运行期由 TaskRun 指定，默认投平台 ns 已被 ensure_pull_secret 覆盖） | 用户选定集成范围；缺口分析对照 deploy-without-harbor.sh 阶段清单 |
+| 2026-12-02 | prod-deployment 退役：新增 `ensure_platform_gateway` 平台入口网关部署动作（控制器探测/config 开关 helm 安装/Gateway 幂等 apply/envoy 资源收敛/节点 hosts 固化，config 增 gateway_class/gateway_install/gateway_helm_chart/gateway_helm_version 四键）；退役脚本职责迁至 hub 仓 `scripts/sdp-node-ops.sh`（节点运维）与 `scripts/release.sh`（聚合打包），部署链真源收敛到本用例 | 用户拍板三落点（CI→hub scripts / 用例集成 / 单脚本合并）；云环境回收中，网关部署侧断言待重建后真跑 |
