@@ -294,6 +294,23 @@ def commit_deployment(executor, plan, runtime, timeout) -> DeployEvidence:
 def wait_converged(executor, namespace, components, timeout, interval) -> ConvergeState:
     """WaitHelper.until 轮询 helm list / get values 与 kubectl get pods，
     超时返回最后一次快照。"""
+
+
+# ---- 部署面核验补充 ----
+
+def check_storage_class(executor, storage_class, timeout) -> SSHResult:
+    """helm_extra_sets 指定 artifact.storageClassName 时部署前只读校验该 SC 存在
+    （对齐 deploy-without-harbor.sh 阶段 5 预检；缺失属确定性错误，变更动作前早失败）。"""
+
+def check_job_images(executor, harbor_cfg, timeout) -> dict:
+    """harbor 项目内 runner Job 四镜像（git/curl/helm/kubectl，真源=job_builder.go
+    Default*）在位核验，防 registry 重装后备货漂移；凭据形态与 deploy_harbor 一致
+    （口令在远端 shell 变量内）。missing 非空带清单 SKIP——运行时依赖不阻塞部署。"""
+
+def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
+    """平台入口网关探针（deploy-without-harbor.sh 阶段 3/4 验证侧）：HTTPRoute 在位
+    （chart 自带 hub/console 路由）+ 入口域名 HTTP 可达（api_base_url 取自配置，
+    200/401/404 均判链路存活；留空则只查 HTTPRoute）。"""
 ```
 
 **执行链协作总结**（`test_deploy_sdp` 主体的阶段顺序）：
@@ -353,6 +370,9 @@ def wait_converged(executor, namespace, components, timeout, interval) -> Conver
 | A6 | 三组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
 | A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | env 仓 postgres.yaml | 已实测（local 两组合） |
 | A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | env 仓 deploy-local.sh harbor 段 | 已实测（local 两组合） |
+| A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | deploy-without-harbor.sh 阶段 5 预检 | 已实测（配置未指定时不触发） |
+| A-images | runner Job 四镜像在 harbor 项目内（仅 `registry_mode=local`） | git/curl/helm/kubectl 仓库 API 均 200；缺失带清单 SKIP | runner job_builder.go Default* + stock-images.sh | 已实测（local 两组合） |
+| A-gateway | 平台入口网关链路存活 | hub/console HTTPRoute 在位；`<api_base_url>/users` 返回 200/401/404 | deploy-without-harbor.sh 阶段 3/4 + e2e-smoke 先例 | 已实测（四组合，entry 404 判活） |
 
 当前验证状态：A0-A6、A-pg、A-harbor 已在四组合真跑中全部实测通过；`--resume` 的跳过（journal 命中）与全量重跑（journal 删除/包指纹变化）两条路径均已实测。
 
@@ -381,3 +401,4 @@ def wait_converged(executor, namespace, components, timeout, interval) -> Conver
 | 2026-12-01 | `helm_extra_sets` 增 `image.pullPolicy=Always` | 同 tag 重推 × IfNotPresent：kubelet 只判 tag 存在不校验 digest，节点旧缓存顶掉新镜像（真跑证据链坐实） |
 | 2026-12-02 | 新增 `--resume` 续跑：`.journal-<combo>.json`（evidence 根，`{passed, stamp}` 包指纹），仅跳已 PASS 且指纹未变的组合，清理永远全做；`deploy_harbor` already_ready 探针锚定 helm release 本体（孤儿 Deployment 不构成已部署）+ install 分支残留 PVC 名单清理；keycloak 镜像改从 hub 包内 tar 备货（`ensure_keycloak_from_bundle`，消解 quay 依赖） | 用户裁定用例独立性优先 + 真跑排障（PVC 残留密码错位 / 孤儿 Deployment 误判 / quay 抖动） |
 | 2026-12-02 | 全文重梳：接口定义按当前执行链重写（初版骨架 + 补丁堆叠 → 完整函数面 + 分步协作总结）；功能/状态视图补清理/证书/harbor/备货/PG/续跑阶段；断言验证状态回填实测结果；概念空间补 combo/bootstrap 仓库/续跑日志 | 用户反馈文档堆叠补丁过多不可读，按 software-story-design 迭代原则以最新实现为基线重构 |
+| 2026-12-02 | 集成 prod-deplyment 覆盖缺口三项：A-sc StorageClass 预检（变更动作前早失败）、A-images harbor 组合 job 四镜像在位核验（缺失带清单 SKIP）、A-gateway 平台入口网关探针（HTTPRoute 在位 + 入口域名判活）；runner 独立任务 ns 拉取凭据裁定不集成（目标 ns 运行期由 TaskRun 指定，默认投平台 ns 已被 ensure_pull_secret 覆盖） | 用户选定集成范围；缺口分析对照 deploy-without-harbor.sh 阶段清单 |

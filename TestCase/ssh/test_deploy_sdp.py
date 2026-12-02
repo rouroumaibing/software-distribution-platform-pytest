@@ -16,10 +16,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from common.clients import detect_runtime
-from common.config_models import DbConfig, VersionRegistry
 from testkit.ssh.executor import SSHExecutor, SSHResult
 from testkit.utils.wait import WaitHelper, WaitTimeout
+
+from common.clients import detect_runtime
+from common.config_models import DbConfig, VersionRegistry
 
 pytestmark = [pytest.mark.ssh, pytest.mark.destructive]
 
@@ -1173,6 +1174,89 @@ def ensure_harbor_node_access(
     return evidence
 
 
+# ---- 部署面核验补充：StorageClass 预检 / job 镜像在位 / 平台入口网关探针 ----
+
+JOB_IMAGE_REPOS = ("git", "curl", "helm", "kubectl")  # 真源 = runner job_builder.go Default*
+
+
+def check_storage_class(
+    executor: SSHExecutor, storage_class: str, timeout: float
+) -> SSHResult:
+    """helm_extra_sets 指定 artifact.storageClassName 时，部署前只读校验该
+    StorageClass 存在（对齐 deploy-without-harbor.sh 阶段 5 预检；缺失属确定性
+    错误，部署必败，早失败省掉整轮清理/安装）。"""
+    return executor.execute(
+        f"kubectl get storageclass {shlex.quote(storage_class)} -o name",
+        timeout=timeout,
+    )
+
+
+def check_job_images(
+    executor: SSHExecutor, harbor_cfg: Any, timeout: float
+) -> dict[str, Any]:
+    """harbor 项目内 runner Job 四镜像在位核验（防 registry 重装/清库后备货漂移）。
+
+    凭据形态与 deploy_harbor 一致：admin 口令在远端 shell 变量内取自
+    harbor-core-envvars，命令串不含明文。返回 {"missing": [...], "steps": [...]}；
+    missing 非空交调用方带清单 SKIP——job 镜像属 runner 任务运行时依赖而非部署链
+    依赖，不阻塞部署，但继续跑会产生 ImagePullBackOff 假象。"""
+    steps: list[SSHResult] = []
+    missing: list[str] = []
+    for repo in JOB_IMAGE_REPOS:
+        result = executor.execute(
+            f"code=$(curl -s -k -o /dev/null -w '%{{http_code}}' "
+            f"-u admin:$(kubectl -n harbor get secret harbor-core-envvars "
+            f"-o jsonpath='{{.data.HARBOR_ADMIN_PASSWORD}}' | base64 -d) "
+            f"'https://{harbor_cfg.addr}/api/v2.0/projects/{harbor_cfg.project}/"
+            f"repositories/{repo}/artifacts') && echo $code",
+            timeout=timeout,
+        )
+        steps.append(result)
+        code = result.stdout.strip()
+        if not result.ok or code != "200":
+            missing.append(f"{repo} (http {code or 'no-response'})")
+    return {"missing": missing, "steps": [asdict(s) for s in steps]}
+
+
+def probe_ingress_gateway(
+    executor: SSHExecutor,
+    namespace: str,
+    api_base_url: str,
+    timeout: float,
+) -> dict[str, Any]:
+    """平台入口网关探针（deploy-without-harbor.sh 阶段 3/4 的验证侧）：
+    HTTPRoute 在位（chart 自带 hub/console 路由）+ 入口域名 HTTP 可达
+    （api_base_url 取自配置 api 段，空则只做 HTTPRoute 在位检查）。
+    返回 {routes, routes_ok, entry_http_code, entry_ok, steps}。"""
+    evidence: dict[str, Any] = {"steps": []}
+    routes = executor.execute(
+        f"kubectl get httproute -n {shlex.quote(namespace)} -o name",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(routes))
+    names = routes.stdout.split()
+    evidence["routes"] = names
+    # -o name 输出形如 httproute.gateway.networking.k8s.io/hub；按短名精确匹配，
+    # 避免子串误报（如未来出现 hub-canary）。
+    short_names = {n.rsplit("/", 1)[-1] for n in names}
+    evidence["routes_ok"] = routes.ok and {"hub", "console"} <= short_names
+    evidence["entry_http_code"] = None
+    evidence["entry_ok"] = None
+    if api_base_url:
+        probe = executor.execute(
+            f"code=$(curl -s -k --noproxy '*' -o /dev/null -w '%{{http_code}}' "
+            f"{shlex.quote(api_base_url.rstrip('/') + '/users')}) && echo $code",
+            timeout=timeout,
+        )
+        evidence["steps"].append(asdict(probe))
+        code = probe.stdout.strip()
+        evidence["entry_http_code"] = code
+        # 入口链路存活判据：网关→hub 返回任意应用层响应（200/401/404）即通；
+        # 5xx/000 说明网关数据面或 hub 不健康（e2e-smoke 先例：/users 预期 404）。
+        evidence["entry_ok"] = code in {"200", "401", "404"}
+    return evidence
+
+
 def deploy_harbor(
     executor: SSHExecutor,
     runtime: str,
@@ -2014,6 +2098,18 @@ def test_deploy_sdp(
         skip_login_probe=(registry_mode == "local"),
     )
 
+    # StorageClass 预检（A-sc）：helm_extra_sets 指定 storageClassName 而集群无此
+    # SC 属确定性错误，在清理/安装前早失败
+    if storage_class:
+        sc_check = check_storage_class(
+            ssh_executor, storage_class, ssh_config.wait_command_timeout
+        )
+        assert sc_check.ok, (
+            f"A-sc: StorageClass {storage_class!r} (helm_extra_sets "
+            "artifact.storageClassName) does not exist on the cluster; "
+            "deployment would fail at volume provisioning"
+        )
+
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
     if request.config.getoption("--resume", default=False) and _combo_passed_before(
         evidence_writer, combo, packages
@@ -2083,6 +2179,21 @@ def test_deploy_sdp(
             "A-harbor: node harbor registry access DaemonSet not ready "
             f"(status={node_ds.get('status')!r}, see evidence.harbor.node_access_ds)"
         )
+
+        # runner Job 四镜像在位（A-images）：防 registry 重装/清库后备货漂移；
+        # 缺失带清单 SKIP——属运行时依赖非部署链依赖，但缺货跑部署会留 ImagePullBackOff 假象
+        job_images = check_job_images(
+            ssh_executor,
+            common_config.registry_harbor,
+            ssh_config.wait_command_timeout,
+        )
+        harbor_evidence["job_images_missing"] = job_images["missing"]
+        if job_images["missing"]:
+            pytest.skip(
+                "A-images: runner job images missing from harbor "
+                f"{common_config.registry_harbor.addr}/{common_config.registry_harbor.project}: "
+                f"{job_images['missing']}; stock via stock-images.sh --only job-images"
+            )
 
     # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
     pull_secret = ensure_pull_secret(
@@ -2196,6 +2307,25 @@ def test_deploy_sdp(
         ), f"A5: {component} image tag is not {version}: {state.image_refs.get(component)!r}"
         assert state.ready.get(component) is True, f"A6: {component} pods are not ready"
 
+    # 平台入口网关探针（A-gateway）：HTTPRoute 在位 + 入口域名可达
+    # （api_base_url 取自配置 api 段，留空则只查 HTTPRoute 在位）
+    gateway = probe_ingress_gateway(
+        ssh_executor,
+        namespace,
+        api_config.api_base_url,
+        ssh_config.wait_command_timeout,
+    )
+    assert gateway["routes_ok"], (
+        f"A-gateway: hub/console HTTPRoute not found in {namespace}: "
+        f"{gateway['routes']}"
+    )
+    if api_config.api_base_url:
+        assert gateway["entry_ok"], (
+            "A-gateway: entry probe via "
+            f"{api_config.api_base_url}/users returned "
+            f"{gateway['entry_http_code']!r} (gateway data plane or hub unhealthy)"
+        )
+
     evidence_writer.write_json(
         f"deploy-sdp-{combo}.json",  # 组合维度进文件名，四次运行互不覆盖
         {
@@ -2214,6 +2344,10 @@ def test_deploy_sdp(
             "harbor": harbor_evidence,
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
             "stock": [asdict(step) for step in stock_steps],
+            "job_images_missing": harbor_evidence.get("job_images_missing")
+            if harbor_evidence is not None
+            else None,
+            "gateway": gateway,
             "steps": [asdict(step) for step in steps],
             "converge": asdict(state),
         },
