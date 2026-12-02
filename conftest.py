@@ -81,6 +81,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Enable tests marked destructive (real deploy, cleanup, certificate rotation).",
     )
+    group.addoption(
+        "--resume",
+        action="store_true",
+        default=False,
+        help=(
+            "Resume mode: skip combos already PASSED with the same package "
+            "stamps, and skip the pre-deploy cleanup for combos being "
+            "continued (partial state is kept, converge asserts still run)."
+        ),
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

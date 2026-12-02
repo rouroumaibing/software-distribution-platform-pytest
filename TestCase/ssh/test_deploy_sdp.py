@@ -12,15 +12,14 @@ import json
 import re
 import shlex
 from dataclasses import asdict, dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from testkit.ssh.executor import SSHExecutor, SSHResult
-from testkit.utils.wait import WaitHelper, WaitTimeout
-
 from common.clients import detect_runtime
 from common.config_models import DbConfig, VersionRegistry
+from testkit.ssh.executor import SSHExecutor, SSHResult
+from testkit.utils.wait import WaitHelper, WaitTimeout
 
 pytestmark = [pytest.mark.ssh, pytest.mark.destructive]
 
@@ -31,6 +30,50 @@ _PACKAGE_NAME = re.compile(
     r"(?P<arch>amd64|arm64)_(?P<stamp>\d{14})\.tar\.gz$"
 )
 _ARCH_MAP = {"x86_64": "amd", "aarch64": "arm"}
+
+
+# ---------- 续跑日志（--resume 断点续跑的完成判据载体） ----------
+# 语义（用例独立性裁定）：清理永远全做，A0 不因续跑跳过——部署用例之间必须
+# 状态隔离；--resume 仅跳过「已 PASS 且包指纹未变」的组合，失败组合从干净
+# 状态全量重跑。包指纹变化（新包上传）自动失效旧记录。
+
+
+def _packages_stamp(packages: dict[str, Any]) -> str:
+    """Stable fingerprint of the selected package set (component:build_stamp)."""
+    return "|".join(
+        f"{component}:{packages[component].build_stamp}"
+        for component in sorted(packages)
+    )
+
+
+def _journal_path(evidence_writer: Any, combo: str) -> Path:
+    # journal 挂 writer.root（跨调用稳定），不挂 dir（dir 带 run stamp，每次运行新建）
+    return Path(evidence_writer.root) / f".journal-{combo}.json"
+
+
+def _combo_passed_before(
+    evidence_writer: Any, combo: str, packages: dict[str, Any]
+) -> bool:
+    path = _journal_path(evidence_writer, combo)
+    if not path.exists():
+        return False
+    try:
+        entry = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(entry.get("passed")) and entry.get("stamp") == _packages_stamp(packages)
+
+
+def _record_combo_passed(
+    evidence_writer: Any, combo: str, packages: dict[str, Any]
+) -> None:
+    _journal_path(evidence_writer, combo).write_text(
+        json.dumps(
+            {"passed": True, "stamp": _packages_stamp(packages)},
+            sort_keys=True,
+        )
+        + "\n"
+    )
 
 # ---------- 安装前清理（真源：env 仓 prod-deplyment/clean-without-harbor.sh 的 T2R+T2U） ----------
 CLEANUP_RELEASES = ("console", "runner", "hub")  # 卸载顺序先应用后数据；hub 最后（连带 keycloak 子 chart）
@@ -905,8 +948,14 @@ def resolve_harbor_bootstrap_base(
 
 
 def _harbor_already_ready(executor: SSHExecutor, timeout: float) -> bool:
-    """harbor ns 全部 Deployment 副本满员即视为就绪（ns 不存在/未装 → False）。"""
+    """harbor release 在且全部 Deployment 副本满员才视为就绪。
+
+    只看副本满员不够：harbor-gateway 的 Envoy 数据面 Deployment 是 kubectl apply
+    装的（不随 helm uninstall 移除），release 已卸时它仍 1/1 ready，会把
+    "仅剩网关、harbor 本体已卸"的残留态误判为就绪 → 对不存在的 core 登录必炸。
+    """
     probe = executor.execute(
+        "helm -n harbor list -q 2>/dev/null | grep -qx harbor && "
         "kubectl -n harbor get deploy -o jsonpath="
         "'{range .items[*]}{.status.readyReplicas}/{.spec.replicas}{\"\\n\"}{end}'",
         timeout=timeout,
@@ -1169,6 +1218,30 @@ def deploy_harbor(
             evidence["steps"].append(ns)
             if not ns.ok:
                 raise RuntimeError(f"create ns harbor failed: {ns.stderr.strip()}")
+
+            # 0c) 残留 PVC 清理：release 不存在但 PVC 在 = 卸载残留。bitnami chart
+            #     只在 DB 未初始化时种子 admin 密码（"already has its encrypted
+            #     password"），旧 DB 的旧密码与新 secret 的随机密码错位 → 登录
+            #     永久 401。按显式名单删（--all 类批量删除不做）。
+            pvc_q = executor.execute(
+                "kubectl -n harbor get pvc -o jsonpath='{.items[*].metadata.name}'",
+                timeout=timeout,
+            )
+            evidence["steps"].append(pvc_q)
+            stale_pvcs = pvc_q.stdout.split()
+            evidence["stale_pvcs_removed"] = []
+            if stale_pvcs:
+                names = " ".join(shlex.quote(name) for name in stale_pvcs)
+                pvc_del = executor.execute(
+                    f"kubectl -n harbor delete pvc {names} --wait=false",
+                    timeout=timeout,
+                )
+                evidence["steps"].append(pvc_del)
+                if not pvc_del.ok:
+                    raise RuntimeError(
+                        f"stale harbor PVC cleanup failed: {pvc_del.stderr.strip()}"
+                    )
+                evidence["stale_pvcs_removed"] = stale_pvcs
 
             # 1) bootstrap 拉取凭据（harbor pod 从 bootstrap 仓库拉 bitnamilegacy 镜像）
             bootstrap_host = bootstrap_base.split("/")[0]
@@ -1884,6 +1957,7 @@ def ensure_keycloak_from_bundle(
     ids=[combo_token(*combo) for combo in COMBO_ORDER],
 )
 def test_deploy_sdp(
+    request: pytest.FixtureRequest,
     db_mode: str,
     registry_mode: str,
     ssh_executor: SSHExecutor,
@@ -1939,6 +2013,15 @@ def test_deploy_sdp(
         ssh_config.timeout,
         skip_login_probe=(registry_mode == "local"),
     )
+
+    # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
+    if request.config.getoption("--resume", default=False) and _combo_passed_before(
+        evidence_writer, combo, packages
+    ):
+        pytest.skip(
+            f"resume: combo {combo} already PASSED with package stamp "
+            f"{_packages_stamp(packages)!r}"
+        )
 
     clean_evidence: CleanEvidence | None = None
     if common_config.clean_before_install:
@@ -2135,3 +2218,5 @@ def test_deploy_sdp(
             "converge": asdict(state),
         },
     )
+    # 收敛断言全过后记 journal，--resume 据此跳过该组合（包指纹变了记录即失效）
+    _record_combo_passed(evidence_writer, combo, packages)
