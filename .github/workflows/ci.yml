@@ -27,9 +27,9 @@ jobs:
     name: lint + collect + config-smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
@@ -73,16 +73,20 @@ jobs:
           tmp = pathlib.Path(tempfile.mkdtemp()) / 'config.yaml'
           tmp.write_text(yaml.safe_dump(doc))
           from testkit import ConfigRegistry
-          from common.config_models import CommonConfig, NodeConfig, SshConfig
+          # 与 conftest 的真实注册一一对应：common->CommonConfig, api->ApiConfig
+          from common.config_models import CommonConfig, ApiConfig, NodeConfig, SshConfig
           def load(env):
               r = ConfigRegistry(tmp, env=env)
-              r.register(['api'], CommonConfig, 'sdp_config')
+              r.register(['common'], CommonConfig, 'common_config')
+              r.register(['api'], ApiConfig, 'sdp_config')
               r.register(['ssh'], SshConfig, 'ssh_config')
               r.register(['node'], NodeConfig, 'node_config')
-              return r.get('sdp_config'), r.get('ssh_config'), r.get('node_config')
-          _, s_env, _ = load('cloud')
-          _, s_def, _ = load('default')
+              return r.get('common_config'), r.get('sdp_config'), r.get('ssh_config'), r.get('node_config')
+          c_def, _, _, _ = load('default')
+          assert c_def.web_base_url, c_def.web_base_url
+          _, _, s_env, _ = load('cloud')
+          _, _, s_def, _ = load('default')
           assert s_env.public_host == '203.0.113.10', s_env.public_host
           assert s_def.public_host == '198.51.100.10', s_def.public_host
-          print('config smoke OK: envs overlay 与 default 段解析正常')
+          print('config smoke OK: common/api/ssh/node 四段注册与 envs overlay 解析正常')
           EOF

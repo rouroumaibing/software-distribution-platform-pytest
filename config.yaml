@@ -59,7 +59,6 @@ default:
 
   api:                              # hub API 与浏览器访问
     api_base_url: "https://www.sdpworkflow.com/api/v1"
-    web_base_url: "https://www.sdpworkflow.com"  # 浏览器侧入口（UI 用例与 artifact 下载基准；与 api_base_url 同域不同路径）
     verify_tls: false
     user: "admin"
     password: "${SDP_E2E_PASS:-}"
