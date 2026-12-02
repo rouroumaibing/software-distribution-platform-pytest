@@ -42,7 +42,7 @@ default:
       - "database-remote_registry-remote"
       - "database-remote_registry-local"
     db_external:                    # db_mode=remote 时的外部数据库连接信息（RDS 语义：不与服务同址的任意 PG）
-      host: "${DB_EXT_HOST:-}"
+      host: "192.168.0.141"
       port: 5432
       user: "root"
       password: "${DB_EXT_PASSWORD:-}"

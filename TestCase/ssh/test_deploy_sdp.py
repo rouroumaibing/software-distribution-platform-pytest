@@ -628,8 +628,7 @@ def resolve_db_config(common_config: Any, db_mode: str) -> Any:
         db = common_config.db_external
         if not db.host:
             pytest.skip(
-                "db_mode=remote but db_external.host is empty "
-                "(set DB_EXT_HOST in .env or edit config.yaml)"
+                "db_mode=remote but db_external.host is empty (edit config.yaml)"
             )
         return db
     if not common_config.db_host:
