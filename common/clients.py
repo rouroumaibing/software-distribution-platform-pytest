@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import requests
 from testkit import CookieAuth, HTTPClient
 
-from .config_models import CommonConfig
+from .config_models import ApiConfig
 
 if TYPE_CHECKING:
     from testkit.ssh.executor import SSHExecutor
@@ -26,8 +26,9 @@ class HubClient:
     bypasses the auth path by inventing a token.
     """
 
-    def __init__(self, config: CommonConfig) -> None:
+    def __init__(self, config: ApiConfig, timeout: float = 60.0) -> None:
         self.config = config
+        self.timeout = timeout
         self.cookie_value: str | None = None
         self._session = requests.Session()
         self._session.verify = config.verify_tls
@@ -38,7 +39,7 @@ class HubClient:
         return HTTPClient(
             self.config.api_base_url,
             auth=auth,
-            timeout=self.config.timeout,
+            timeout=self.timeout,
             verify=self.config.verify_tls,
         )
 
@@ -51,7 +52,7 @@ class HubClient:
             )
         url = self.config.api_base_url.rstrip("/") + "/auth/login"
         response = self._session.post(
-            url, json={"username": user, "password": secret}, timeout=self.config.timeout
+            url, json={"username": user, "password": secret}, timeout=self.timeout
         )
         match = re.search(r"sdp_sess=([^;]+)", response.headers.get("Set-Cookie", ""))
         if response.status_code != 200 or not match:
@@ -153,7 +154,7 @@ class PgClient:
     def query(self, sql: str) -> list[str]:
         output = self._run(
             f"kubectl exec -n {shlex.quote(self.namespace)} {shlex.quote(self.pod_name)} "
-            f"-- psql -U sdp -d sdp -t -A -c {shlex.quote(sql)}"
+            f"-- psql -U postgresql -d CMDB -t -A -c {shlex.quote(sql)}"
         )
         return [line for line in output.splitlines() if line.strip()]
 

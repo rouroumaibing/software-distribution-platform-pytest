@@ -31,6 +31,33 @@ UI 只证明「人能走通」，组合穷举归 API 层。
 - `common/contract_runner.py` 是唯一判定点，观测里出现 `ok/spec/target/positive/forbidden/reason` 直接拒绝；
 - `knownGap` 是状态标记，不是 PASS，也不能把失败洗成 PASS。
 
+## 命名约定
+
+### 函数名公式
+
+`test_<被测对象>_<场景/条件>_<预期结果>`，英文 snake_case；名字超过约 50 字符即信号——多出的维度应改为 parametrize 参数，不是名字的一部分。中文说明落 docstring 第一行（pytest 用它作报告标题）；parametrize `ids` 一律用 ASCII 英文 token（与配置键/过滤词共用同一真源，`-k` 过滤、终端与各报告工具兼容），中文对照写进 ids 旁的注释，不进 id 本身。禁止中文函数名与中文 id；test 函数不返回值（返回值触发 PytestReturnNotNoneWarning）。
+
+全链路场景用例（一个模块对应一份 `design/<层>/<同名>.md` 设计文档）以模块名承载场景，函数名允许只含对象与预期（如 `test_deploy_sdp`）；命名公式约束新增用例，存量不改名（文件名 / 设计文档 / 证据键已绑定）。
+
+### 动词词表
+
+全仓统一，不混用 check_ / verify_ / assert_：
+
+| 意图 | 动词 |
+|---|---|
+| 正常路径 | connects / creates / loads / persists / pushes / converges |
+| 异常路径 | raises / rejects / fails / refuses |
+| 降级 / 兜底 | falls_back_to / retries / skips |
+| 配置读取 | reads_from_config / loads_from_file / overrides |
+
+### 维度与参数化
+
+部署形态、架构（amd64/arm64）、组件等维度组合进 `parametrize` 的 `ids`，不进函数名；准备逻辑随维度变化时用 `indirect=True` 参数化把差异封进 fixture。独立行为（配置文件缺失报错、配置文件优先于环境变量之类）单独成用例，不作为维度。
+
+### marker 与目录
+
+marker 一律使用 `pytest.ini` 已注册集合（api / ssh / ui / baseline / readonly / requires_cloud / mutating / destructive / known_gap）；`--strict-markers` 下未注册 marker 直接报错，新 marker 先注册再用。目录分层由 `TestCase/{api,ssh,ui}` 与设计文档映射承载，不在其下再建产品维度子树。
+
 ## 运行方式
 
 ```bash

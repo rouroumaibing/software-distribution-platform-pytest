@@ -1,16 +1,77 @@
-"""Typed configuration sections shared by all three test layers."""
+"""Typed configuration sections shared by all three test layers.
+
+Each class binds one top-level section under ``default`` via ConfigRegistry;
+field placement mirrors config.yaml so a field's section is visible from its model.
+"""
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
+
+
+class DbConfig(BaseModel):
+    """Database connection info; ``password``/``sslmode`` feed the chart's postgres.* values."""
+
+    host: str = ""
+    port: int = 5432
+    user: str = "sdp"
+    password: str = ""  # ${VAR:-} 引 .env；经 helm --set 注入（与 env 部署真源 postgres.pwd 同型）
+    dbname: str = "sdp"
+    sslmode: str = "disable"
+
+
+class RegistryHarborConfig(BaseModel):
+    """Self-hosted harbor inputs (``registry_mode=local``).
+
+    ``chart_path``/``ca_cert_dir`` are node-side paths (env repo assets uploaded
+    beforehand); the admin password is never configured here — the bitnami chart
+    generates it randomly and it is retrieved from the harbor-core secret.
+    """
+
+    addr: str = "harbor.sdpworkflow.com"
+    project: str = "sdp"
+    # harbor 网关数据面 envoy 镜像引用；空 = 代码默认 quay ref。quay 不可达环境
+    # 经镜像源备货后指向备货 ref（guard 核验与 gateway 渲染共用此值）。
+    envoy_image: str = ""
+    chart_path: str = "/root/sdp/harbor-27.0.3.tgz"  # env 仓 harbor/harbor-27.0.3.tgz 上传到节点
+    ca_cert_dir: str = "/root/cert-work/certs"  # cert-create.sh 产物目录（含 harbor.crt/key 与 CA）
+    bootstrap_image_registry: str = ""  # harbor chart 镜像的 bootstrap 仓库；空 = registry_addr/project
+    bootstrap_image_project: str = ""  # bootstrap 镜像项目；空 = bootstrap_image_registry 单段仓库
 
 
 class CommonConfig(BaseModel):
-    """Hub API and browser connection settings."""
+    """Cross-layer settings (``default.common``): timeouts, logging, images, registry."""
+
+    web_base_url: str
+    arch_mode: str = "x86"  # x86 / arm / multi-arch
+    client_timeout: float = 60.0  # Hub HTTP + PG kubectl single-operation timeout
+    skip_cleanup_on_failure: bool = False
+    log_verbosity: int = 0
+    wait_timeout: float = 30.0
+    wait_interval: float = 1.0
+    token_refresh_buffer_seconds: int = 500
+    registry_addr: str = ""
+    registry_project: str = ""
+    default_image: str = ""
+    helm_extra_sets: str = ""  # 附加 helm --set（空格分隔 k=v），如环境级 storageClass 覆盖
+    clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）
+    create_cert_secrets: bool = True  # 部署前从 /root/sdp/certs 证书文件幂等重建 5 个 TLS/CA secret（文件为真源，覆盖已存在）
+    db_host: str = ""  # 自建 PG 的数据库地址（db_mode=local 时的探针目标；留空跳过就绪检查）
+    db_port: int = 5432
+    db_user: str = "postgresql"
+    db_mode: str = "local"  # local=部署集群内 PG | remote=对接外部库（连接信息走 db_external）
+    registry_mode: str = "remote"  # remote=外部 OCI 仓库（registry_addr/project）| local=部署集群内 harbor
+    active_combos: list[str] = [
+        "database-local_registry-remote"
+    ]  # 当次真跑的部署组合；parametrize 全矩阵生成 4 id，未列出的 SKIP（k8s e2e focus 语义）
+    db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
+    registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
+
+
+class ApiConfig(BaseModel):
+    """Hub API and browser connection settings (``default.api``)."""
 
     api_base_url: str
-    web_base_url: str
-    timeout: float = 60.0
     verify_tls: bool = False
     user: str = "admin"
     password: str = ""
@@ -21,12 +82,6 @@ class CommonConfig(BaseModel):
     namespace: str = "sdp-workflow"
     pg_pod: str = ""
     evidence_dir: str = "evidence"
-    skip_cleanup_on_failure: bool = False
-    log_verbosity: int = 0
-    wait_timeout: float = 30.0
-    wait_interval: float = 1.0
-    token_refresh_buffer_seconds: int = 500
-    default_image: str = ""
 
 
 class SshConfig(BaseModel):
@@ -42,6 +97,7 @@ class SshConfig(BaseModel):
     private_host: str = ""
     username: str = "root"
     password: str = ""
+    key_filename: str = ""  # 私钥路径；纯公钥免密的主机填 ~/.ssh/id_ed25519 等
     timeout: float = 10.0
     wait_command_timeout: float = 60.0
     wait_resources_timeout: float = 120.0
@@ -71,3 +127,25 @@ class NodeConfig(BaseModel):
 
     remote_work: str
     gate_evidence_glob: str = "gate-evidence/*/summary.txt"
+
+
+class PackagePaths(BaseModel):
+    """Per-architecture remote globs for one package variant."""
+
+    amd: str
+    arm: str
+
+
+class ComponentPackages(BaseModel):
+    """One component's package candidates in ``version_registry``.
+
+    ``packages`` maps a variant name (``main``) to per-arch remote globs.
+    """
+
+    type: str
+    version: str
+    packages: dict[str, PackagePaths]
+
+
+class VersionRegistry(RootModel[dict[str, dict[str, ComponentPackages]]]):
+    """Top-level ``version_registry``: version identity -> component -> entry."""

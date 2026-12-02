@@ -16,11 +16,49 @@ envs:                               # 其他环境的跳板机登记表（可选
       password: "${SDP_SSH_CLOUD_PASSWORD:-}"
 
 default:
-  api:                              # hub API 与浏览器访问
-    api_base_url: "https://www.sdpworkflow.com/api/v1"
+  common:
     web_base_url: "https://www.sdpworkflow.com"
     arch_mode: "x86" # x86 / arm / multi-arch
-    timeout: 60.0
+    client_timeout: 60.0            # 客户端单次操作超时：Hub HTTP 请求 + PG kubectl 命令
+    skip_cleanup_on_failure: false  # 用例失败时跳过资源清理、保留现场
+    log_verbosity: 0                # 日志详细度 0-5：0=WARNING 2=API 摘要 4=完整响应 5=链路追踪
+    wait_timeout: 30.0              # 异步操作统一轮询超时（秒）
+    wait_interval: 1.0              # 异步操作统一轮询间隔（秒）
+    token_refresh_buffer_seconds: 500  # 会话提前刷新缓冲（秒）
+    registry_addr: "swr.cn-north-4.myhuaweicloud.com"
+    registry_project: "sdp-2026"
+    default_image: ""               # 测试镜像可配（pipeline/task 用例缺省镜像）<registry_addr>/<registry_project>/<default_image>
+    helm_extra_sets: "artifact.storageClassName=csi-disk keycloak.image.repository=swr.cn-north-4.myhuaweicloud.com/sdp-2026/keycloak image.pullPolicy=Always"  # 云上：CCE 无默认 SC（PG manifest/harbor PVC 用 csi-disk）；hub 多实例默认 pvcEnabled=false（制品盘不建不挂，RWO×多副本 Multi-Attach + 字节不一致），制品功能待 driver=s3 接 OBS；keycloak 镜像走 SWR；同 tag 重推必须 Always 强拉（IfNotPresent 会吃节点旧缓存）
+    clean_before_install: true      # 部署前清理旧部署面（release+secret+PVC 全清、不保留数据）；postgres/Gateway/Envoy 共享设施为周边服务不动
+    create_cert_secrets: true       # 部署前从 /root/sdp/certs 幂等重建 console-ingress-tls/console-tls/hub-tls/hub-keycloak-tls/sdp-ca（证书文件为真源，覆盖已存在）
+    db_host: "postgres.sdp-workflow.svc"  # 自建 PG 地址（db_mode=local 的探针目标；留空则前置检查跳过 DB 就绪项）
+    db_port: 5432
+    db_user: "postgresql"
+    db_mode: "local"                # local=部署集群内 PG（deploy_postgresql）| remote=对接外部库（连接信息走 db_external）
+    registry_mode: "remote"         # remote=外部 OCI 仓库（registry_addr/registry_project，节点须先 login）| local=部署集群内 harbor（registry_harbor）
+    active_combos:                  # 当次真跑的部署组合；parametrize 全矩阵 4 id，未列出的 SKIP（k8s e2e focus 语义）
+      - "database-local_registry-remote"
+      - "database-local_registry-local"
+      - "database-remote_registry-remote"
+      - "database-remote_registry-local"
+    db_external:                    # db_mode=remote 时的外部数据库连接信息（RDS 语义：不与服务同址的任意 PG）
+      host: "${DB_EXT_HOST:-}"
+      port: 5432
+      user: "root"
+      password: "${DB_EXT_PASSWORD:-}"
+      dbname: "CMDB"                # 【真源=外部库本身】库名大写 CMDB（用户确认）；真跑 DB 探针实际验证
+      sslmode: "disable"
+    registry_harbor:                # registry_mode=local 时的仓库与部署输入
+      addr: "harbor.sdpworkflow.com"
+      project: "sdp"
+      chart_path: "/root/sdp/harbor-27.0.3.tgz"       # env 仓 harbor/harbor-27.0.3.tgz 上传到节点此路径
+      ca_cert_dir: "/root/cert-work/certs"            # cert-create.sh 产物目录（含 harbor.crt/key 与共享 CA）
+      bootstrap_image_registry: ""                    # harbor chart 镜像 bootstrap 仓库；空=registry_addr/registry_project
+      bootstrap_image_project: ""                     # bootstrap 镜像项目；空=bootstrap_image_registry 单段仓库
+      envoy_image: "swr.cn-north-4.myhuaweicloud.com/sdp-2026/envoyproxy/envoy:distroless-v1.36.4"  # 网关数据面镜像（quay 节点不可达，经镜像源备货）
+
+  api:                              # hub API 与浏览器访问
+    api_base_url: "https://www.sdpworkflow.com/api/v1"
     verify_tls: false
     user: "admin"
     password: "${SDP_E2E_PASS:-}"
@@ -31,18 +69,13 @@ default:
     namespace: "sdp-workflow"
     pg_pod: ""                      # 留空则自动发现 PG pod
     evidence_dir: "evidence"
-    skip_cleanup_on_failure: false  # 用例失败时跳过资源清理、保留现场
-    log_verbosity: 0                # 日志详细度 0-5：0=WARNING 2=API 摘要 4=完整响应 5=链路追踪
-    wait_timeout: 30.0              # 异步操作统一轮询超时（秒）
-    wait_interval: 1.0              # 异步操作统一轮询间隔（秒）
-    token_refresh_buffer_seconds: 500  # 会话提前刷新缓冲（秒）
-    default_image: ""               # 测试镜像可配（pipeline/task 用例缺省镜像）
   ssh:                              # SDP 部署节点登录凭据（api 域名与 PG 直查锚定它）
-    public_host: ""                 # 公网地址（优先）
-    public_port: 22
-    private_host: ""                # 私网地址；纯内网环境两个都填私网地址
+    public_host: "1.92.124.255"     # 公网地址（优先）
+    public_port: 30033
+    private_host: "192.168.0.25"    # 私网地址；纯内网环境两个都填私网地址
     username: "root"
     password: "${SDP_SSH_PASSWORD:-}"
+    key_filename: "~/.ssh/id_ed25519"  # 纯公钥免密主机填私钥路径；密码认证则留空
     timeout: 10.0
     wait_command_timeout: 60.0      # 远端命令执行超时（秒）
     wait_resources_timeout: 120.0   # 资源恢复轮询超时（秒）
@@ -55,20 +88,20 @@ version_registry:
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/26.12.0/hub_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/26.12.0/hub_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/hub_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/hub_26.12.0*_arm64*.tar.gz
     console:
       type: base
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/26.12.0/console_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/26.12.0/console_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/console_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/console_26.12.0*_arm64*.tar.gz
     runner:
       type: base
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/26.12.0/runner_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/26.12.0/runner_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/runner_26.12.0*_amd64*.tar.gz
+          arm: /root/sdp/runner_26.12.0*_arm64*.tar.gz
 

@@ -1,0 +1,1917 @@
+"""SSH-layer deployment acceptance test for a versioned SDP release bundle.
+
+The test executes the deployment commands itself over SSH; it never invokes the
+env repository's ``run.sh``. Command execution and runtime convergence are two
+separate phases so a failure can be attributed to a specific remote command.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+import shlex
+from dataclasses import asdict, dataclass, field
+from pathlib import PurePosixPath
+from typing import Any
+
+import pytest
+from testkit.ssh.executor import SSHExecutor, SSHResult
+from testkit.utils.wait import WaitHelper, WaitTimeout
+
+from common.clients import detect_runtime
+from common.config_models import DbConfig, VersionRegistry
+
+pytestmark = [pytest.mark.ssh, pytest.mark.destructive]
+
+COMPONENTS = ("hub", "console", "runner")
+
+_PACKAGE_NAME = re.compile(
+    r"^(?P<component>hub|console|runner)_(?P<version>\d{2}\.\d{2}\.\d+)_"
+    r"(?P<arch>amd64|arm64)_(?P<stamp>\d{14})\.tar\.gz$"
+)
+_ARCH_MAP = {"x86_64": "amd", "aarch64": "arm"}
+
+# ---------- 安装前清理（真源：env 仓 prod-deplyment/clean-without-harbor.sh 的 T2R+T2U） ----------
+CLEANUP_RELEASES = ("console", "runner", "hub")  # 卸载顺序先应用后数据；hub 最后（连带 keycloak 子 chart）
+CLEANUP_SECRETS = (
+    "console-ingress-tls",
+    "console-tls",
+    "hub-tls",
+    "hub-keycloak-tls",
+    "sdp-ca",
+)
+PROTECTED_PVC_NAMES = ("postgres-data",)  # env 仓 postgres.yaml manifest 的 PG 数据卷（周边服务不动）
+PROTECTED_PVC_PREFIXES = ("data-postgres",)  # helm postgresql chart 的 StatefulSet VCT 数据卷（周边服务不动）
+
+# ---------- 内嵌部署模板（真源：env 仓；用例经 SSH 自包含执行，运行期不回读 env 仓） ----------
+# 真源 = env 仓 prod-deplyment/postgres.yaml；占位符由 deploy_postgresql 渲染。
+# PGDATA 指向挂载点子目录：CCE csi-disk 在挂载点根自动建 lost+found，
+# 直接把 PGDATA 设为挂载根会让 initdb 因目录非空而拒绝启动。
+PG_MANIFEST_TEMPLATE = """\
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: __NAMESPACE__
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+__PG_STORAGE_CLASS__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: __NAMESPACE__
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  # RWO 单副本有状态应用的强制策略：RollingUpdate 会先起新 pod 再等旧 pod 退出，
+  # RWO 卷被旧 pod 占着 → 新 pod Multi-Attach 失败、旧 pod 等新 pod Ready → 死锁。
+  # Recreate 先杀旧 pod 再建新 pod，数据卷（clean 保护不删）由新 pod 重新挂载。
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      # Pod 创建时 K8s 会快照 SA 的 imagePullSecrets，之后改 SA 不影响存量 Pod；
+      # 私有 registry 必须在这里显式声明拉取凭据，否则 anonymous 拉取 401。
+      imagePullSecrets:
+        - name: __PULL_SECRET__
+      containers:
+        - name: postgres
+          image: __PG_IMAGE__
+          env:
+            - name: POSTGRES_USER
+              value: postgresql
+            - name: POSTGRES_PASSWORD
+              value: postgresql@123
+            - name: POSTGRES_DB
+              value: CMDB
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "sdp", "-d", "sdp"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: __NAMESPACE__
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+"""
+
+# 真源 = env 仓 harbor/values.yaml（bitnamicharts/harbor 27.0.3）；云上差异点走占位符。
+# 口令策略与真源一致：不写死 adminPassword，chart 随机生成存 Secret，部署后从
+# harbor-core-envvars 取回（deploy_harbor 内完成，凭据不落配置）。
+HARBOR_VALUES_TEMPLATE = """\
+externalURL: https://__EXTERNAL_URL__
+exposureType: proxy
+service:
+  type: ClusterIP
+nginx:
+  tls:
+    enabled: false         # TLS 在 Envoy Gateway 终止，nginx 用 HTTP(80)
+  behindReverseProxy: true # 位于反向代理之后，保留 X-Forwarded-Proto，保证 docker login 的 token 地址为 https
+core:
+  image:
+    repository: bitnamilegacy/harbor-core
+jobservice:
+  image:
+    repository: bitnamilegacy/harbor-jobservice
+portal:
+  image:
+    repository: bitnamilegacy/harbor-portal
+trivy:
+  image:
+    repository: bitnamilegacy/harbor-adapter-trivy
+registry:
+  server:
+    image:
+      repository: bitnamilegacy/harbor-registry
+  controller:
+    image:
+      repository: bitnamilegacy/harbor-registryctl
+persistence:
+  enabled: true
+  resourcePolicy: keep
+  persistentVolumeClaim:
+    registry:
+      size: 50Gi
+      storageClass: __STORAGE_CLASS__
+    database:
+      storageClass: __STORAGE_CLASS__
+    redis:
+      storageClass: __STORAGE_CLASS__
+    jobservice:
+      storageClass: __STORAGE_CLASS__
+    trivy:
+      storageClass: __STORAGE_CLASS__
+global:
+  # harbor 子图镜像统一走 bootstrap 仓库（docker.io 直连不通的环境必须预先备货）；
+  # image.repository 只写 bitnamilegacy/<name>（不带仓库前缀），由 global.imageRegistry 统一拼。
+  imageRegistry: __IMAGE_REGISTRY__
+  security:
+    allowInsecureImages: true
+  # postgresql/redis 子 chart 的 PVC 不吃 harbor 本体 persistence.* 键，
+  # 只认 bitnami global.defaultStorageClass；子 chart 私仓拉取凭据同理走
+  # global.imagePullSecrets（bitnami common 全链路透传）。
+  defaultStorageClass: __STORAGE_CLASS__
+  imagePullSecrets:
+    - name: __PULL_SECRET_NAME__
+__BOOTSTRAP_PULL_SECRET_LINES__
+"""
+
+# 真源 = env 仓 harbor/harbor-gateway.yaml（自包含：独立 GatewayClass/EnvoyProxy/Gateway/HTTPRoute，
+# 不引用 sdp 网关基础设施）；云上差异点 = envoy 数据面镜像（本地 localhost:5000 bootstrap，
+# 云上直接拉 quay——节点 quay 直连已实测可达）。
+HARBOR_GATEWAY_TEMPLATE = """\
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: harbor-eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: harbor-eg
+    namespace: __NAMESPACE__
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: harbor-eg
+  namespace: __NAMESPACE__
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          image: __ENVOY_IMAGE__
+        # envoy 数据面镜像在私有 bootstrap 仓库：匿名拉取 401，挂节点 pull secret
+        pod:
+          imagePullSecrets:
+            - name: __PULL_SECRET_NAME__
+      envoyService:
+        type: NodePort
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: harbor-gateway
+  namespace: __NAMESPACE__
+spec:
+  gatewayClassName: harbor-eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: __EXTERNAL_URL__
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: __EXTERNAL_URL__
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: harbor-tls      # deploy_harbor 从 cert 产物目录创建，与 Gateway 同 namespace
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: harbor-http-redirect
+  namespace: __NAMESPACE__
+spec:
+  parentRefs:
+    - name: harbor-gateway
+      sectionName: http
+  hostnames:
+    - __EXTERNAL_URL__
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: harbor
+  namespace: __NAMESPACE__
+spec:
+  parentRefs:
+    - name: harbor-gateway
+      sectionName: https
+  hostnames:
+    - __EXTERNAL_URL__
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      timeouts:
+        request: 0s               # 不限制请求超时，避免大镜像层推送被中断
+      backendRefs:
+        - name: harbor
+          port: 80
+"""
+
+# harbor 数据面 envoy 镜像（云上：节点直连 quay 已实测可达；本地真源走 localhost:5000 bootstrap）
+HARBOR_ENVOY_IMAGE = "quay.io/envoyproxy/envoy:distroless-v1.36.4"
+
+
+@dataclass
+class CleanEvidence:
+    """Pre-install cleanup record; ``leftover_*`` are recomputed on every probe."""
+
+    steps: list[SSHResult] = field(default_factory=list)
+    releases_removed: list[str] = field(default_factory=list)
+    secrets_removed: list[str] = field(default_factory=list)
+    protected_pvcs: list[str] = field(default_factory=list)
+    leftover_releases: list[str] = field(default_factory=list)
+    leftover_secrets: list[str] = field(default_factory=list)
+    leftover_pvcs: list[str] = field(default_factory=list)
+
+
+def _pvc_protected(name: str) -> bool:
+    """Peripheral data volumes (postgres) are never cleaned."""
+    return name in PROTECTED_PVC_NAMES or name.startswith(PROTECTED_PVC_PREFIXES)
+
+
+def _resource_names(result: SSHResult) -> set[str]:
+    """Extract ``metadata.name`` from a kubectl ``-o json`` listing."""
+    payload = _parse_json(result.stdout)
+    names: set[str] = set()
+    for item in payload.get("items", []):
+        if isinstance(item, dict):
+            name = item.get("metadata", {}).get("name")
+            if name:
+                names.add(str(name))
+    return names
+
+
+def _helm_release_names(result: SSHResult) -> set[str]:
+    """Extract release names from ``helm list -o json`` (a JSON array)."""
+    if not result.stdout.strip().startswith("["):
+        return set()
+    rows = json.loads(result.stdout)
+    return {
+        str(row.get("name")) for row in rows if isinstance(row, dict) and row.get("name")
+    }
+
+
+def clean_sdp(
+    executor: SSHExecutor,
+    namespace: str,
+    timeout: float,
+    interval: float,
+    poll_timeout: float,
+) -> CleanEvidence:
+    """Wipe the previous platform deployment face so installation starts fresh.
+
+    Scope (T2R + T2U, no data kept): helm releases console/runner/hub (hub
+    cascades the keycloak subchart), the five TLS/CA secrets, and every PVC in
+    the namespace except protected peripheral volumes. Gateway, postgres and
+    Envoy shared infrastructure are peripheral and stay untouched. Uninstall
+    runs without ``--wait``; convergence is proven by the polling probe, so a
+    slow volume detach surfaces as leftover state instead of a killed command.
+    """
+    evidence = CleanEvidence()
+    ns = shlex.quote(namespace)
+
+    exists = executor.execute(f"kubectl get namespace {ns} -o name", timeout=timeout)
+    evidence.steps.append(exists)
+    if not exists.ok:
+        return evidence  # namespace 不存在＝全新集群，无旧部署面可清
+
+    listed = executor.execute(f"helm list -n {ns} -o json", timeout=timeout)
+    evidence.steps.append(listed)
+    installed = _helm_release_names(listed) if listed.ok else set()
+
+    for release in CLEANUP_RELEASES:
+        if release not in installed:
+            continue
+        _run_step(
+            executor,
+            f"helm uninstall {shlex.quote(release)} -n {ns}",
+            evidence,
+            timeout,
+        )
+        evidence.releases_removed.append(release)
+
+    secret_q = executor.execute(f"kubectl get secrets -n {ns} -o json", timeout=timeout)
+    evidence.steps.append(secret_q)
+    if not secret_q.ok:
+        raise RuntimeError(f"clean: list secrets failed: {secret_q.stderr.strip()}")
+    doomed_secrets = sorted(_resource_names(secret_q) & set(CLEANUP_SECRETS))
+    if doomed_secrets:
+        tokens = " ".join(shlex.quote(secret) for secret in doomed_secrets)
+        _run_step(
+            executor,
+            f"kubectl delete secret {tokens} -n {ns} --ignore-not-found",
+            evidence,
+            timeout,
+        )
+        evidence.secrets_removed = doomed_secrets
+
+    pvc_q = executor.execute(f"kubectl get pvc -n {ns} -o json", timeout=timeout)
+    evidence.steps.append(pvc_q)
+    if not pvc_q.ok:
+        raise RuntimeError(f"clean: list PVCs failed: {pvc_q.stderr.strip()}")
+    pvc_names = _resource_names(pvc_q)
+    evidence.protected_pvcs = sorted(name for name in pvc_names if _pvc_protected(name))
+    doomed_pvcs = sorted(name for name in pvc_names if not _pvc_protected(name))
+    if doomed_pvcs:
+        tokens = " ".join(shlex.quote(pvc) for pvc in doomed_pvcs)
+        _run_step(
+            executor,
+            f"kubectl delete pvc {tokens} -n {ns} --ignore-not-found",
+            evidence,
+            timeout,
+        )
+
+    def _probe() -> bool:
+        release_q = executor.execute(f"helm list -n {ns} -o json", timeout=timeout)
+        secret_q = executor.execute(f"kubectl get secrets -n {ns} -o json", timeout=timeout)
+        pvc_q = executor.execute(f"kubectl get pvc -n {ns} -o json", timeout=timeout)
+        for probe in (release_q, secret_q, pvc_q):
+            if not probe.ok:
+                raise RuntimeError(
+                    f"clean probe failed (exit={probe.exit_code}): "
+                    f"{probe.stderr.strip() or probe.stdout.strip()}"
+                )
+        evidence.leftover_releases = sorted(
+            _helm_release_names(release_q) & set(CLEANUP_RELEASES)
+        )
+        evidence.leftover_secrets = sorted(
+            _resource_names(secret_q) & set(CLEANUP_SECRETS)
+        )
+        names = _resource_names(pvc_q)
+        evidence.protected_pvcs = sorted(name for name in names if _pvc_protected(name))
+        evidence.leftover_pvcs = sorted(
+            name for name in names if not _pvc_protected(name)
+        )
+        return not (
+            evidence.leftover_releases
+            or evidence.leftover_secrets
+            or evidence.leftover_pvcs
+        )
+
+    try:
+        WaitHelper(timeout=poll_timeout, interval=interval).until_true(_probe)
+    except WaitTimeout:
+        pass  # 最后快照留在 evidence，A0 断言给出具体残留项
+    return evidence
+
+
+# ---------- 证书 secret 重建（真源：env 仓 deploy-without-harbor.sh cert_phase / deploy-local.sh 接线） ----------
+CERTS_DIR = "/root/sdp/certs"
+# (secret 名, 类型, ((secret key, 证书文件名), ...))；key 命名是 chart volume 挂载契约，禁改
+CERT_SECRET_PLAN: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    ("console-ingress-tls", "tls", (("tls.crt", "console.crt"), ("tls.key", "console.key"))),
+    (
+        "console-tls",
+        "generic",
+        (("ca.crt", "ca.crt"), ("server.crt", "console.crt"), ("server.key", "console.key")),
+    ),
+    ("hub-tls", "generic", (("ca.crt", "ca.crt"), ("server.crt", "hub.crt"), ("server.key", "hub.key"))),
+    (
+        "hub-keycloak-tls",
+        "generic",
+        (("ca.crt", "ca.crt"), ("tls.crt", "hub-keycloak-http.crt"), ("tls.key", "hub-keycloak-http.key")),
+    ),
+    ("sdp-ca", "generic", (("ca.crt", "ca.crt"),)),
+)
+
+
+@dataclass
+class CertEvidence:
+    """Certificate secret rebuild record; ``secrets_created`` follows CERT_SECRET_PLAN order."""
+
+    steps: list[SSHResult] = field(default_factory=list)
+    secrets_created: list[str] = field(default_factory=list)
+
+
+def create_certs(executor: SSHExecutor, namespace: str, timeout: float) -> CertEvidence:
+    """Rebuild the five TLS/CA secrets from the cert files under CERTS_DIR.
+
+    Idempotent: every secret goes through ``create secret --dry-run=client -o yaml |
+    kubectl apply -f -``, so the cluster always converges to the cert files (the
+    single source of truth) even when a secret already exists. Pairs with
+    clean_sdp (which deletes the same five names) to close the fresh-install loop.
+    """
+    evidence = CertEvidence()
+    ns = shlex.quote(namespace)
+
+    # 证书文件就位守卫：接线位置在 check_prerequisites 之后（已 SKIP 过缺失场景），
+    # 这里再探一次让函数独立可复用；-s 拒绝空文件（截断的证书会被 helm 挂载期才暴露）。
+    names = sorted({filename for _, _, mapping in CERT_SECRET_PLAN for _, filename in mapping})
+    probe = executor.execute(
+        f"for f in {' '.join(names)}; do [ -s {shlex.quote(CERTS_DIR)}/$f ] || "
+        f'echo "missing: $f"; done',
+        timeout=timeout,
+    )
+    evidence.steps.append(probe)
+    missing = [
+        line.removeprefix("missing: ")
+        for line in probe.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if missing or not probe.ok:
+        raise RuntimeError(
+            f"cert files not usable under {CERTS_DIR}: "
+            f"{', '.join(missing) or f'probe failed (exit={probe.exit_code})'}"
+        )
+
+    for secret, secret_type, mapping in CERT_SECRET_PLAN:
+        if secret_type == "tls":
+            params = (
+                f"--cert={shlex.quote(CERTS_DIR)}/{mapping[0][1]} "
+                f"--key={shlex.quote(CERTS_DIR)}/{mapping[1][1]}"
+            )
+        else:
+            params = " ".join(
+                f"--from-file={key}={shlex.quote(CERTS_DIR)}/{filename}"
+                for key, filename in mapping
+            )
+        _run_step(
+            executor,
+            f"kubectl create secret {secret_type} {shlex.quote(secret)} -n {ns} "
+            f"{params} --dry-run=client -o yaml | kubectl apply -f -",
+            evidence,
+            timeout,
+        )
+        evidence.secrets_created.append(secret)
+
+    verify = executor.execute(
+        f"kubectl get secret {' '.join(shlex.quote(s) for s in evidence.secrets_created)} "
+        f"-n {ns} -o name",
+        timeout=timeout,
+    )
+    evidence.steps.append(verify)
+    if not verify.ok:
+        raise RuntimeError(
+            f"post-create secret verification failed (exit={verify.exit_code}): "
+            f"{verify.stderr.strip() or verify.stdout.strip()}"
+        )
+    return evidence
+
+
+# ---------- 部署组合矩阵（2×2 = db_mode × registry_mode；用例独立 = 每例完整 clean→部署→收敛） ----------
+# combo token 既是 active_combos 配置键也是 parametrize id（单一真源；ASCII 保证 -k 过滤、
+# 终端与报告兼容）。维度语义：local=随平台部署的自建实例、remote=外部托管实例。
+# 中文对照：database-local=自建PG database-remote=外部PG
+# registry-remote=外部仓库 registry-local=自建Harbor。
+DB_TOKENS = {"local": "database-local", "remote": "database-remote"}
+REGISTRY_TOKENS = {"remote": "registry-remote", "local": "registry-local"}
+COMBO_ORDER: tuple[tuple[str, str], ...] = (
+    ("local", "remote"),
+    ("local", "local"),
+    ("remote", "remote"),
+    ("remote", "local"),
+)
+
+
+def combo_token(db_mode: str, registry_mode: str) -> str:
+    """Stable combo token used in ``default.common.active_combos``.
+
+    Shape: ``<database-local|database-remote>_<registry-local|registry-remote>``.
+    """
+    return f"{DB_TOKENS[db_mode]}_{REGISTRY_TOKENS[registry_mode]}"
+
+
+def resolve_db_config(common_config: Any, db_mode: str) -> Any:
+    """Return the effective DbConfig for the combo; SKIP when its block is unconfigured."""
+    if db_mode == "remote":
+        db = common_config.db_external
+        if not db.host:
+            pytest.skip(
+                "db_mode=remote but db_external.host is empty "
+                "(set DB_EXT_HOST in .env or edit config.yaml)"
+            )
+        return db
+    if not common_config.db_host:
+        pytest.skip("db_mode=local but db_host is empty in default.common")
+    return DbConfig(
+        host=common_config.db_host,
+        port=common_config.db_port,
+        user=common_config.db_user,
+    )
+
+
+def resolve_registry_targets(
+    common_config: Any, registry_mode: str
+) -> tuple[str, str]:
+    """Return ``(addr, project)`` for the combo's registry; SKIP when unconfigured."""
+    if registry_mode == "remote":
+        if not common_config.registry_addr or not common_config.registry_project:
+            pytest.skip("registry_addr/registry_project not configured in default.common")
+        return common_config.registry_addr, common_config.registry_project
+    harbor = common_config.registry_harbor
+    if not harbor.addr or not harbor.project:
+        pytest.skip("registry_harbor.addr/project not configured in default.common")
+    return harbor.addr, harbor.project
+
+
+def db_helm_sets(db: Any) -> list[str]:
+    """helm --set tokens injecting the external DB into hub and keycloak.
+
+    Only used for ``db_mode=remote``; the local path relies on the chart
+    defaults (postgres.sdp-workflow.svc, which deploy_postgresql provides).
+    """
+    return [
+        "--set", f"postgres.host={db.host}",
+        "--set", f"postgres.port={db.port}",
+        "--set", f"postgres.user={db.user}",
+        "--set", f"postgres.pwd={db.password}",
+        "--set", f"postgres.dbname={db.dbname}",
+        "--set", f"postgres.sslmode={db.sslmode}",
+        "--set", f"keycloak.database.hostname={db.host}",
+        "--set", f"keycloak.database.port={db.port}",
+        "--set", f"keycloak.database.username={db.user}",
+        "--set", f"keycloak.database.password={db.password}",
+        "--set", f"keycloak.database.database={db.dbname}",
+    ]
+
+
+def _extra_sets_value(common_config: Any, key: str) -> str:
+    """Extract one ``k=v`` value from ``helm_extra_sets`` (space-separated)."""
+    for token in common_config.helm_extra_sets.split():
+        if token.startswith(f"{key}="):
+            return token.split("=", 1)[1]
+    return ""
+
+
+def _pods_ready(
+    executor: SSHExecutor, namespace: str, selector: str, timeout: float
+) -> bool:
+    """True when at least one pod matches the selector and every pod is ready."""
+    pods = executor.execute(
+        f"kubectl get pods -n {shlex.quote(namespace)} -l {shlex.quote(selector)} -o json",
+        timeout=timeout,
+    )
+    payload = _parse_json(pods.stdout) if pods.ok else {}
+    items = [item for item in payload.get("items", []) if isinstance(item, dict)]
+    return bool(items) and all(
+        item.get("status", {}).get("phase") == "Running"
+        and bool(item.get("status", {}).get("containerStatuses"))
+        and all(
+            bool(container.get("ready"))
+            for container in item.get("status", {}).get("containerStatuses", [])
+        )
+        for item in items
+    )
+
+
+def render_pg_manifest(
+    namespace: str, image_ref: str, pull_secret: str, storage_class: str
+) -> str:
+    """Fill PG_MANIFEST_TEMPLATE; empty ``storage_class`` omits the storageClassName line."""
+    sc_line = f"  storageClassName: {storage_class}\n" if storage_class else ""
+    return (
+        PG_MANIFEST_TEMPLATE.replace("__NAMESPACE__", namespace)
+        .replace("__PG_IMAGE__", image_ref)
+        .replace("__PULL_SECRET__", pull_secret)
+        .replace("__PG_STORAGE_CLASS__\n", sc_line)
+    )
+
+
+def deploy_postgresql(
+    executor: SSHExecutor,
+    namespace: str,
+    image_ref: str,
+    pull_secret: str,
+    storage_class: str,
+    timeout: float,
+    wait_timeout: float,
+) -> DeployEvidence:
+    """Deploy the in-cluster postgres (真源 = env 仓 prod-deplyment/postgres.yaml).
+
+    Rollout readiness is proven by polling (``kubectl rollout status``'s 180s
+    wait does not fit the per-command SSH timeout); a timeout leaves the last
+    probe result to the caller's assertion.
+    """
+    evidence = DeployEvidence()
+    ns = shlex.quote(namespace)
+    manifest = render_pg_manifest(namespace, image_ref, pull_secret, storage_class)
+    remote_manifest = "/tmp/sdp-pg-manifest.yaml"
+    _run_step(
+        executor,
+        f"cat > {remote_manifest} <<'PGEOF'\n{manifest}\nPGEOF",
+        evidence,
+        timeout,
+    )
+    try:
+        _run_step(executor, f"kubectl apply -f {remote_manifest}", evidence, timeout)
+
+        def _probe() -> bool:
+            ready = executor.execute(
+                f"kubectl get deploy/postgres -n {ns} -o json", timeout=timeout
+            )
+            payload = _parse_json(ready.stdout) if ready.ok else {}
+            status = payload.get("status", {})
+            available = status.get("replicas", 0) > 0 and status.get(
+                "readyReplicas", 0
+            ) >= status.get("replicas", 1)
+            evidence.steps.append(ready)
+            return available
+
+        try:
+            WaitHelper(timeout=wait_timeout, interval=5).until_true(_probe)
+        except WaitTimeout:
+            pass  # 最终状态留 evidence，A-pg 断言给出具体失败项
+    finally:
+        executor.execute(f"rm -f {remote_manifest}", timeout=timeout)
+    return evidence
+
+
+PULL_SECRET_NAME = "sdp-registry-auth"
+
+_PULL_SECRET_SCRIPT = """\
+import base64, json, os, subprocess
+HOST = "__REGISTRY_HOST__"
+cfg_path = os.path.join(
+    os.environ.get("DOCKER_CONFIG", os.path.expanduser("~/.docker")), "config.json")
+auth = None
+try:
+    data = json.load(open(cfg_path))
+    for key, entry in (data.get("auths") or {}).items():
+        if HOST in key:
+            auth = entry.get("auth")
+            break
+except Exception:
+    pass
+if not auth:
+    probe = subprocess.run(
+        ["kubectl", "-n", "__HARBOR_NS__", "get", "secret", "harbor-core-envvars",
+         "-o", "jsonpath={.data.HARBOR_ADMIN_PASSWORD}"],
+        capture_output=True, text=True)
+    if probe.returncode == 0 and probe.stdout.strip():
+        pwd = base64.b64decode(probe.stdout.strip()).decode()
+        auth = base64.b64encode(("admin:" + pwd).encode()).decode()
+if not auth:
+    raise SystemExit("no pull credentials for " + HOST)
+user, pwd = base64.b64decode(auth).decode().split(":", 1)
+secret = {
+    "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+    "metadata": {"name": "__SECRET_NAME__", "namespace": "__NAMESPACE__"},
+    "data": {".dockerconfigjson": base64.b64encode(json.dumps(
+        {"auths": {HOST: {"username": user, "password": pwd, "auth": auth}}}).encode()).decode()},
+}
+print(json.dumps(secret))
+"""
+
+
+def ensure_pull_secret(
+    executor: SSHExecutor,
+    namespace: str,
+    registry_host: str,
+    timeout: float,
+    harbor_ns: str = "harbor",
+) -> str:
+    """Idempotently converge the registry pull secret; credentials never leave the node.
+
+    Credential source (first match wins): the node's docker/nerdctl config.json
+    auth entry for the registry host (manual or deploy_harbor's auto login),
+    else the harbor-core-envvars secret's random admin password (self-hosted
+    harbor). The remote script only prints the generated Secret manifest into
+    ``kubectl apply -f -``, so no credential appears in the command string kept
+    in evidence. Returns the secret name; the default SA patch below mirrors the
+    env 真源 pg_phase (patch failure tolerated with the result recorded).
+    """
+    script = (
+        _PULL_SECRET_SCRIPT.replace("__REGISTRY_HOST__", registry_host)
+        .replace("__HARBOR_NS__", harbor_ns)
+        .replace("__SECRET_NAME__", PULL_SECRET_NAME)
+        .replace("__NAMESPACE__", namespace)
+    )
+    result = executor.execute(
+        f"python3 - <<'PSEOF' | kubectl apply -f -\n{script}\nPSEOF", timeout=timeout
+    )
+    if not result.ok:
+        raise RuntimeError(
+            f"pull secret creation failed for {registry_host}: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    ns = shlex.quote(namespace)
+    sa_patch = executor.execute(
+        f"kubectl patch serviceaccount default -n {ns} "
+        f"-p '{{\"imagePullSecrets\":[{{\"name\":\"{PULL_SECRET_NAME}\"}}]}}'",
+        timeout=timeout,
+    )
+    return PULL_SECRET_NAME if sa_patch.ok else f"{PULL_SECRET_NAME} (SA patch failed)"
+
+
+def stock_registry_images(
+    executor: SSHExecutor,
+    runtime: str,
+    registry_base: str,
+    items: tuple[dict[str, str], ...],
+    timeout: float,
+) -> list[SSHResult]:
+    """Pull/load third-party images and push them into ``registry_base``.
+
+    Semantics mirror the env-repo backflow ``prod-deplyment/stock-images.sh``.
+    Item keys: ``kind`` ("pull" or "load"), ``source`` (image ref for pull /
+    tar path for load), ``source_ref`` (tag to re-tag after load), ``target``
+    (repository name without registry), ``tag``.
+    """
+    steps: list[SSHResult] = []
+    for item in items:
+        target = f"{registry_base}/{item['target']}:{item['tag']}"
+        if item["kind"] == "pull":
+            steps.append(executor.execute(f"{runtime} pull {item['source']}", timeout=timeout))
+            source = item["source"]
+        else:
+            steps.append(
+                executor.execute(f"{runtime} load -i {item['source']}", timeout=timeout)
+            )
+            source = item["source_ref"]
+        tagged = steps[-1]
+        if not tagged.ok:
+            raise RuntimeError(
+                f"stock: acquire {source} failed: {tagged.stderr.strip() or tagged.stdout.strip()}"
+            )
+        tag = executor.execute(
+            f"{runtime} tag {shlex.quote(source)} {shlex.quote(target)}", timeout=timeout
+        )
+        steps.append(tag)
+        if not tag.ok:
+            raise RuntimeError(f"stock: tag {target} failed: {tag.stderr.strip()}")
+        push = executor.execute(f"{runtime} push {shlex.quote(target)}", timeout=timeout)
+        steps.append(push)
+        if not push.ok:
+            raise RuntimeError(
+                f"stock: push {target} failed: {push.stderr.strip() or push.stdout.strip()}"
+            )
+    return steps
+
+
+def resolve_harbor_bootstrap_base(
+    harbor_cfg: Any, fallback_registry_base: str
+) -> str:
+    """bootstrap 仓库地址：bootstrap_image_registry/project 优先，回落 registry_addr/project。"""
+    base = fallback_registry_base
+    if harbor_cfg.bootstrap_image_registry.strip():
+        parts = (
+            harbor_cfg.bootstrap_image_registry.strip().rstrip("/"),
+            harbor_cfg.bootstrap_image_project.strip().strip("/"),
+        )
+        base = "/".join(part for part in parts if part)
+    if not base:
+        raise RuntimeError("harbor bootstrap image registry is empty")
+    return base
+
+
+def _harbor_already_ready(executor: SSHExecutor, timeout: float) -> bool:
+    """harbor ns 全部 Deployment 副本满员即视为就绪（ns 不存在/未装 → False）。"""
+    probe = executor.execute(
+        "kubectl -n harbor get deploy -o jsonpath="
+        "'{range .items[*]}{.status.readyReplicas}/{.spec.replicas}{\"\\n\"}{end}'",
+        timeout=timeout,
+    )
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    return bool(lines) and all(
+        line.split("/")[0] == line.split("/")[1] and line.split("/")[1].isdigit()
+        for line in lines
+    )
+
+
+def render_harbor_values(
+    harbor_cfg: Any, bootstrap_base: str, storage_class: str
+) -> str:
+    """渲染 harbor values——guard 镜像核验与 deploy_harbor 共用的唯一真源。
+
+    两边必须吃同一份 values：guard 若只 --set imageRegistry 而不带 repository
+    覆盖（bitnamilegacy/*），枚举的就是 chart 默认 bitnami/* 的 ref，核验对象
+    与安装对象不一致。
+    """
+    return (
+        HARBOR_VALUES_TEMPLATE.replace("__EXTERNAL_URL__", harbor_cfg.addr)
+        .replace("__IMAGE_REGISTRY__", bootstrap_base)
+        .replace("__STORAGE_CLASS__", storage_class)
+        .replace(
+            "__BOOTSTRAP_PULL_SECRET_LINES__",
+            f"  imagePullSecrets:\n  - name: {PULL_SECRET_NAME}\n",
+        )
+    )
+
+
+def _resolve_envoy_image(harbor_cfg: Any) -> str:
+    """harbor 网关数据面镜像引用：配置项优先（registry_harbor.envoy_image），
+    空 = HARBOR_ENVOY_IMAGE 默认值。quay 不可达的环境经镜像源备货后指向备货 ref。"""
+    configured = getattr(harbor_cfg, "envoy_image", "") or ""
+    return configured.strip() or HARBOR_ENVOY_IMAGE
+
+
+def _harbor_missing_images(
+    executor: SSHExecutor, harbor_cfg: Any, bootstrap_base: str, storage_class: str,
+    timeout: float,
+) -> list[str]:
+    """枚举 chart 全部镜像 + envoy 数据面镜像，逐个 manifest inspect；返回缺失清单。
+
+    在 helm install 之前核验——缺镜像时安装必然 ImagePullBackOff，提前 SKIP
+    带精确清单（备货入口 = env 仓 stock-images.sh / 手工 push）。渲染必须带
+    安装侧同款 values（含 allowInsecureImages：bitnami 归档 chart 对 registry
+    替换有防篡改校验，不带该开关 template/install 直接 fail）。
+    """
+    values_text = render_harbor_values(harbor_cfg, bootstrap_base, storage_class)
+    envoy_image = _resolve_envoy_image(harbor_cfg)
+    script = (
+        "RT=$(command -v docker >/dev/null 2>&1 && echo docker || echo nerdctl); "
+        f"cat > /tmp/harbor-values.yaml <<'HVEOF'\n{values_text}\nHVEOF\n"
+        f"helm template harbor {shlex.quote(harbor_cfg.chart_path)} -n harbor "
+        "-f /tmp/harbor-values.yaml 2>/tmp/harbor-tpl.err "
+        "| awk '/^[[:space:]]*image:[[:space:]]/{print $2}' | sort -u "
+        "> /tmp/harbor-images.txt; "
+        '[ -s /tmp/harbor-tpl.err ] && echo "missing: helm template failed: '
+        '$(tail -n 1 /tmp/harbor-tpl.err | tr -d \'\\n\')" >> /tmp/harbor-images.txt; '
+        f"echo {shlex.quote(envoy_image)} >> /tmp/harbor-images.txt; "
+        'if [ ! -s /tmp/harbor-images.txt ]; then echo "missing: <chart rendered no images>"; '
+        'else while IFS= read -r ref; do [ -n "$ref" ] || continue; '
+        '"$RT" manifest inspect "$ref" >/dev/null 2>&1 || echo "missing: $ref"; '
+        "done < /tmp/harbor-images.txt; fi; "
+        "rm -f /tmp/harbor-values.yaml /tmp/harbor-tpl.err /tmp/harbor-images.txt"
+    )
+    result = executor.execute(script, timeout=timeout)
+    if not result.ok:
+        pytest.skip(
+            "harbor image probe failed: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return [
+        line.removeprefix("missing: ")
+        for line in result.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+
+
+def check_selfhosted_harbor_prerequisites(
+    executor: SSHExecutor,
+    harbor_cfg: Any,
+    fallback_registry_base: str,
+    storage_class: str,
+    timeout: float,
+) -> None:
+    """SKIP-guard for ``registry_mode=local``：文件前置 + 安装前镜像核验。
+
+    三类前置，全部在 helm install 之前完成，缺失即带清单 SKIP：
+    ①chart tgz 与 harbor.crt/key 文件存在；②harbor 尚未就绪时，chart 全部镜像
+    与 envoy 数据面镜像已在 bootstrap 仓库（缺镜像 → 安装后 ImagePullBackOff，
+    不能等到轮询超时才发现）；③harbor 已就绪则直接复用（跨组合共享设施）。
+    """
+    checks = (
+        (harbor_cfg.chart_path, "chart"),
+        (f"{harbor_cfg.ca_cert_dir}/harbor.crt", "harbor.crt"),
+        (f"{harbor_cfg.ca_cert_dir}/harbor.key", "harbor.key"),
+    )
+    guard = executor.execute(
+        " ; ".join(
+            f'[ -s {shlex.quote(path)} ] || echo "missing: {label}"'
+            for path, label in checks
+        ),
+        timeout=timeout,
+    )
+    missing = [
+        line.removeprefix("missing: ")
+        for line in guard.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if missing or not guard.ok:
+        pytest.skip(
+            "self-hosted harbor prerequisites missing (upload env repo assets): "
+            + ", ".join(missing or ["probe failed"])
+        )
+    if _harbor_already_ready(executor, timeout):
+        return
+    bootstrap_base = resolve_harbor_bootstrap_base(harbor_cfg, fallback_registry_base)
+    missing_images = _harbor_missing_images(
+        executor, harbor_cfg, bootstrap_base, storage_class, timeout
+    )
+    if missing_images:
+        pytest.skip(
+            "harbor chart images missing in bootstrap registry (stock before install): "
+            + ", ".join(missing_images)
+        )
+
+
+def deploy_harbor(
+    executor: SSHExecutor,
+    runtime: str,
+    harbor_cfg: Any,
+    fallback_registry_base: str,
+    storage_class: str,
+    timeout: float,
+    interval: float,
+    poll_timeout: float,
+) -> dict[str, Any]:
+    """Install self-hosted harbor and prepare node-side push/pull access.
+
+    真源 = env 仓 deploy-local.sh harbor 段（bitnami chart 27.0.3、admin 口令随机生成
+    从 harbor-core-envvars 取回、独立 harbor-gateway 网关暴露）。云上差异点走参数：
+    chart 镜像经 bootstrap 仓库备货（global.imageRegistry），envoy 数据面直拉 quay，
+    节点 DNS 经 /etc/hosts 指网关 svc ClusterIP（本地真源是 CoreDNS rewrite，kind 专属）。
+    Returns an evidence dict; raises RuntimeError on hard failures (caller
+    surfaces them as case failure, not SKIP — harbor install is part of the
+    combo under test).
+    """
+    bootstrap_base = resolve_harbor_bootstrap_base(harbor_cfg, fallback_registry_base)
+    evidence: dict[str, Any] = {"bootstrap": bootstrap_base, "steps": []}
+
+    # 0) 已就绪复用：harbor 跨组合共享（clean_sdp 不卸 harbor release），全部副本
+    #    满员则跳过 install/gateway/就绪等待三段，仅保留 DNS/login/project 幂等收尾
+    already_ready = _harbor_already_ready(executor, timeout)
+    evidence["already_ready"] = already_ready
+    if already_ready:
+        # 复用路径不进安装分支，pods_ready 断言按就绪事实置位（A-harbor 取值来源）
+        evidence["pods_ready"] = True
+
+    workdir = ""
+    steps: list[SSHResult] = []
+    try:
+        if not already_ready:
+            # 0b) harbor ns 先行：pull secret/TLS secret 都建在 harbor ns，
+            #     而 helm 的 --create-namespace 在 install 阶段才建 ns（顺序倒置）
+            ns = executor.execute(
+                "kubectl create ns harbor --dry-run=client -o yaml "
+                "| kubectl apply -f -",
+                timeout=timeout,
+            )
+            evidence["steps"].append(ns)
+            if not ns.ok:
+                raise RuntimeError(f"create ns harbor failed: {ns.stderr.strip()}")
+
+            # 1) bootstrap 拉取凭据（harbor pod 从 bootstrap 仓库拉 bitnamilegacy 镜像）
+            bootstrap_host = bootstrap_base.split("/")[0]
+            pull_secret = ensure_pull_secret(executor, "harbor", bootstrap_host, timeout)
+            evidence["pull_secret"] = pull_secret
+
+            # 2) harbor-tls（cert 产物目录，SAN *.sdpworkflow.com 由 cert-create.sh 保证）
+            cert_dir = shlex.quote(harbor_cfg.ca_cert_dir)
+            tls = executor.execute(
+                f"kubectl create secret tls harbor-tls -n harbor "
+                f"--cert={cert_dir}/harbor.crt --key={cert_dir}/harbor.key "
+                f"--dry-run=client -o yaml | kubectl apply -f -",
+                timeout=timeout,
+            )
+            evidence["steps"].append(tls)
+            if not tls.ok:
+                raise RuntimeError(f"harbor-tls secret failed: {tls.stderr.strip()}")
+
+            # 3) 渲染 values + gateway 并落盘节点（values 与 guard 核验共用 render_harbor_values）
+            values_text = render_harbor_values(harbor_cfg, bootstrap_base, storage_class)
+            gateway_text = (
+                HARBOR_GATEWAY_TEMPLATE.replace("__NAMESPACE__", "harbor")
+                .replace("__EXTERNAL_URL__", harbor_cfg.addr)
+                .replace("__ENVOY_IMAGE__", _resolve_envoy_image(harbor_cfg))
+                .replace("__PULL_SECRET_NAME__", PULL_SECRET_NAME)
+            )
+            mktemp = executor.execute("mktemp -d", timeout=timeout)
+            steps.append(mktemp)
+            if not mktemp.ok:
+                raise RuntimeError(f"mktemp -d failed: {mktemp.stderr.strip()}")
+            workdir = mktemp.stdout.strip()
+            if not workdir:
+                raise RuntimeError("mktemp -d returned an empty workdir")
+            values_step = executor.execute(
+                f"cat > {workdir}/values.yaml <<'HVEOF'\n{values_text}\nHVEOF",
+                timeout=timeout,
+            )
+            steps.append(values_step)
+            if not values_step.ok:
+                raise RuntimeError(f"write harbor values failed: {values_step.stderr.strip()}")
+            gateway_step = executor.execute(
+                f"cat > {workdir}/gateway.yaml <<'HGEOF'\n{gateway_text}\nHGEOF",
+                timeout=timeout,
+            )
+            steps.append(gateway_step)
+            if not gateway_step.ok:
+                raise RuntimeError(f"write harbor gateway failed: {gateway_step.stderr.strip()}")
+
+            # 4) helm install（幂等 upgrade --install，与 env 真源同路径）
+            helm = executor.execute(
+                f"helm upgrade --install harbor {shlex.quote(harbor_cfg.chart_path)} "
+                f"-n harbor --create-namespace -f {workdir}/values.yaml",
+                timeout=timeout,
+            )
+            evidence["steps"].append(helm)
+            if not helm.ok:
+                raise RuntimeError(
+                    f"helm install harbor failed: {helm.stderr.strip() or helm.stdout.strip()}"
+                )
+
+            # 5) 网关资源（独立 GatewayClass/EnvoyProxy/Gateway/HTTPRoute）
+            gw = executor.execute(f"kubectl apply -f {workdir}/gateway.yaml", timeout=timeout)
+            evidence["steps"].append(gw)
+            if not gw.ok:
+                raise RuntimeError(f"harbor gateway apply failed: {gw.stderr.strip()}")
+
+            # 6) pods ready（kubectl wait 600s 装不下 SSH 命令超时，轮询探针证明）
+            def _probe() -> bool:
+                ready = _pods_ready(
+                    executor, "harbor", "app.kubernetes.io/name=harbor", timeout
+                )
+                return ready
+
+            try:
+                WaitHelper(timeout=poll_timeout, interval=interval).until_true(_probe)
+            except WaitTimeout:
+                pass
+            evidence["pods_ready"] = _pods_ready(
+                executor, "harbor", "app.kubernetes.io/name=harbor", timeout
+            )
+
+        # 7) 节点 DNS：harbor 域名指网关数据面 svc ClusterIP（幂等，清旧行再写）
+        svc_q = executor.execute(
+            "kubectl -n harbor get svc -o jsonpath="
+            "'{range .items[*]}{.metadata.name}{\" \"}{.spec.clusterIP}{\" \"}"
+            "{range .spec.ports[*]}{.port}{\",\"}{end}{\"\\n\"}{end}'",
+            timeout=timeout,
+        )
+        evidence["steps"].append(svc_q)
+        envoy_ip = ""
+        for line in svc_q.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] != "harbor" and "443" in parts[2]:
+                envoy_ip = parts[1]
+                break
+        if not envoy_ip:
+            raise RuntimeError("harbor envoy dataplane service (443) not found")
+        evidence["envoy_cluster_ip"] = envoy_ip
+        dns = executor.execute(
+            f'grep -v "{harbor_cfg.addr}" /etc/hosts > /tmp/hosts.sdp && '
+            f'printf "%s %s\\n" {shlex.quote(envoy_ip)} {shlex.quote(harbor_cfg.addr)} '
+            f">> /tmp/hosts.sdp && cp /tmp/hosts.sdp /etc/hosts && rm -f /tmp/hosts.sdp",
+            timeout=timeout,
+        )
+        evidence["steps"].append(dns)
+        evidence["node_dns_updated"] = dns.ok
+
+        # 8) admin 口令取回 + 节点 login（口令只在远端 shell 内流转，命令串无凭据）
+        # login 前置：harbor 域名证书由共享 CA 签发，节点系统信任库缺 CA 时
+        # nerdctl login 直接 x509 unknown authority——幂等安装 CA 后 update-ca-trust
+        ca_trust = executor.execute(
+            f"ca={shlex.quote(harbor_cfg.ca_cert_dir)}/ca.crt; "
+            f"[ -s \"$ca\" ] && cp \"$ca\" /etc/pki/ca-trust/source/anchors/sdp-ca.crt "
+            "&& update-ca-trust extract",
+            timeout=timeout,
+        )
+        evidence["steps"].append(ca_trust)
+        evidence["node_ca_trusted"] = ca_trust.ok
+        login = executor.execute(
+            f'PASS=$(kubectl -n harbor get secret harbor-core-envvars '
+            f"-o jsonpath='{{.data.HARBOR_ADMIN_PASSWORD}}' | base64 -d) && "
+            f'printf "%s" "$PASS" | {runtime} login {shlex.quote(harbor_cfg.addr)} '
+            f"-u admin --password-stdin",
+            timeout=timeout,
+        )
+        evidence["steps"].append(login)
+        evidence["node_logged_in"] = login.ok
+
+        # 9) project 幂等创建（经 /etc/hosts 已映射的外部域名走网关数据面；
+        #    节点宿主机解析不了 *.svc，集群内 service 地址在此不可达；-k 依赖
+        #    已装的 CA 信任链之外的宽松校验，域名与证书 SAN 由 cert-create 保证）
+        project_api = executor.execute(
+            f'PASS=$(kubectl -n harbor get secret harbor-core-envvars '
+            f"-o jsonpath='{{.data.HARBOR_ADMIN_PASSWORD}}' | base64 -d) && "
+            f'code=$(curl -s -k -o /dev/null -w "%{{http_code}}" '
+            f'-u "admin:$PASS" -X POST -H "Content-Type: application/json" '
+            f'-d \'{{"project_name":"{harbor_cfg.project}","public":true}}\' '
+            f"https://{harbor_cfg.addr}/api/v2.0/projects) && "
+            f'echo "harbor-project-http:$code"',
+            timeout=timeout,
+        )
+        evidence["steps"].append(project_api)
+        evidence["project_http"] = (
+            project_api.stdout.strip().removeprefix("harbor-project-http:")
+            if project_api.ok
+            else ""
+        )
+    finally:
+        if workdir:
+            executor.execute(f"rm -rf {workdir}", timeout=timeout)
+    evidence["steps"] = [asdict(s) for s in steps] + [
+        asdict(s) if isinstance(s, SSHResult) else s for s in evidence["steps"]
+    ]
+    return evidence
+
+
+@dataclass(frozen=True)
+class PackageCandidate:
+    """One remote bundle; ``build_stamp`` makes candidate selection deterministic."""
+
+    path: str
+    component: str
+    version: str
+    arch: str
+    build_stamp: str
+
+
+@dataclass
+class DeployPlan:
+    """Single-component deployment plan; ``chart_dir`` is relative to the temp workdir."""
+
+    component: str
+    package: PackageCandidate
+    image_ref: str
+    chart_dir: str
+    namespace: str
+    helm_sets: list[str]
+
+
+@dataclass
+class DeployEvidence:
+    """Atomic command results for one component; ``workdir`` is removed in ``finally``."""
+
+    steps: list[SSHResult] = field(default_factory=list)
+    workdir: str = ""
+
+
+@dataclass
+class ConvergeState:
+    """Last observed runtime snapshot; returned even when the wait times out."""
+
+    releases: dict[str, str] = field(default_factory=dict)
+    image_refs: dict[str, str] = field(default_factory=dict)
+    ready: dict[str, bool] = field(default_factory=dict)
+
+
+def resolve_target_version(registry: VersionRegistry, requested: str = "") -> str:
+    """Resolve the version identity from the top-level keys of ``version_registry``."""
+    versions = list(registry.root)
+    if requested:
+        if requested not in registry.root:
+            raise ValueError(f"version {requested!r} not in version_registry: {versions}")
+        return requested
+    if len(versions) != 1:
+        raise RuntimeError(
+            f"version_registry has {len(versions)} entries ({versions}); "
+            "pass an explicit requested version"
+        )
+    return versions[0]
+
+
+def resolve_arch(executor: SSHExecutor) -> str:
+    """Map ``uname -m`` to the ``amd``/``arm`` token used in package names."""
+    machine = executor.get_architecture().strip()
+    if machine not in _ARCH_MAP:
+        raise RuntimeError(
+            f"unsupported architecture {machine!r}; expected x86_64 or aarch64"
+        )
+    return _ARCH_MAP[machine]
+
+
+def list_package_candidates(
+    executor: SSHExecutor, glob_pattern: str
+) -> list[PackageCandidate]:
+    """List remote files matching the configured glob, newest build stamp first."""
+    remote_dir = str(PurePosixPath(glob_pattern).parent)
+    name_pattern = PurePosixPath(glob_pattern).name
+    result = executor.execute(
+        f"find {shlex.quote(remote_dir)} -maxdepth 1 -type f "
+        f"-name {shlex.quote(name_pattern)} -print"
+    )
+    if not result.ok:
+        raise RuntimeError(
+            f"list package candidates failed (exit={result.exit_code}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+
+    candidates: list[PackageCandidate] = []
+    for line in result.stdout.splitlines():
+        path = line.strip()
+        if not path or not fnmatch.fnmatch(PurePosixPath(path).name, name_pattern):
+            continue
+        match = _PACKAGE_NAME.match(PurePosixPath(path).name)
+        if match is None:
+            raise RuntimeError(f"package name does not match VERSIONING.md: {path}")
+        candidates.append(
+            PackageCandidate(
+                path=path,
+                component=match.group("component"),
+                version=match.group("version"),
+                arch=match.group("arch"),
+                build_stamp=match.group("stamp"),
+            )
+        )
+    return sorted(candidates, key=lambda item: item.build_stamp, reverse=True)
+
+
+def verify_package(
+    executor: SSHExecutor, pkg: PackageCandidate, longname: str, version: str
+) -> SSHResult:
+    """Return the raw ``tar -tzf`` result; the caller asserts the required entries."""
+    del longname, version  # 断言在用例层，避免证据与判定分散在两处
+    return executor.execute(f"tar -tzf {shlex.quote(pkg.path)}")
+
+
+def build_deploy_plan(
+    pkg: PackageCandidate,
+    registry_addr: str,
+    registry_project: str,
+    namespace: str,
+) -> DeployPlan:
+    """Assemble the image reference and helm ``--set`` tokens for one component."""
+    registry = "/".join(
+        part
+        for part in (registry_addr.strip().rstrip("/"), registry_project.strip().strip("/"))
+        if part
+    )
+    if not registry:
+        raise RuntimeError(
+            "registry_addr/registry_project must be configured in default.common"
+        )
+    longname = f"software-distribution-platform-{pkg.component}"
+    image_ref = f"{registry}/{longname}:{pkg.version}"
+    return DeployPlan(
+        component=pkg.component,
+        package=pkg,
+        image_ref=image_ref,
+        chart_dir=f"charts/{longname}",
+        namespace=namespace,
+        helm_sets=[
+            "--set",
+            f"image.imageAddr={image_ref}",
+            "--set",
+            f"namespace={namespace}",
+        ],
+    )
+
+
+def _run_step(
+    executor: SSHExecutor, command: str, evidence: DeployEvidence, timeout: float
+) -> SSHResult:
+    """Execute one atomic command, record it, and raise on non-zero exit."""
+    result = executor.execute(command, timeout=timeout)
+    evidence.steps.append(result)
+    if not result.ok:
+        raise RuntimeError(
+            f"deploy command failed (exit={result.exit_code}, cmd={command!r}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return result
+
+
+def commit_deployment(
+    executor: SSHExecutor, plan: DeployPlan, runtime: str, timeout: float
+) -> DeployEvidence:
+    """Extract, push the image, render the chart, then submit the helm release."""
+    evidence = DeployEvidence()
+    workdir = ""
+    longname = f"software-distribution-platform-{plan.component}"
+    try:
+        workdir = _run_step(executor, "mktemp -d", evidence, timeout).stdout.strip()
+        if not workdir:
+            raise RuntimeError("mktemp -d returned an empty workdir")
+        evidence.workdir = workdir
+
+        _run_step(
+            executor,
+            f"tar -zxf {shlex.quote(plan.package.path)} -C {shlex.quote(workdir)}",
+            evidence,
+            timeout,
+        )
+        image_tar = f"{workdir}/images/{longname}-{plan.package.version}.tar"
+        chart_dir = f"{workdir}/{plan.chart_dir}"
+        source_tag = f"{longname}:{plan.package.version}"
+
+        _run_step(
+            executor, f"{runtime} load -i {shlex.quote(image_tar)}", evidence, timeout
+        )
+        _run_step(
+            executor,
+            f"{runtime} tag {shlex.quote(source_tag)} {shlex.quote(plan.image_ref)}",
+            evidence,
+            timeout,
+        )
+        _run_step(
+            executor, f"{runtime} push {shlex.quote(plan.image_ref)}", evidence, timeout
+        )
+
+        helm_args = " ".join(shlex.quote(token) for token in plan.helm_sets)
+        # namespace 先于 helm 就绪（与 env 部署真源 kubectl create ns 同构，幂等化）
+        _run_step(
+            executor,
+            f"kubectl create namespace {shlex.quote(plan.namespace)} "
+            f"--dry-run=client -o yaml | kubectl apply -f -",
+            evidence,
+            timeout,
+        )
+        _run_step(
+            executor,
+            f"helm template {plan.component} {shlex.quote(chart_dir)} "
+            f"-n {shlex.quote(plan.namespace)} {helm_args}",
+            evidence,
+            timeout,
+        )
+        _run_step(
+            executor,
+            f"helm upgrade --install {plan.component} {shlex.quote(chart_dir)} "
+            f"-n {shlex.quote(plan.namespace)} {helm_args}",
+            evidence,
+            timeout,
+        )
+    finally:
+        if workdir:
+            executor.execute(f"rm -rf {shlex.quote(workdir)}", timeout=timeout)
+    return evidence
+
+
+def _parse_json(output: str) -> dict[str, Any]:
+    """Return an empty mapping for non-JSON output; the caller's assertion fails."""
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def wait_converged(
+    executor: SSHExecutor,
+    namespace: str,
+    components: list[str],
+    timeout: float,
+    interval: float,
+) -> ConvergeState:
+    """Poll helm and kubectl until releases, image tags and pods are all ready."""
+    state = ConvergeState()
+    ns = shlex.quote(namespace)
+
+    def _probe() -> bool:
+        listed = executor.execute(f"helm list -n {ns} -o json")
+        if listed.ok:
+            payload = json.loads(listed.stdout) if listed.stdout.strip().startswith("[") else []
+            state.releases = {
+                str(item.get("name")): str(item.get("status", ""))
+                for item in payload
+                if isinstance(item, dict) and item.get("name")
+            }
+
+        state.image_refs = {}
+        for component in components:
+            values = executor.execute(
+                f"helm get values {shlex.quote(component)} -n {ns} -o json"
+            )
+            if values.ok:
+                payload = _parse_json(values.stdout)
+                image = payload.get("image")
+                if isinstance(image, dict) and image.get("imageAddr"):
+                    state.image_refs[component] = str(image["imageAddr"])
+
+        state.ready = {}
+        for component in components:
+            # 标签候选链：自研 chart 用 app=<component>；子 chart（如 keycloakx）
+            # 用 app.kubernetes.io/instance=<release>。两条都查，命中 pods 的
+            # 全部要求就绪（hub 的 release 同时涵盖 hub deployment 与 keycloak）。
+            pods_by_selector = []
+            for selector in (
+                f"app.kubernetes.io/instance={shlex.quote(component)}",
+                f"app={shlex.quote(component)}",
+            ):
+                pods = executor.execute(
+                    f"kubectl get pods -n {ns} -l {selector} -o json"
+                )
+                payload = _parse_json(pods.stdout) if pods.ok else {}
+                items = [
+                    item
+                    for item in payload.get("items", [])
+                    if isinstance(item, dict)
+                ]
+                if items:
+                    pods_by_selector.append(items)
+            state.ready[component] = bool(pods_by_selector) and all(
+                item.get("status", {}).get("phase") == "Running"
+                and bool(item.get("status", {}).get("containerStatuses"))
+                and all(
+                    bool(container.get("ready"))
+                    for container in item.get("status", {}).get("containerStatuses", [])
+                )
+                for items in pods_by_selector
+                for item in items
+            )
+
+        return (
+            all(component in state.releases for component in components)
+            and all(state.image_refs.get(component) for component in components)
+            and all(state.ready.get(component) for component in components)
+        )
+
+    try:
+        WaitHelper(timeout=timeout, interval=interval).until_true(_probe)
+    except WaitTimeout:
+        pass  # 返回最后快照，让 A4-A6 断言给出具体失败项
+    return state
+
+
+def check_database_ready(
+    executor: SSHExecutor,
+    runtime: str,
+    pg_image_ref: str,
+    namespace: str,
+    db_host: str,
+    db_port: int,
+    db_user: str,
+    timeout: float,
+) -> None:
+    """Probe database readiness from the node via a throwaway pg client; SKIP when unreachable.
+
+    The probe runs ``pg_isready`` in a disposable ``pg_image_ref`` container on
+    the node (the image is guaranteed pulled by ``ensure_registry_image``),
+    covering both the in-cluster service address (``db_mode=local``) and an
+    external database address (``db_mode=remote``). 节点宿主机解析不了
+    ``*.svc`` 集群内域名（CoreDNS 不对 node 暴露 svc 记录）——in-cluster 地址先
+    经 kubectl 换成 Service ClusterIP（host 网络下 kube-proxy 可达）再探针。
+    """
+    if not db_host:
+        pytest.skip("db_host not configured")
+    target_host = db_host
+    if db_host.endswith(".svc") or ".svc." in db_host:
+        svc_name = db_host.split(".")[0]
+        resolve = executor.execute(
+            f"kubectl -n {shlex.quote(namespace)} get svc {shlex.quote(svc_name)} "
+            "-o jsonpath={.spec.clusterIP}",
+            timeout=timeout,
+        )
+        if resolve.ok and resolve.stdout.strip():
+            target_host = resolve.stdout.strip()
+    probe = executor.execute(
+        f"{runtime} run --rm --net=host {shlex.quote(pg_image_ref)} "
+        f"pg_isready -h {shlex.quote(target_host)} -p {int(db_port)} -U {shlex.quote(db_user)}",
+        timeout=timeout,
+    )
+    if not probe.ok or "accepting connections" not in probe.stdout:
+        detail = (probe.stderr or probe.stdout).strip() or f"exit={probe.exit_code}"
+        pytest.skip(f"database not ready ({db_host}:{db_port}): {detail}")
+
+
+def check_prerequisites(
+    executor: SSHExecutor,
+    registry: VersionRegistry,
+    registry_addr: str,
+    registry_project: str,
+    namespace: str,
+    timeout: float,
+    skip_login_probe: bool = False,
+) -> tuple[str, str, str, dict[str, PackageCandidate]]:
+    """Probe all read-only prerequisites; SKIP on any missing item.
+
+    Returns ``(version, arch, runtime, packages)`` so the caller never repeats a
+    probe. Credential-helper setups are accepted without inspecting secrets: the
+    push step itself proves whether the stored credential works. ``skip_login_probe``
+    covers registry_mode=local: node login to the not-yet-installed harbor
+    happens inside deploy_harbor, so a pre-install probe would always fail. The
+    database probe is NOT part of prerequisites — its timing depends on db_mode
+    (remote: before deployment; local: after deploy_postgresql) and runs
+    in the case body instead.
+    """
+    version = resolve_target_version(registry)
+    arch = resolve_arch(executor)
+
+    if not registry_addr or not registry_project:
+        pytest.skip("registry_addr/registry_project not configured in default.common")
+
+    packages: dict[str, PackageCandidate] = {}
+    for component in COMPONENTS:
+        entry = registry.root[version][component]
+        glob_pattern = getattr(entry.packages["main"], arch)
+        candidates = list_package_candidates(executor, glob_pattern)
+        if not candidates:
+            pytest.skip(f"package for {component} not found: {glob_pattern}")
+        pkg = candidates[0]
+        if pkg.component != component or pkg.version != version:
+            raise RuntimeError(
+                f"A1: {pkg.path} does not match {component}/{version}"
+            )
+        packages[component] = pkg
+
+    for binary in ("helm", "kubectl"):
+        probe = executor.execute(
+            f"command -v {binary} >/dev/null 2>&1", timeout=timeout
+        )
+        if not probe.ok:
+            pytest.skip(f"{binary} not found on node (exit={probe.exit_code})")
+
+    # 证书准备检查：chart 引用的三个 TLS secret 由运维按 /root/sdp/certs 下的
+    # 共享 CA 证书手工创建（生产约定部署流程不生成私钥）；缺任一文件 pod 无法
+    # 就绪，提前 SKIP 并指路。
+    required_certs = (
+        "ca.crt",
+        "console.crt",
+        "console.key",
+        "hub.crt",
+        "hub.key",
+        "hub-keycloak-http.crt",
+        "hub-keycloak-http.key",
+    )
+    cert_probe = executor.execute(
+        f"for f in {' '.join(required_certs)}; do "
+        f'[ -s "/root/sdp/certs/$f" ] || echo "missing: $f"; done',
+        timeout=timeout,
+    )
+    missing_certs = [
+        line.removeprefix("missing: ")
+        for line in cert_probe.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if missing_certs or not cert_probe.ok:
+        pytest.skip(
+            "certs not prepared under /root/sdp/certs (run env cert-build): "
+            + ", ".join(missing_certs or ["probe failed"])
+        )
+
+    # DB 探针不在前置内：时序依赖 db_mode（remote=部署前 / local=deploy_postgresql 后），
+    # 由用例体按 combo 调用 check_database_ready。
+
+    try:
+        runtime = detect_runtime(executor, timeout=timeout)
+    except RuntimeError as exc:
+        pytest.skip(f"container runtime not available on node: {exc}")
+
+    if not skip_login_probe:
+        config = executor.execute(
+            'cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null || true',
+            timeout=timeout,
+        )
+        auth_data = _parse_json(config.stdout) if config.ok else {}
+        auths = auth_data.get("auths") or {}
+        helpers = auth_data.get("credHelpers") or {}
+        has_store = bool(auth_data.get("credsStore"))
+        host = registry_addr.strip().rstrip("/").split("//")[-1].split("/")[0]
+        logged_in = has_store or any(host in str(key) for key in (*auths, *helpers))
+        if not logged_in:
+            pytest.skip(
+                f"registry {host} not logged in on node: "
+                "run docker/nerdctl login on the jump host or configure a credential helper"
+            )
+
+    return version, arch, runtime, packages
+
+
+KEYCLOAK_IMAGE_TAG = "26.7.4"  # chart 子 chart 默认 tag；chart 升级须同步（stock-images.sh 同源）
+PG_IMAGE_TAG = "16-alpine"  # env postgres.yaml 的 PG 版本（stock-images.sh 同源）
+PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # release output 备货上传件（PG 镜像缺失时的兜底来源）
+HARBOR_READY_POLL_TIMEOUT = 600.0  # env 真源 deploy-local.sh：harbor pods ready 最长 600s
+
+
+def ensure_registry_image(
+    executor: SSHExecutor,
+    runtime: str,
+    image_ref: str,
+    registry_base: str,
+    stock_item: dict[str, str] | None,
+    timeout: float,
+) -> list[SSHResult]:
+    """Pull-probe ``image_ref`` on the node; on miss, stock it from ``stock_item``.
+
+    The pull probe doubles as existence proof (the registry copy is what pods
+    will consume) and node-side cache warm-up. ``stock_item`` follows the
+    stock-images.sh semantics (env 仓 prod-deplyment/stock-images.sh).
+    """
+    probe = executor.execute(f"{runtime} pull {shlex.quote(image_ref)}", timeout=timeout)
+    if probe.ok:
+        return [probe]
+    if stock_item is None:
+        raise RuntimeError(
+            f"image {image_ref} unavailable in registry and no stock source: "
+            f"{probe.stderr.strip() or probe.stdout.strip()}"
+        )
+    item = dict(stock_item)
+    item["target"] = image_ref.rsplit(":", 1)[0].rsplit("/", 1)[-1]
+    item["tag"] = image_ref.rsplit(":", 1)[1]
+    return stock_registry_images(executor, runtime, registry_base, (item,), timeout)
+
+
+@pytest.mark.parametrize(
+    "db_mode,registry_mode",
+    COMBO_ORDER,
+    ids=[combo_token(*combo) for combo in COMBO_ORDER],
+)
+def test_deploy_sdp(
+    db_mode: str,
+    registry_mode: str,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """Deploy SDP for one db×registry combo and prove the cluster reached a ready state.
+
+    Every combo runs the full clean→deploy→converge cycle on its own (state
+    isolation, combos never depend on each other); the two dimensions live in
+    the parametrize ids per the naming convention, and combo activation is
+    governed by ``default.common.active_combos`` (k8s e2e focus semantics).
+    """
+    combo = combo_token(db_mode, registry_mode)
+    if combo not in common_config.active_combos:
+        pytest.skip(
+            f"combo {combo} not in active_combos {common_config.active_combos!r}; "
+            "edit default.common.active_combos to activate it"
+        )
+    namespace = api_config.namespace
+    db = resolve_db_config(common_config, db_mode)
+    registry_addr, registry_project = resolve_registry_targets(
+        common_config, registry_mode
+    )
+    storage_class = _extra_sets_value(common_config, "artifact.storageClassName")
+    # harbor bootstrap 仓库 = 安装前已可达的外部仓库（common 层 registry_addr/project）。
+    # 不能用 registry_mode 解析结果：local 模式解析出 harbor 自身，拿安装目标当
+    # bootstrap 是鸡生蛋（harbor 未就绪时 chart 镜像无处拉取）。
+    external_registry_base = (
+        f"{common_config.registry_addr.strip().rstrip('/')}/"
+        f"{common_config.registry_project.strip().strip('/')}"
+    )
+
+    if registry_mode == "local":
+        check_selfhosted_harbor_prerequisites(
+            ssh_executor,
+            common_config.registry_harbor,
+            external_registry_base,
+            storage_class,
+            ssh_config.wait_command_timeout,
+        )
+
+    version, arch, runtime, packages = check_prerequisites(
+        ssh_executor,
+        version_registry,
+        registry_addr,
+        registry_project,
+        namespace,
+        ssh_config.timeout,
+        skip_login_probe=(registry_mode == "local"),
+    )
+
+    clean_evidence: CleanEvidence | None = None
+    if common_config.clean_before_install:
+        clean_evidence = clean_sdp(
+            ssh_executor,
+            namespace,
+            ssh_config.wait_command_timeout,
+            wait_timing.interval,
+            ssh_config.wait_resources_timeout,
+        )
+        assert not clean_evidence.leftover_releases, (
+            f"A0: releases still present after clean: {clean_evidence.leftover_releases}"
+        )
+        assert not clean_evidence.leftover_secrets, (
+            f"A0: secrets still present after clean: {clean_evidence.leftover_secrets}"
+        )
+        assert not clean_evidence.leftover_pvcs, (
+            f"A0: unprotected PVCs still present after clean: "
+            f"{clean_evidence.leftover_pvcs}"
+        )
+
+    cert_evidence: CertEvidence | None = None
+    if common_config.create_cert_secrets:
+        cert_evidence = create_certs(
+            ssh_executor, namespace, ssh_config.wait_command_timeout
+        )
+
+    registry_base = "/".join(
+        part
+        for part in (
+            registry_addr.strip().rstrip("/"),
+            registry_project.strip().strip("/"),
+        )
+        if part
+    )
+    pg_image_ref = f"{registry_base}/postgres:{PG_IMAGE_TAG}"
+    keycloak_image_ref = f"{registry_base}/keycloak:{KEYCLOAK_IMAGE_TAG}"
+
+    harbor_evidence: dict[str, Any] | None = None
+    if registry_mode == "local":
+        harbor_evidence = deploy_harbor(
+            ssh_executor,
+            runtime,
+            common_config.registry_harbor,
+            external_registry_base,
+            storage_class,
+            ssh_config.wait_command_timeout,
+            wait_timing.interval,
+            HARBOR_READY_POLL_TIMEOUT,
+        )
+        assert harbor_evidence.get("pods_ready"), (
+            "A-harbor: harbor pods not ready (see evidence.harbor.steps)"
+        )
+        assert harbor_evidence.get("node_logged_in"), (
+            "A-harbor: node login to harbor failed"
+        )
+
+    # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
+    pull_secret = ensure_pull_secret(
+        ssh_executor, namespace, registry_addr, ssh_config.wait_command_timeout
+    )
+
+    # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热；缺失时按
+    # stock-images.sh 语义从 quay/tar 备货）
+    stock_steps: list[SSHResult] = []
+    keycloak_stock = {
+        "kind": "pull",
+        "source": f"quay.io/keycloak/keycloak:{KEYCLOAK_IMAGE_TAG}",
+    }
+    pg_stock = {
+        "kind": "load",
+        "source": PG_IMAGE_TAR,
+        "source_ref": f"postgres:{PG_IMAGE_TAG}",
+    }
+    stock_steps.extend(
+        ensure_registry_image(
+            ssh_executor,
+            runtime,
+            keycloak_image_ref,
+            registry_base,
+            keycloak_stock,
+            ssh_config.wait_command_timeout,
+        )
+    )
+    stock_steps.extend(
+        ensure_registry_image(
+            ssh_executor,
+            runtime,
+            pg_image_ref,
+            registry_base,
+            pg_stock,
+            ssh_config.wait_command_timeout,
+        )
+    )
+
+    pg_evidence: DeployEvidence | None = None
+    if db_mode == "local":
+        pg_evidence = deploy_postgresql(
+            ssh_executor,
+            namespace,
+            pg_image_ref,
+            PULL_SECRET_NAME,
+            storage_class,
+            ssh_config.wait_command_timeout,
+            ssh_config.wait_resources_timeout,
+        )
+        assert _pods_ready(
+            ssh_executor, namespace, "app=postgres", ssh_config.wait_command_timeout
+        ), "A-pg: postgres deployment is not ready"
+
+    check_database_ready(
+        ssh_executor,
+        runtime,
+        pg_image_ref,
+        namespace,
+        db.host,
+        db.port,
+        db.user,
+        ssh_config.wait_command_timeout,
+    )
+
+    selected: dict[str, str] = {}
+    plans: list[DeployPlan] = []
+    for component in COMPONENTS:
+        pkg = packages[component]
+        selected[component] = pkg.path
+
+        longname = f"software-distribution-platform-{component}"
+        listing = verify_package(ssh_executor, pkg, longname, version)
+        assert listing.ok, f"A2: tar -tzf failed for {pkg.path}: {listing.stderr.strip()}"
+        assert f"charts/{longname}/" in listing.stdout, f"A2: chart missing in {pkg.path}"
+        assert (
+            f"images/{longname}-{version}.tar" in listing.stdout
+        ), f"A2: image tar missing in {pkg.path}"
+
+        plan = build_deploy_plan(pkg, registry_addr, registry_project, namespace)
+        # 环境级附加 --set（如云上 storageClass 覆盖）：与固定两键同型追加
+        for extra in common_config.helm_extra_sets.split():
+            plan.helm_sets.extend(("--set", extra))
+        if db_mode == "remote":
+            # 外部 DB：连接信息经 chart 的 postgres.*/keycloak.database.* 注入
+            # （bitnami externalDatabase 同构语义；自建走 chart 默认的集群内地址）
+            plan.helm_sets.extend(db_helm_sets(db))
+        if registry_mode == "local":
+            # harbor 组合：keycloak 镜像指向自建仓库（追加在 helm_extra_sets 之后，同键以后者为准）
+            plan.helm_sets.extend(
+                ("--set", f"keycloak.image.repository={registry_base}/keycloak")
+            )
+        plans.append(plan)
+
+    steps: list[SSHResult] = []
+    for plan in plans:
+        result = commit_deployment(
+            ssh_executor, plan, runtime, ssh_config.wait_command_timeout
+        )
+        steps.extend(result.steps)
+    assert all(step.ok for step in steps), "A3: at least one deploy command failed"
+
+    state = wait_converged(
+        ssh_executor,
+        namespace,
+        list(COMPONENTS),
+        ssh_config.wait_resources_timeout,
+        wait_timing.interval,
+    )
+
+    for component in COMPONENTS:
+        assert component in state.releases, f"A4: helm release {component} not found"
+        assert state.image_refs.get(component, "").endswith(
+            f":{version}"
+        ), f"A5: {component} image tag is not {version}: {state.image_refs.get(component)!r}"
+        assert state.ready.get(component) is True, f"A6: {component} pods are not ready"
+
+    evidence_writer.write_json(
+        f"deploy-sdp-{combo}.json",  # 组合维度进文件名，四次运行互不覆盖
+        {
+            "combo": combo,
+            "db_mode": db_mode,
+            "registry_mode": registry_mode,
+            "version": version,
+            "arch": arch,
+            "runtime": runtime,
+            "namespace": namespace,
+            "registry": {"addr": registry_addr, "project": registry_project},
+            "pull_secret": pull_secret,
+            "selected_packages": selected,
+            "clean": asdict(clean_evidence) if clean_evidence is not None else None,
+            "certs": asdict(cert_evidence) if cert_evidence is not None else None,
+            "harbor": harbor_evidence,
+            "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
+            "stock": [asdict(step) for step in stock_steps],
+            "steps": [asdict(step) for step in steps],
+            "converge": asdict(state),
+        },
+    )

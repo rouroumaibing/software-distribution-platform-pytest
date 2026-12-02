@@ -22,7 +22,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from common.clients import ApiCapture, HubClient, PgClient
-from common.config_models import CommonConfig, NodeConfig, SshConfig
+from common.config_models import (
+    ApiConfig,
+    CommonConfig,
+    NodeConfig,
+    SshConfig,
+    VersionRegistry,
+)
 from common.evidence import EvidenceWriter
 from common.seed_fixtures import seed_fixtures
 
@@ -45,12 +51,12 @@ def _assert_env_exists(env: str) -> None:
         )
 
 
-def _read_api_toggles() -> dict[str, Any]:
+def _read_common_toggles() -> dict[str, Any]:
     """config.yaml 尚不存在（如 CI 收集阶段）时返回空 dict，全部走默认值。"""
     if not CONFIG_PATH.exists():
         return {}
     document = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
-    return document.get("default", {}).get("api", {}) or {}
+    return document.get("default", {}).get("common", {}) or {}
 
 
 def _log_level(verbosity: int) -> int:
@@ -61,7 +67,7 @@ def _log_level(verbosity: int) -> int:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    toggles = _read_api_toggles()
+    toggles = _read_common_toggles()
     if toggles.get("skip_cleanup_on_failure"):
         config.option.testkit_skip_cleanup_on_failure = True
     setup_logging(level=_log_level(int(toggles.get("log_verbosity", 0))))
@@ -102,7 +108,8 @@ def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
         # env 名非 default 时，testkit 用顶层 envs.<name> 深合并覆盖 default
         # （多环境只登记跳板机字段，api/node 段沿用 default）。
         registry = ConfigRegistry(CONFIG_PATH, env=key)
-        registry.register(["api"], CommonConfig, fixture_name="sdp_config")
+        registry.register(["common"], CommonConfig, fixture_name="common_config")
+        registry.register(["api"], ApiConfig, fixture_name="api_config")
         registry.register(["ssh"], SshConfig, fixture_name="ssh_config")
         registry.register(["node"], NodeConfig, fixture_name="node_config")
         _REGISTRIES[key] = registry
@@ -110,8 +117,33 @@ def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
 
 
 @pytest.fixture(scope="session")
-def sdp_config(request: pytest.FixtureRequest) -> CommonConfig:
-    return _registry(request).get("sdp_config")
+def common_config(request: pytest.FixtureRequest) -> CommonConfig:
+    return _registry(request).get("common_config")
+
+
+@pytest.fixture(scope="session")
+def api_config(request: pytest.FixtureRequest) -> ApiConfig:
+    return _registry(request).get("api_config")
+
+
+@pytest.fixture(scope="session")
+def version_registry() -> VersionRegistry:
+    """顶层 version_registry（不在 default 下，ConfigRegistry 读不到，直接读 YAML）。
+
+    版本身份表不含密码，无需占位替换；校验失败即报错，不静默回落空表。
+    """
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            "config.yaml not found at project root; "
+            "restore it with 'git checkout -- config.yaml'"
+        )
+    document = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    section = document.get("version_registry")
+    if not isinstance(section, dict):
+        raise TypeError(
+            f"config.yaml top-level 'version_registry' must be a mapping, got {type(section).__name__}"
+        )
+    return VersionRegistry.model_validate(section)
 
 
 @pytest.fixture(scope="session")
@@ -152,6 +184,7 @@ def _ssh_session(config: SshConfig, unconfigured_reason: str) -> Iterator[SSHExe
         port=port,
         username=config.username or None,
         password=config.password or None,
+        key_filename=os.path.expanduser(config.key_filename) if config.key_filename else None,
         timeout=config.timeout,
     )
 
@@ -209,8 +242,8 @@ def deploy_ssh_executor() -> Iterator[SSHExecutor]:
 
 
 @pytest.fixture(scope="session")
-def stable_evidence_dir(sdp_config: CommonConfig) -> Path:
-    path = Path(sdp_config.evidence_dir)
+def stable_evidence_dir(api_config: ApiConfig) -> Path:
+    path = Path(api_config.evidence_dir)
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     path.mkdir(parents=True, exist_ok=True)
@@ -218,35 +251,35 @@ def stable_evidence_dir(sdp_config: CommonConfig) -> Path:
 
 
 @pytest.fixture
-def evidence_writer(sdp_config: CommonConfig) -> EvidenceWriter:
-    root = Path(sdp_config.evidence_dir)
+def evidence_writer(api_config: ApiConfig) -> EvidenceWriter:
+    root = Path(api_config.evidence_dir)
     if not root.is_absolute():
         root = PROJECT_ROOT / root
     return EvidenceWriter(root=root)
 
 
 @pytest.fixture(scope="session")
-def hub_client(sdp_config: CommonConfig) -> HubClient:
-    client = HubClient(sdp_config)
+def hub_client(api_config: ApiConfig, common_config: CommonConfig) -> HubClient:
+    client = HubClient(api_config, timeout=common_config.client_timeout)
     client.login()
     return client
 
 
 @pytest.fixture(scope="session")
-def viewer_cookie(sdp_config: CommonConfig) -> str:
-    if not sdp_config.viewer_user or not sdp_config.viewer_password:
+def viewer_cookie(api_config: ApiConfig) -> str:
+    if not api_config.viewer_user or not api_config.viewer_password:
         pytest.skip("viewer credentials are not configured")
-    client = HubClient(sdp_config)
-    return client.login(sdp_config.viewer_user, sdp_config.viewer_password)
+    client = HubClient(api_config)
+    return client.login(api_config.viewer_user, api_config.viewer_password)
 
 
 @pytest.fixture(scope="session")
-def normal_cookie(sdp_config: CommonConfig) -> str:
+def normal_cookie(api_config: ApiConfig) -> str:
     """普通用户档（非 admin 权限路径用例）；凭据未配置时明确 SKIP。"""
-    if not sdp_config.normal_username or not sdp_config.normal_password:
+    if not api_config.normal_username or not api_config.normal_password:
         pytest.skip("normal-user credentials are not configured")
-    client = HubClient(sdp_config)
-    return client.login(sdp_config.normal_username, sdp_config.normal_password)
+    client = HubClient(api_config)
+    return client.login(api_config.normal_username, api_config.normal_password)
 
 
 @dataclass(frozen=True)
@@ -258,13 +291,17 @@ class WaitTiming:
 
 
 @pytest.fixture(scope="session")
-def wait_timing(sdp_config: CommonConfig) -> WaitTiming:
-    return WaitTiming(timeout=sdp_config.wait_timeout, interval=sdp_config.wait_interval)
+def wait_timing(common_config: CommonConfig) -> WaitTiming:
+    return WaitTiming(
+        timeout=common_config.wait_timeout, interval=common_config.wait_interval
+    )
 
 
 @pytest.fixture(scope="session")
 def pg_client(
-    deploy_ssh_executor: SSHExecutor, sdp_config: CommonConfig
+    deploy_ssh_executor: SSHExecutor,
+    api_config: ApiConfig,
+    common_config: CommonConfig,
 ) -> Iterator[PgClient]:
     """PG 直查通道：SSH 到 SDP 部署节点执行 kubectl exec 进 PG pod 跑 psql。
 
@@ -274,9 +311,9 @@ def pg_client(
     """
     client = PgClient(
         executor=deploy_ssh_executor,
-        namespace=sdp_config.namespace,
-        pod_name=sdp_config.pg_pod,
-        timeout=sdp_config.timeout,
+        namespace=api_config.namespace,
+        pod_name=api_config.pg_pod,
+        timeout=common_config.client_timeout,
     )
     yield client
     client.close()
