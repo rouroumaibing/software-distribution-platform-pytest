@@ -28,7 +28,7 @@ default:
     registry_addr: "swr.cn-north-4.myhuaweicloud.com"
     registry_project: "sdp-2026"
     default_image: ""               # 测试镜像可配（pipeline/task 用例缺省镜像）<registry_addr>/<registry_project>/<default_image>
-    helm_extra_sets: "artifact.storageClassName=csi-disk keycloak.image.repository=swr.cn-north-4.myhuaweicloud.com/sdp-2026/keycloak image.pullPolicy=Always"  # 云上：CCE 无默认 SC（PG manifest/harbor PVC 用 csi-disk）；hub 多实例默认 pvcEnabled=false（制品盘不建不挂，RWO×多副本 Multi-Attach + 字节不一致），制品功能待 driver=s3 接 OBS；keycloak 镜像走 SWR；同 tag 重推必须 Always 强拉（IfNotPresent 会吃节点旧缓存）
+    helm_extra_sets: "artifact.storageClassName=csi-disk artifact.pvcEnabled=false keycloak.image.repository=swr.cn-north-4.myhuaweicloud.com/sdp-2026/keycloak image.pullPolicy=Always"  # 云上：CCE 无默认 SC（PG manifest/harbor PVC 用 csi-disk）；hub 多副本（chart 默认 2）filesystem+RWO 会被 chart 护栏拦（Multi-Attach + 字节不一致），故显式 pvcEnabled=false，制品功能待 driver=s3 接 OBS；keycloak 镜像走 SWR；同 tag 重推必须 Always 强拉（IfNotPresent 会吃节点旧缓存）
     clean_before_install: true      # 部署前清理旧部署面（release+secret+PVC 全清、不保留数据）；postgres/Gateway/Envoy 共享设施为周边服务不动
     create_cert_secrets: true       # 部署前从 /root/sdp/certs 幂等重建 console-ingress-tls/console-tls/hub-tls/hub-keycloak-tls/sdp-ca（证书文件为真源，覆盖已存在）
     db_host: "postgres.sdp-workflow.svc"  # 自建 PG 地址（db_mode=local 的探针目标；留空则前置检查跳过 DB 就绪项）

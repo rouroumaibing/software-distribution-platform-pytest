@@ -1792,7 +1792,7 @@ def check_prerequisites(
 
 KEYCLOAK_IMAGE_TAG = "26.7.4"  # chart 子 chart 默认 tag；chart 升级须同步（stock-images.sh 同源）
 PG_IMAGE_TAG = "16-alpine"  # env postgres.yaml 的 PG 版本（stock-images.sh 同源）
-PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # release output 备货上传件（PG 镜像缺失时的兜底来源）
+PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（单一真源 = env 仓 public-images/postgres_16-alpine.tar，上传到节点此路径）
 HARBOR_READY_POLL_TIMEOUT = 600.0  # env 真源 deploy-local.sh：harbor pods ready 最长 600s
 
 
