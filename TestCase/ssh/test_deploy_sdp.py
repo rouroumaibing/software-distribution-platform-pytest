@@ -297,6 +297,70 @@ spec:
 # harbor 数据面 envoy 镜像（云上：节点直连 quay 已实测可达；本地真源走 localhost:5000 bootstrap）
 HARBOR_ENVOY_IMAGE = "quay.io/envoyproxy/envoy:distroless-v1.36.4"
 
+# 节点侧 harbor 镜像拉取可达性（云上多节点）。真源 = env 仓
+# prod-deplyment/harbor-ca-trust.yaml；用例内嵌自包含执行（运行期不回读 env 仓）。
+# 客户端侧 endpoint 覆盖，不碰 config.toml、不落 CA、不重启 containerd：
+#   ① /etc/hosts 写域名→网关 IP（节点宿主机 DNS 无该记录，NXDOMAIN）；
+#   ② certs.d/<host>/hosts.toml 用 skip_verify=true 跳过自签 CA 校验
+#      （containerd v2 已废弃 config.toml 的 insecure_skip_verify/mirrors，
+#       仅 hosts.toml 生效；官方支持热更新，无需重启）。
+# 域名必须保留（Envoy 按 SNI 路由，直连 IP 会 000），故只补 hosts 映射。
+HARBOR_NODE_ACCESS_TEMPLATE = """\
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: harbor-ca-trust
+  namespace: kube-system
+  labels:
+    app: harbor-ca-trust
+spec:
+  selector:
+    matchLabels:
+      app: harbor-ca-trust
+  template:
+    metadata:
+      labels:
+        app: harbor-ca-trust
+    spec:
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: registry-access
+          image: docker.io/library/busybox:1.37
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              HOST=__HARBOR_HOST__
+              GW=__GATEWAY_IP__
+              # ① 域名解析：幂等写 hosts（删旧行再补，避免重复累积）
+              grep -v " ${HOST}\\$" /host/etc/hosts > /tmp/hosts.sdp || true
+              printf '%s %s\\n' "$GW" "$HOST" >> /tmp/hosts.sdp
+              cp /tmp/hosts.sdp /host/etc/hosts
+              rm -f /tmp/hosts.sdp
+              # ② TLS：hosts.toml 跳过自签证书校验（containerd v2 热更新）
+              DST="/host/etc/containerd/certs.d/${HOST}"
+              mkdir -p "${DST}"
+              cat > "${DST}/hosts.toml" <<EOF
+              server = "https://${HOST}"
+
+              [host."https://${HOST}"]
+                capabilities = ["pull", "resolve", "push"]
+                skip_verify = true
+              EOF
+              sleep infinity
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+      volumes:
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
+"""
+
 
 @dataclass
 class CleanEvidence:
@@ -973,6 +1037,94 @@ def check_selfhosted_harbor_prerequisites(
         )
 
 
+def ensure_harbor_node_access(
+    executor: SSHExecutor,
+    harbor_cfg: Any,
+    gateway_ip: str,
+    timeout: float,
+    interval: float,
+    poll_timeout: float,
+) -> dict[str, Any]:
+    """逐节点建立 harbor 镜像拉取可达性（客户端侧 endpoint 覆盖）。
+
+    平台 pod 从 harbor.sdpworkflow.com 拉镜像发生在每个节点 containerd。节点
+    宿主机 DNS 无该域名记录（NXDOMAIN），且 harbor 用自签 CA。用 DaemonSet
+    每节点幂等写 /etc/hosts（域名→网关 IP，Envoy 按 SNI 路由必须保留域名）与
+    certs.d/<host>/hosts.toml（skip_verify=true，containerd v2 唯一有效形式）。
+    不落 CA 文件、不改 config.toml、不重启 containerd（hosts.toml 热更新）。
+    模板真源 = env 仓 prod-deplyment/harbor-ca-trust.yaml。
+    """
+    evidence: dict[str, Any] = {"steps": [], "ready": False}
+    steps: list[SSHResult] = []
+
+    def _step(cmd: str) -> SSHResult:
+        r = executor.execute(cmd, timeout=timeout)
+        steps.append(r)
+        if not r.ok:
+            raise RuntimeError(
+                f"harbor node-access command failed (exit={r.exit_code}, cmd={cmd!r}): "
+                f"{r.stderr.strip() or r.stdout.strip()}"
+            )
+        return r
+
+    if not gateway_ip:
+        raise RuntimeError("harbor gateway IP empty; cannot render node /etc/hosts")
+    manifest = (
+        HARBOR_NODE_ACCESS_TEMPLATE.replace("__HARBOR_HOST__", harbor_cfg.addr)
+        .replace("__GATEWAY_IP__", gateway_ip)
+    )
+    workdir = ""
+    try:
+        workdir = _step("mktemp -d").stdout.strip()
+        if not workdir:
+            raise RuntimeError("mktemp -d returned an empty workdir")
+        remote = f"{workdir}/harbor-ca-trust.yaml"
+        _step(f"cat > {shlex.quote(remote)} <<'CATEOF'\n{manifest}\nCATEOF")
+        _step(f"kubectl apply -f {shlex.quote(remote)}")
+
+        def _probe() -> bool:
+            rollout = executor.execute(
+                "kubectl -n kube-system rollout status ds/harbor-ca-trust "
+                "--timeout=0s",
+                timeout=timeout,
+            )
+            steps.append(rollout)
+            return rollout.ok and "successfully rolled out" in rollout.stdout
+
+        try:
+            WaitHelper(timeout=poll_timeout, interval=interval).until_true(_probe)
+        except WaitTimeout:
+            pass
+        ds = executor.execute(
+            "kubectl -n kube-system get ds harbor-ca-trust -o jsonpath="
+            "'{.status.numberReady}/{.status.desiredNumberScheduled}'",
+            timeout=timeout,
+        )
+        steps.append(ds)
+        status = ds.stdout.strip()
+        evidence["status"] = status
+        parts = status.split("/")
+        evidence["ready"] = (
+            ds.ok
+            and len(parts) == 2
+            and parts[0].isdigit()
+            and parts[1].isdigit()
+            and int(parts[0]) > 0
+            and parts[0] == parts[1]
+        )
+        if evidence["ready"]:
+            # DS Pod Ready 说明容器已启动，但 hosts/hosts.toml 写入与 kubelet
+            # 感知有秒级延迟；留缓冲避免后续 pod 拉取赶在配置落地前。
+            settle = executor.execute("sleep 15", timeout=timeout)
+            steps.append(settle)
+            evidence["settle_ok"] = settle.ok
+    finally:
+        if workdir:
+            executor.execute(f"rm -rf {shlex.quote(workdir)}", timeout=timeout)
+    evidence["steps"] = [asdict(s) for s in steps]
+    return evidence
+
+
 def deploy_harbor(
     executor: SSHExecutor,
     runtime: str,
@@ -1168,6 +1320,20 @@ def deploy_harbor(
     finally:
         if workdir:
             executor.execute(f"rm -rf {workdir}", timeout=timeout)
+
+    # 节点侧 harbor 镜像拉取可达性：harbor 复用路径也可能被清理过该 DaemonSet，
+    # 故无条件确保每节点 hosts + certs.d/hosts.toml 就位（平台 pod 拉镜像前提）。
+    # 网关 IP 每次从 svc 现取（ClusterIP 可能在 svc 重建后变化）。
+    gw_q = executor.execute(
+        "kubectl -n harbor get svc harbor-gateway -o jsonpath='{.spec.clusterIP}'",
+        timeout=timeout,
+    )
+    gateway_ip = gw_q.stdout.strip() if gw_q.ok else ""
+    node_ds = ensure_harbor_node_access(
+        executor, harbor_cfg, gateway_ip, timeout, interval, poll_timeout
+    )
+    evidence["node_access_ds"] = node_ds
+
     evidence["steps"] = [asdict(s) for s in steps] + [
         asdict(s) if isinstance(s, SSHResult) else s for s in evidence["steps"]
     ]
@@ -1659,6 +1825,60 @@ def ensure_registry_image(
     return stock_registry_images(executor, runtime, registry_base, (item,), timeout)
 
 
+def ensure_keycloak_from_bundle(
+    executor: SSHExecutor,
+    runtime: str,
+    hub_package: str,
+    keycloak_image_ref: str,
+    keycloak_source_ref: str,
+    timeout: float,
+) -> list[SSHResult]:
+    """从 hub 发布包自带的 keycloak 镜像备货到目标 registry。
+
+    hub 包内 ``images/keycloak-<tag>.tar`` 由 build.sh 的 pull_keycloak_image
+    打包，其 tag 与 chart 子 chart 默认引用同源。registry 已有该镜像时 pull
+    探针直接命中；缺失时从包内 tar load→tag→push，部署不依赖 quay.io 可达。
+    """
+    probe = executor.execute(
+        f"{runtime} pull {shlex.quote(keycloak_image_ref)}", timeout=timeout
+    )
+    if probe.ok:
+        return [probe]
+    steps = [probe]
+
+    def _step(command: str) -> None:
+        result = executor.execute(command, timeout=timeout)
+        steps.append(result)
+        if not result.ok:
+            raise RuntimeError(
+                f"keycloak bundle stock failed (exit={result.exit_code}, "
+                f"cmd={command!r}): {result.stderr.strip() or result.stdout.strip()}"
+            )
+
+    workdir = ""
+    try:
+        workdir = executor.execute("mktemp -d", timeout=timeout).stdout.strip()
+        if not workdir:
+            raise RuntimeError("mktemp -d returned an empty workdir")
+        _step(
+            f"tar -zxf {shlex.quote(hub_package)} -C {shlex.quote(workdir)} "
+            f"images/keycloak-{KEYCLOAK_IMAGE_TAG}.tar"
+        )
+        _step(
+            f"{runtime} load -i {shlex.quote(workdir)}/images/"
+            f"keycloak-{KEYCLOAK_IMAGE_TAG}.tar"
+        )
+        _step(
+            f"{runtime} tag {shlex.quote(keycloak_source_ref)} "
+            f"{shlex.quote(keycloak_image_ref)}"
+        )
+        _step(f"{runtime} push {shlex.quote(keycloak_image_ref)}")
+    finally:
+        if workdir:
+            executor.execute(f"rm -rf {shlex.quote(workdir)}", timeout=timeout)
+    return steps
+
+
 @pytest.mark.parametrize(
     "db_mode,registry_mode",
     COMBO_ORDER,
@@ -1776,31 +1996,32 @@ def test_deploy_sdp(
         assert harbor_evidence.get("node_logged_in"), (
             "A-harbor: node login to harbor failed"
         )
+        node_ds = harbor_evidence.get("node_access_ds") or {}
+        assert node_ds.get("ready"), (
+            "A-harbor: node harbor registry access DaemonSet not ready "
+            f"(status={node_ds.get('status')!r}, see evidence.harbor.node_access_ds)"
+        )
 
     # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
     pull_secret = ensure_pull_secret(
         ssh_executor, namespace, registry_addr, ssh_config.wait_command_timeout
     )
 
-    # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热；缺失时按
-    # stock-images.sh 语义从 quay/tar 备货）
+    # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热）。keycloak
+    # 直接用 hub 包内已备货的 tar，不再依赖 quay 可达；PG 走节点 tar 兜底。
     stock_steps: list[SSHResult] = []
-    keycloak_stock = {
-        "kind": "pull",
-        "source": f"quay.io/keycloak/keycloak:{KEYCLOAK_IMAGE_TAG}",
-    }
     pg_stock = {
         "kind": "load",
         "source": PG_IMAGE_TAR,
         "source_ref": f"postgres:{PG_IMAGE_TAG}",
     }
     stock_steps.extend(
-        ensure_registry_image(
+        ensure_keycloak_from_bundle(
             ssh_executor,
             runtime,
+            packages["hub"].path,
             keycloak_image_ref,
-            registry_base,
-            keycloak_stock,
+            f"quay.io/keycloak/keycloak:{KEYCLOAK_IMAGE_TAG}",
             ssh_config.wait_command_timeout,
         )
     )
