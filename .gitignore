@@ -12,3 +12,6 @@ evidence/*
 
 # 密钥真值不入库（config.yaml 只保留 ${VAR:-} 引用，入库）；.env.example 模板入库
 .env
+
+# 节点工具自举二进制包（ensure_node_tools 的本地真源），不入库；目录约定见设计文档 ensure_node_tools
+scripts/
