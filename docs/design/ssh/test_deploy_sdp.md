@@ -59,7 +59,7 @@ sequenceDiagram
     opt db_mode=local
         T->>X: deploy_postgresql → A-pg
     end
-    T->>X: check_database_ready（节点一次性 pg client 探针）
+    T->>X: check_database_ready（集群内一次性 pg client pod 探针）
     loop 每个组件
         T->>X: verify_package（tar -tzf）→ build_deploy_plan → commit_deployment
         X->>R: 推送 <registry>/<longname>:<version> → helm 提交
@@ -262,10 +262,11 @@ def deploy_postgresql(executor, namespace, image_ref, pull_secret, storage_class
     """内嵌 PG manifest 渲染（render_pg_manifest 占位符替换）+ apply + 就绪轮询。
     manifest 模板内嵌于本模块，本用例为部署真源。"""
 
-def check_database_ready(executor, runtime, pg_image_ref, namespace, host, port, user, timeout) -> None:
-    """节点一次性 pg client 容器探针（不依赖集群内 postgres pod），覆盖集群内/
-    外部地址；.svc 地址先经 kubectl 换 ClusterIP（节点宿主机不解析集群 DNS），
-    容器加 --net=host（节点缺 CNI bridge 插件）。"""
+def check_database_ready(executor, pg_image_ref, namespace, host, port, user, timeout) -> None:
+    """集群内一次性 pg client pod 探针（kubectl run --rm，默认 SA 已挂
+    imagePullSecrets 保证拉取）：探针 pod 位于消费者 pod 网络——*.svc 经集群
+    DNS 原生解析、外部地址走 pod 网络 SNAT 路径，均无需节点侧绕行；覆盖
+    集群内（db_mode=local）/外部（db_mode=remote）地址。"""
 
 
 # ---- 包定位与部署提交 ----
@@ -334,7 +335,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
 10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
 11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
-12. `check_database_ready`（节点一次性 pg client 探针；selfhosted 在 PG 部署后、external 在部署前）。
+12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）。
 13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
 14. 逐组件 `commit_deployment`（A3）。
 15. `wait_converged` → 逐组件 A4（release 存在）/ A5（running 镜像 == 包内 chart 声明）/ A6（Pods Ready）。
@@ -411,6 +412,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | 2026-12-01 | `ensure_pull_secret` heredoc 起始行接管道修复；`check_database_ready` 节点探针两处适配（ClusterIP 换算 + --net=host） | 真跑首轮暴露的执行链缺陷 |
 | 2026-12-01 | `helm_extra_sets` 增 `image.pullPolicy=Always` | 同 tag 重推 × IfNotPresent：kubelet 只判 tag 存在不校验 digest，节点旧缓存顶掉新镜像（真跑证据链坐实） |
 | 2026-12-02 | 新增 `--resume` 续跑：`.journal-<combo>.json`（evidence 根，`{passed, stamp}` 包指纹），仅跳已 PASS 且指纹未变的组合，清理永远全做；`deploy_harbor` already_ready 探针锚定 helm release 本体（孤儿 Deployment 不构成已部署）+ install 分支残留 PVC 名单清理；keycloak 镜像改从 hub 包内 tar 备货（`ensure_keycloak_from_bundle`，消解 quay 依赖） | 用户裁定用例独立性优先 + 真跑排障（PVC 残留密码错位 / 孤儿 Deployment 误判 / quay 抖动） |
+| 2026-12-03 | `check_database_ready` 探针迁集群内：`kubectl run --rm` 临时 pod（消费者 pod 网络=权威探针位置，*.svc 集群 DNS 原生解析、外部地址走 SNAT 路径），删除 svc→ClusterIP 换算与 `--net=host` 两处节点侧绕行；签名去 `runtime` 参数 | 第一性原理=探针须回答「消费者网络位置能否到达 DB」，宿主机探针属网络位置错放（补 CNI 属改造被测环境，反向动作） |
 | 2026-12-03 | 不可变 tag 落码：镜像 tag=版本+构建时间戳（build.sh 派生），`commit_deployment` 从包内 chart values 解析 imageAddr（真源=包内容，plan 期不再拼 version）；A5 升级为 running 镜像==包内声明；config `helm_extra_sets` 退役 `image.pullPolicy=Always`（IfNotPresent 回归正确契约）；keycloak 备货通用化为 `ensure_bundle_images`（枚举包内非组件 tar、文件名解析 tag，删除 KEYCLOAK_IMAGE_TAG 硬编码，消 chart 升级漂移） | 用户裁定（B7 + keycloak tar 通用化）；第一性原理=引用须唯一确定内容，身份唯一性由构造保证而非纪律 |
 | 2026-12-02 | 全文重梳：接口定义按当前执行链重写（初版骨架 + 补丁堆叠 → 完整函数面 + 分步协作总结）；功能/状态视图补清理/证书/harbor/备货/PG/续跑阶段；断言验证状态回填实测结果；概念空间补 combo/bootstrap 仓库/续跑日志 | 用户反馈文档堆叠补丁过多不可读，按 software-story-design 迭代原则以最新实现为基线重构 |
 | 2026-12-02 | 集成 prod-deplyment 覆盖缺口三项：A-sc StorageClass 预检（变更动作前早失败）、A-images harbor 组合 job 四镜像在位核验（缺失带清单 SKIP）、A-gateway 平台入口网关探针（HTTPRoute 在位 + 入口域名判活）；runner 独立任务 ns 拉取凭据裁定不集成（目标 ns 运行期由 TaskRun 指定，默认投平台 ns 已被 ensure_pull_secret 覆盖） | 用户选定集成范围；缺口分析对照 deploy-without-harbor.sh 阶段清单 |

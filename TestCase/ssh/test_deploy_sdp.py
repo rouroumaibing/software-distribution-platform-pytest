@@ -2046,7 +2046,6 @@ def wait_converged(
 
 def check_database_ready(
     executor: SSHExecutor,
-    runtime: str,
     pg_image_ref: str,
     namespace: str,
     db_host: str,
@@ -2054,30 +2053,25 @@ def check_database_ready(
     db_user: str,
     timeout: float,
 ) -> None:
-    """Probe database readiness from the node via a throwaway pg client; SKIP when unreachable.
+    """Probe database readiness from inside the cluster pod network; SKIP when unreachable.
 
-    The probe runs ``pg_isready`` in a disposable ``pg_image_ref`` container on
-    the node (the image is guaranteed pulled by ``ensure_registry_image``),
-    covering both the in-cluster service address (``db_mode=local``) and an
-    external database address (``db_mode=remote``). 节点宿主机解析不了
-    ``*.svc`` 集群内域名（CoreDNS 不对 node 暴露 svc 记录）——in-cluster 地址先
-    经 kubectl 换成 Service ClusterIP（host 网络下 kube-proxy 可达）再探针。
+    The probe runs ``pg_isready`` in a disposable ``pg_image_ref`` pod
+    created via ``kubectl run --rm`` — the authoritative network position of
+    the real consumers (hub/keycloak pods): ``*.svc`` names resolve through
+    cluster DNS natively and external addresses are reached over the
+    pod-network SNAT path, both without host-side workarounds. Pullability is
+    guaranteed by ``ensure_registry_image`` (image pushed) plus
+    ``ensure_pull_secret`` (default SA imagePullSecrets patch, inherited by
+    the probe pod). Covers the in-cluster service address (``db_mode=local``)
+    and an external database address (``db_mode=remote``).
     """
     if not db_host:
         pytest.skip("db_host not configured")
-    target_host = db_host
-    if db_host.endswith(".svc") or ".svc." in db_host:
-        svc_name = db_host.split(".")[0]
-        resolve = executor.execute(
-            f"kubectl -n {shlex.quote(namespace)} get svc {shlex.quote(svc_name)} "
-            "-o jsonpath={.spec.clusterIP}",
-            timeout=timeout,
-        )
-        if resolve.ok and resolve.stdout.strip():
-            target_host = resolve.stdout.strip()
+    probe_pod = "sdp-db-probe-$(date +%s)"
     probe = executor.execute(
-        f"{runtime} run --rm --net=host {shlex.quote(pg_image_ref)} "
-        f"pg_isready -h {shlex.quote(target_host)} -p {int(db_port)} -U {shlex.quote(db_user)}",
+        f"kubectl -n {shlex.quote(namespace)} run {probe_pod} --rm -i --restart=Never "
+        f"--image={shlex.quote(pg_image_ref)} -- "
+        f"pg_isready -h {shlex.quote(db_host)} -p {int(db_port)} -U {shlex.quote(db_user)}",
         timeout=timeout,
     )
     if not probe.ok or "accepting connections" not in probe.stdout:
@@ -2553,7 +2547,6 @@ def test_deploy_sdp(
 
     check_database_ready(
         ssh_executor,
-        runtime,
         pg_image_ref,
         namespace,
         db.host,
