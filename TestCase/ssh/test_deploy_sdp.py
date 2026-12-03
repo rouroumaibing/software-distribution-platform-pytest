@@ -1175,9 +1175,7 @@ def ensure_harbor_node_access(
     return evidence
 
 
-# ---- 部署面核验补充：StorageClass 预检 / job 镜像在位 / 平台入口网关探针 ----
-
-JOB_IMAGE_REPOS = ("git", "curl", "helm", "kubectl")  # 真源 = runner job_builder.go Default*
+# ---- 部署面核验补充：StorageClass 预检 / 平台入口网关探针 ----
 
 
 def check_storage_class(
@@ -1190,33 +1188,6 @@ def check_storage_class(
         f"kubectl get storageclass {shlex.quote(storage_class)} -o name",
         timeout=timeout,
     )
-
-
-def check_job_images(
-    executor: SSHExecutor, harbor_cfg: Any, timeout: float
-) -> dict[str, Any]:
-    """harbor 项目内 runner Job 四镜像在位核验（防 registry 重装/清库后备货漂移）。
-
-    凭据形态与 deploy_harbor 一致：admin 口令在远端 shell 变量内取自
-    harbor-core-envvars，命令串不含明文。返回 {"missing": [...], "steps": [...]}；
-    missing 非空交调用方带清单 SKIP——job 镜像属 runner 任务运行时依赖而非部署链
-    依赖，不阻塞部署，但继续跑会产生 ImagePullBackOff 假象。"""
-    steps: list[SSHResult] = []
-    missing: list[str] = []
-    for repo in JOB_IMAGE_REPOS:
-        result = executor.execute(
-            f"code=$(curl -s -k -o /dev/null -w '%{{http_code}}' "
-            f"-u admin:$(kubectl -n harbor get secret harbor-core-envvars "
-            f"-o jsonpath='{{.data.HARBOR_ADMIN_PASSWORD}}' | base64 -d) "
-            f"'https://{harbor_cfg.addr}/api/v2.0/projects/{harbor_cfg.project}/"
-            f"repositories/{repo}/artifacts') && echo $code",
-            timeout=timeout,
-        )
-        steps.append(result)
-        code = result.stdout.strip()
-        if not result.ok or code != "200":
-            missing.append(f"{repo} (http {code or 'no-response'})")
-    return {"missing": missing, "steps": [asdict(s) for s in steps]}
 
 
 # ---------- 平台入口网关部署（控制器探测/安装 + Gateway apply + 资源收敛 + hosts 固化） ----------
@@ -2079,6 +2050,65 @@ def check_database_ready(
         pytest.skip(f"database not ready ({db_host}:{db_port}): {detail}")
 
 
+NODE_TOOLS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+NODE_TOOL_ARCHES = {"amd": "amd64", "arm": "arm64"}
+
+
+def ensure_node_tools(
+    executor: SSHExecutor, arch: str, timeout: float
+) -> None:
+    """部署链硬依赖工具（nerdctl/helm）预检查与自举安装。
+
+    顺序：节点 ``command -v`` 在位即过；缺失则从本地 ``sdp-pytest/scripts/<tool>/``
+    取对应架构的官方二进制 tar（``<tool>-*-linux-<amd64|arm64>.tar.gz``，版本通配
+    不写死，命中多版本时自然序取最新）上传安装；
+    本地包也没有 → ``pytest.fail``——部署链硬依赖不得降级为 SKIP（缺工具的部署
+    必然失败，早失败省掉整轮半程部署）。安装验收以 version 命令输出为准（仅
+    ``command -v`` 通过可能是残缺安装）。tar 形态差异按工具分支处理：nerdctl tar
+    根下即二进制；helm tar 内嵌 ``linux-<arch>/helm`` 目录。
+    """
+    local_arch = NODE_TOOL_ARCHES[arch]
+    for tool in ("nerdctl", "helm"):
+        probe = executor.execute(f"command -v {tool} >/dev/null 2>&1", timeout=timeout)
+        if probe.ok:
+            continue
+        pkg_dir = NODE_TOOLS_DIR / tool
+        candidates = sorted(
+            pkg_dir.glob(f"{tool}-*-linux-{local_arch}.tar.gz"),
+            key=lambda p: [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", p.name)],
+        )
+        if not candidates:
+            pytest.fail(
+                f"{tool} missing on node and no local package to install: "
+                f"expected {pkg_dir}/{tool}-*-linux-{local_arch}.tar.gz"
+            )
+        tar_path = candidates[-1]  # 通配命中多版本时自然序取最新（与 list_package_candidates 的 newest-first 同语义）
+        remote_tar = f"/tmp/{tar_path.name}"
+        executor.scp_via_jump(str(tar_path), remote_tar)
+        if tool == "nerdctl":
+            install = (
+                f"tar -xzf {shlex.quote(remote_tar)} -C /usr/local/bin nerdctl "
+                "&& chmod 755 /usr/local/bin/nerdctl"
+            )
+            verify = "nerdctl --version"
+        else:
+            install = (
+                f"tar -xzf {shlex.quote(remote_tar)} -C /tmp "
+                f"&& install -m 755 /tmp/linux-{local_arch}/{tool} /usr/local/bin/{tool} "
+                f"&& rm -rf /tmp/linux-{local_arch}"
+            )
+            verify = "helm version --short"
+        result = executor.execute(
+            f"{install} && {verify} && rm -f {shlex.quote(remote_tar)}",
+            timeout=timeout,
+        )
+        if not result.ok:
+            pytest.fail(
+                f"{tool} install from {tar_path.name} failed: "
+                f"{(result.stderr or result.stdout).strip()}"
+            )
+
+
 def check_prerequisites(
     executor: SSHExecutor,
     registry: VersionRegistry,
@@ -2102,6 +2132,10 @@ def check_prerequisites(
     version = resolve_target_version(registry)
     arch = resolve_arch(executor)
 
+    # 部署链硬依赖工具自举（nerdctl/helm）：缺则从本地 scripts/ 包安装，本地也没有
+    # FAIL——硬依赖不得降级 SKIP。kubectl 是 CCE 节点自带件（无本地包语义），缺失维持 SKIP。
+    ensure_node_tools(executor, arch, timeout)
+
     if not registry_addr or not registry_project:
         pytest.skip("registry_addr/registry_project not configured in default.common")
 
@@ -2119,12 +2153,11 @@ def check_prerequisites(
             )
         packages[component] = pkg
 
-    for binary in ("helm", "kubectl"):
-        probe = executor.execute(
-            f"command -v {binary} >/dev/null 2>&1", timeout=timeout
-        )
-        if not probe.ok:
-            pytest.skip(f"{binary} not found on node (exit={probe.exit_code})")
+    probe = executor.execute(
+        "command -v kubectl >/dev/null 2>&1", timeout=timeout
+    )
+    if not probe.ok:
+        pytest.skip(f"kubectl not found on node (exit={probe.exit_code})")
 
     # 证书准备检查：chart 引用的三个 TLS secret 由运维按 /root/sdp/certs 下的
     # 共享 CA 证书手工创建（生产约定部署流程不生成私钥）；缺任一文件 pod 无法
@@ -2482,22 +2515,7 @@ def test_deploy_sdp(
             f"(status={node_ds.get('status')!r}, see evidence.harbor.node_access_ds)"
         )
 
-        # runner Job 四镜像在位（A-images）：防 registry 重装/清库后备货漂移；
-        # 缺失带清单 SKIP——属运行时依赖非部署链依赖，但缺货跑部署会留 ImagePullBackOff 假象
-        job_images = check_job_images(
-            ssh_executor,
-            common_config.registry_harbor,
-            ssh_config.wait_command_timeout,
-        )
-        harbor_evidence["job_images_missing"] = job_images["missing"]
-        if job_images["missing"]:
-            pytest.skip(
-                "A-images: runner job images missing from harbor "
-                f"{common_config.registry_harbor.addr}/{common_config.registry_harbor.project}: "
-                f"{job_images['missing']}; stock via sdp-node-ops.sh stock --only job-images"
-            )
-
-    # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
+        # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
     pull_secret = ensure_pull_secret(
         ssh_executor, namespace, registry_addr, ssh_config.wait_command_timeout
     )
@@ -2649,9 +2667,6 @@ def test_deploy_sdp(
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
             "platform_gateway": gateway_evidence,
             "stock": [asdict(step) for step in stock_steps],
-            "job_images_missing": harbor_evidence.get("job_images_missing")
-            if harbor_evidence is not None
-            else None,
             "gateway": gateway,
             "steps": [asdict(step) for step in steps],
             "converge": asdict(state),
