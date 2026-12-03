@@ -42,9 +42,9 @@ default:
       - "database-remote_registry-remote"
       - "database-remote_registry-local"
     gateway_class: "envoy-gateway"    # 平台入口 Gateway 的 GatewayClass（CCE 插件自建同名 class；本地 kind 为自建 class）
-    gateway_install: true             # GatewayClass 缺失时自动 helm 安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件预装形态须显式装插件）
-    gateway_helm_chart: "oci://docker.io/envoyproxy/gateway-helm"  # 安装分支 chart 源（docker.io 不通的环境改指镜像源）
-    gateway_helm_version: "v1.6.1"    # envoy-gateway 控制器版本
+    gateway_install: true             # GatewayClass 缺失时自动调 scripts/gateway 脚本安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件预装形态须显式装插件）
+    gateway_helm_version: "v1.6.1"    # envoy-gateway 控制器版本（chart 资产真源=pytest/scripts/gateway，用例按版本号上传节点）
+    gateway_elb_id_file: "/root/elb-id.txt"  # 安装分支绑 ELB：节点上 ELB 实例 ID 文件（echo <elb-id> > /root/elb-id.txt）
     db_external:                    # db_mode=remote 时的外部数据库连接信息（RDS 语义：不与服务同址的任意 PG）
       host: "192.168.0.141"
       port: 5432
@@ -56,10 +56,10 @@ default:
       addr: "harbor.sdpworkflow.com"
       project: "sdp"
       chart_path: "/root/sdp/harbor-27.0.3.tgz"       # env 仓 harbor/harbor-27.0.3.tgz 上传到节点此路径
-      ca_cert_dir: "/root/cert-work/certs"            # cert-create.sh 产物目录（含 harbor.crt/key 与共享 CA）
+      ca_cert_dir: "/root/sdp/certs"                  # 证书产物目录（scripts/cert-build 生成或手工备货；含 harbor.crt/key 与共享 CA）
       bootstrap_image_registry: ""                    # harbor chart 镜像 bootstrap 仓库；空=registry_addr/registry_project
       bootstrap_image_project: ""                     # bootstrap 镜像项目；空=bootstrap_image_registry 单段仓库
-      envoy_image: "swr.cn-north-4.myhuaweicloud.com/sdp-2026/envoyproxy/envoy:distroless-v1.36.4"  # 网关数据面镜像（quay 节点不可达，经镜像源备货）
+      envoy_image: "docker.io/envoyproxy/envoy:distroless-v1.36.3"  # 网关数据面 envoy 引用=EG v1.6.1 默认数据面版本；v1.36.3 经 gateway 预载 DaemonSet 已 retag 进全部节点的 k8s.io 命名空间（IfNotPresent 命中即不拉网；quay 直拉 401、SWR v1.36.4 备货不全）
 
   api:                              # hub API 与浏览器访问
     api_base_url: "https://www.sdpworkflow.com/api/v1"

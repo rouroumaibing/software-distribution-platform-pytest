@@ -34,7 +34,7 @@ class RegistryHarborConfig(BaseModel):
     # 经镜像源备货后指向备货 ref（guard 核验与 gateway 渲染共用此值）。
     envoy_image: str = ""
     chart_path: str = "/root/sdp/harbor-27.0.3.tgz"  # env 仓 harbor/harbor-27.0.3.tgz 上传到节点
-    ca_cert_dir: str = "/root/cert-work/certs"  # cert-create.sh 产物目录（含 harbor.crt/key 与 CA）
+    ca_cert_dir: str = "/root/sdp/certs"  # 证书产物目录（scripts/cert-build 生成或手工备货；含 harbor.crt/key 与共享 CA）
     bootstrap_image_registry: str = ""  # harbor chart 镜像的 bootstrap 仓库；空 = registry_addr/project
     bootstrap_image_project: str = ""  # bootstrap 镜像项目；空 = bootstrap_image_registry 单段仓库
 
@@ -67,8 +67,8 @@ class CommonConfig(BaseModel):
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
     gateway_class: str = "envoy-gateway"  # 平台入口 Gateway 的 GatewayClass（CCE 插件自建同名 class）
     gateway_install: bool = True  # GatewayClass 缺失时自动 helm 安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件须预装）
-    gateway_helm_chart: str = "oci://docker.io/envoyproxy/gateway-helm"  # 安装分支的 chart 源（可指镜像源）
-    gateway_helm_version: str = "v1.6.1"  # envoy-gateway 控制器版本（与本地 kind 集群基线一致）
+    gateway_helm_version: str = "v1.6.1"  # envoy-gateway 控制器版本（与本地 kind 集群基线一致；chart 资产真源=pytest/scripts/gateway）
+    gateway_elb_id_file: str = ""  # 安装分支绑 ELB 用：节点上 ELB 实例 ID 文件路径（/root/elb-id.txt）；空=环境自行管理 ELB
     registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
 
 

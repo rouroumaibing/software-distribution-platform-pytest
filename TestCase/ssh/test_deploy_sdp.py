@@ -610,6 +610,15 @@ def create_certs(executor: SSHExecutor, namespace: str, timeout: float) -> CertE
             f"{', '.join(missing) or f'probe failed (exit={probe.exit_code})'}"
         )
 
+    # 证书 secret 落在目标 ns：全新集群 ns 尚不存在（create_certs 先于部署 ns 创建执行），
+    # 幂等建 ns 兜底
+    _run_step(
+        executor,
+        f"kubectl create ns {ns} --dry-run=client -o yaml | kubectl apply -f -",
+        evidence,
+        timeout,
+    )
+
     for secret, secret_type, mapping in CERT_SECRET_PLAN:
         if secret_type == "tls":
             params = (
@@ -771,14 +780,14 @@ def deploy_postgresql(
     timeout: float,
     wait_timeout: float,
 ) -> DeployEvidence:
-    """Deploy the in-cluster postgres（manifest 模板内嵌于本模块，本用例为部署真源）.
+    """Deploy the in-cluster postgres（安装动作真源=scripts/postgresql/install-postgresql.sh）.
 
-    Rollout readiness is proven by polling (``kubectl rollout status``'s 180s
-    wait does not fit the per-command SSH timeout); a timeout leaves the last
-    probe result to the caller's assertion.
+    The rendered manifest stays in the test module (image/storage-class/namespace
+    are case inputs); install + rollout wait + timeout diagnostics live in the
+    script, uploaded to the node before execution. A script timeout is not a
+    hard failure — the final state is left to the caller's A-pg assertion.
     """
     evidence = DeployEvidence()
-    ns = shlex.quote(namespace)
     manifest = render_pg_manifest(namespace, image_ref, pull_secret, storage_class)
     remote_manifest = "/tmp/sdp-pg-manifest.yaml"
     _run_step(
@@ -787,25 +796,25 @@ def deploy_postgresql(
         evidence,
         timeout,
     )
+    _upload_script(
+        executor,
+        POSTGRESQL_SCRIPTS_DIR / "install-postgresql.sh",
+        POSTGRESQL_REMOTE_DIR,
+        "install-postgresql.sh",
+        timeout,
+    )
     try:
-        _run_step(executor, f"kubectl apply -f {remote_manifest}", evidence, timeout)
-
-        def _probe() -> bool:
-            ready = executor.execute(
-                f"kubectl get deploy/postgres -n {ns} -o json", timeout=timeout
-            )
-            payload = _parse_json(ready.stdout) if ready.ok else {}
-            status = payload.get("status", {})
-            available = status.get("replicas", 0) > 0 and status.get(
-                "readyReplicas", 0
-            ) >= status.get("replicas", 1)
-            evidence.steps.append(ready)
-            return available
-
-        try:
-            WaitHelper(timeout=wait_timeout, interval=5).until_true(_probe)
-        except WaitTimeout:
-            pass  # 最终状态留 evidence，A-pg 断言给出具体失败项
+        # 脚本内含收敛轮询，SSH 命令超时须覆盖总时长；PG 首启（PVC 挂载 + 镜像
+        # 拉取 + 初始化）实测超过资源收敛默认窗口，取两者较大值
+        pg_timeout = max(wait_timeout, 300)
+        install = executor.execute(
+            f"bash {shlex.quote(POSTGRESQL_REMOTE_DIR)}/install-postgresql.sh "
+            f"--manifest {shlex.quote(remote_manifest)} "
+            f"--namespace {shlex.quote(namespace)} --deployment postgres "
+            f"--timeout {int(pg_timeout)}",
+            timeout=timeout + pg_timeout,
+        )
+        evidence.steps.append(install)
     finally:
         executor.execute(f"rm -f {remote_manifest}", timeout=timeout)
     return evidence
@@ -1194,9 +1203,40 @@ def check_storage_class(
 
 GATEWAY_CLASS_NAME = "envoy-gateway"
 
-# 平台统一入口 Gateway（云上 CCE Envoy Gateway 插件形态：GatewayClass 用插件
-# 自建的 envoy-gateway，插件按 listeners 自动创建独享型 ELB；hub/console/runner
-# 三仓 chart 自带 HTTPRoute parentRef 到本 Gateway，无需在此重复声明）。
+# gateway 安装脚本资产（安装分支真源）：本地目录=pytest/scripts/gateway，
+# 上传到节点该目录执行（install/wire/preload 三脚本 + chart tgz）。
+GATEWAY_SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "gateway"
+GATEWAY_REMOTE_DIR = "/root/sdp/gateway-scripts"
+
+# 安装动作脚本资产（安装真源收口同 gateway 模式）：本地目录=pytest/scripts/<comp>，
+# 上传节点执行；manifest/values/chart 等可变输入仍由用例渲染上传（SSOT 不下沉）。
+POSTGRESQL_SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "postgresql"
+POSTGRESQL_REMOTE_DIR = "/root/sdp/postgresql-scripts"
+HARBOR_SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "harbor"
+HARBOR_REMOTE_DIR = "/root/sdp/harbor-scripts"
+
+# 证书生成脚本资产（scripts/cert-build 为生成真源）：CERT_DIR 是证书产物唯一
+# 目录（前置检查/secret 重建/harbor 消费同源）；缺证书按组件调 self-signed 脚本补签。
+CERT_SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "cert-build"
+CERT_SCRIPTS_REMOTE_DIR = "/root/sdp/cert-scripts"
+CERT_DIR = "/root/sdp/certs"
+CERT_COMPONENTS = ("console", "hub", "harbor", "hub-keycloak-http")
+
+
+def _upload_script(
+    executor: SSHExecutor, local_path: Path, remote_dir: str, name: str, timeout: float
+) -> None:
+    """Upload one install script to the node; missing local asset is a hard failure."""
+    if not local_path.is_file():
+        raise RuntimeError(f"local install script missing: {local_path}")
+    mkdir = executor.execute(f"mkdir -p {shlex.quote(remote_dir)}", timeout=timeout)
+    if not mkdir.ok:
+        raise RuntimeError(f"mkdir {remote_dir} failed: {mkdir.stderr.strip()}")
+    executor.scp_via_jump(str(local_path), f"{remote_dir}/{name}")
+
+# 平台统一入口 Gateway（GatewayClass 由安装分支兜底创建或 CCE 插件预建；
+# 控制器按 listeners 自动创建独享型 ELB；hub/console/runner 三仓 chart 自带
+# HTTPRoute parentRef 到本 Gateway，无需在此重复声明）。
 # 本地 kind 形态（GatewayClass/EnvoyProxy 自建、8443 端口映射）真源是
 # env 仓 local-kind-dev/deploy/gateway-sdp.yaml，不入本用例。
 PLATFORM_GATEWAY_YAML_TEMPLATE = """\
@@ -1293,19 +1333,22 @@ def ensure_platform_gateway(
     hostname: str,
     gateway_class: str,
     install_enabled: bool,
-    helm_chart: str,
     helm_version: str,
+    elb_id_file: str,
     timeout: float,
     poll_timeout: float,
     interval: float,
 ) -> dict[str, Any]:
-    """平台入口网关部署动作：探测控制器 → 缺失按开关安装 → 幂等 apply
-    Gateway → envoy 数据面资源收敛 → Gateway address 出来后幂等固化节点 hosts。
+    """平台入口网关部署动作：探测控制器 → 缺失按开关调 pytest/scripts/gateway
+    安装脚本固化安装（镜像预载 → install-gateway.sh：xCRDs 预应用 + helm
+    --skip-crds + GatewayClass 兜底）→ 幂等 apply Gateway → 数据面资源收敛 →
+    安装形态下 wire-gateway-elb.sh 绑 ELB → address 出来后幂等固化节点 hosts。
 
     前置：ns 可创建；console-ingress-tls secret 已由 create_certs 建好
-    （Gateway https listener 引用它）。CCE 插件预装形态探测直接命中，
-    安装分支只服务裸集群（gateway_install 开关关闭时缺失即返回未装事实，
-    由调用方带指引 SKIP）。返回 {controller_present, installed,
+    （Gateway https listener 引用它）；安装分支依赖节点 /root/dockerlogin.txt
+    （SWR 凭据）与 elb_id_file（ELB 实例 ID）。CCE 插件预装形态探测直接命中，
+    不走安装分支（插件自行管 ELB）；gateway_install 开关关闭时缺失即返回未装
+    事实，由调用方带指引 SKIP。返回 {controller_present, installed,
     gateway_applied, tuned, address, hosts_fixed, steps}。"""
     evidence: dict[str, Any] = {"steps": []}
     evidence["controller_present"] = False
@@ -1325,28 +1368,47 @@ def ensure_platform_gateway(
             evidence["address"] = None
             evidence["hosts_fixed"] = False
             return evidence
+        # 安装分支全流程收口在 pytest/scripts/gateway 三脚本（安装真源），
+        # 本地资产经 scp 上传节点执行；缺本地资产直接失败，静默跳过 = 假绿
+        remote_dir = GATEWAY_REMOTE_DIR
+        uploader = executor.execute(f"mkdir -p {shlex.quote(remote_dir)}", timeout=timeout)
+        evidence["steps"].append(asdict(uploader))
+        if not uploader.ok:
+            raise RuntimeError(f"gateway: mkdir {remote_dir} failed: {uploader.stderr.strip()}")
+        for name in (
+            f"gateway-helm-{helm_version}.tgz",
+            f"gateway-crds-helm-{helm_version}.tgz",
+            "install-gateway.sh",
+            "preload-gateway-images.sh",
+            "wire-gateway-elb.sh",
+        ):
+            local_path = GATEWAY_SCRIPTS_DIR / name
+            if not local_path.is_file():
+                raise RuntimeError(f"gateway: local asset missing: {local_path}")
+            executor.scp_via_jump(str(local_path), f"{remote_dir}/{name}")
+        chart_remote = f"{remote_dir}/gateway-helm-{helm_version}.tgz"
+
+        preload = executor.execute(
+            f"bash {remote_dir}/preload-gateway-images.sh --timeout {int(poll_timeout)}",
+            timeout=poll_timeout,
+        )
+        evidence["steps"].append(asdict(preload))
+        if not preload.ok:
+            raise RuntimeError(
+                "gateway: image preload failed: "
+                f"{preload.stderr.strip() or preload.stdout.strip()}"
+            )
         install = executor.execute(
-            f"helm upgrade --install envoy-gateway {shlex.quote(helm_chart)} "
-            f"--version {shlex.quote(helm_version)} -n envoy-gateway-system "
-            f"--create-namespace",
+            f"bash {remote_dir}/install-gateway.sh --chart {shlex.quote(chart_remote)} "
+            f"--crds-chart {shlex.quote(remote_dir)}/gateway-crds-helm-{helm_version}.tgz "
+            f"--class {shlex.quote(gateway_class)} --timeout {int(poll_timeout)}",
             timeout=poll_timeout,
         )
         evidence["steps"].append(asdict(install))
         if not install.ok:
             raise RuntimeError(
-                "gateway: helm install envoy-gateway failed: "
+                "gateway: install-gateway.sh failed: "
                 f"{install.stderr.strip() or install.stdout.strip()}"
-            )
-        ready = executor.execute(
-            f"kubectl -n envoy-gateway-system wait --for=condition=available "
-            f"deploy/envoy-gateway --timeout={int(poll_timeout)}s",
-            timeout=poll_timeout,
-        )
-        evidence["steps"].append(asdict(ready))
-        if not ready.ok:
-            raise RuntimeError(
-                f"gateway: envoy-gateway controller not available: "
-                f"{ready.stderr.strip() or ready.stdout.strip()}"
             )
         evidence["installed"] = True
 
@@ -1377,6 +1439,29 @@ def ensure_platform_gateway(
     tune = executor.execute(_ENVOY_RESOURCE_TUNE_SH, timeout=poll_timeout)
     evidence["steps"].append(asdict(tune))
     evidence["tuned"] = tune.ok
+
+    # 安装形态：数据面 Service 绑 ELB（CCE 云供应商要求显式 elb.id 注解，
+    # 裸 LoadBalancer 不自动建 ELB）；elb_id_file 留空 = 环境自行管理 ELB
+    if evidence["installed"]:
+        if not elb_id_file:
+            raise RuntimeError(
+                "gateway: install branch requires elb_id_file (config "
+                "gateway_elb_id_file) to bind the envoy Service to an ELB"
+            )
+        wire = executor.execute(
+            f"bash {GATEWAY_REMOTE_DIR}/wire-gateway-elb.sh "
+            f"--elb-id-file {shlex.quote(elb_id_file)} "
+            f"--gw-ns {shlex.quote(namespace)} --gw-name sdp-gateway "
+            f"--timeout {int(poll_timeout)}",
+            timeout=poll_timeout,
+        )
+        evidence["steps"].append(asdict(wire))
+        evidence["elb_wired"] = wire.ok
+        if not wire.ok:
+            raise RuntimeError(
+                "gateway: wire-gateway-elb.sh failed: "
+                f"{wire.stderr.strip() or wire.stdout.strip()}"
+            )
 
     def _probe() -> bool:
         addr = executor.execute(
@@ -1566,53 +1651,63 @@ def deploy_harbor(
             if not gateway_step.ok:
                 raise RuntimeError(f"write harbor gateway failed: {gateway_step.stderr.strip()}")
 
-            # 4) helm install（幂等 upgrade --install，与 env 真源同路径）
-            helm = executor.execute(
-                f"helm upgrade --install harbor {shlex.quote(harbor_cfg.chart_path)} "
-                f"-n harbor --create-namespace -f {workdir}/values.yaml",
-                timeout=timeout,
+            # 4) 安装收口（helm install + pods 收敛 + 网关 apply + envoy svc 发现
+            #    + Gateway Programmed）→ scripts/harbor/install-harbor.sh（安装真源；
+            #    脚本内含最长 poll_timeout 的收敛轮询，SSH 命令超时须覆盖总时长）
+            _upload_script(
+                executor,
+                HARBOR_SCRIPTS_DIR / "install-harbor.sh",
+                HARBOR_REMOTE_DIR,
+                "install-harbor.sh",
+                timeout,
             )
-            evidence["steps"].append(helm)
-            if not helm.ok:
+            install = executor.execute(
+                f"bash {shlex.quote(HARBOR_REMOTE_DIR)}/install-harbor.sh "
+                f"--chart {shlex.quote(harbor_cfg.chart_path)} "
+                f"--values {shlex.quote(workdir)}/values.yaml "
+                f"--gateway-yaml {shlex.quote(workdir)}/gateway.yaml "
+                f"--namespace harbor --gateway-name harbor-gateway "
+                f"--timeout {int(poll_timeout)}",
+                timeout=timeout + poll_timeout,
+            )
+            evidence["steps"].append(install)
+            if not install.ok:
                 raise RuntimeError(
-                    f"helm install harbor failed: {helm.stderr.strip() or helm.stdout.strip()}"
+                    f"install-harbor.sh failed: "
+                    f"{install.stderr.strip() or install.stdout.strip()}"
                 )
-
-            # 5) 网关资源（独立 GatewayClass/EnvoyProxy/Gateway/HTTPRoute）
-            gw = executor.execute(f"kubectl apply -f {workdir}/gateway.yaml", timeout=timeout)
-            evidence["steps"].append(gw)
-            if not gw.ok:
-                raise RuntimeError(f"harbor gateway apply failed: {gw.stderr.strip()}")
-
-            # 6) pods ready（kubectl wait 600s 装不下 SSH 命令超时，轮询探针证明）
-            def _probe() -> bool:
-                ready = _pods_ready(
-                    executor, "harbor", "app.kubernetes.io/name=harbor", timeout
-                )
-                return ready
-
-            try:
-                WaitHelper(timeout=poll_timeout, interval=interval).until_true(_probe)
-            except WaitTimeout:
-                pass
+            # 脚本成功即收敛；pods_ready 取就绪事实（A-harbor 断言取值来源）
             evidence["pods_ready"] = _pods_ready(
                 executor, "harbor", "app.kubernetes.io/name=harbor", timeout
             )
 
-        # 7) 节点 DNS：harbor 域名指网关数据面 svc ClusterIP（幂等，清旧行再写）
-        svc_q = executor.execute(
-            "kubectl -n harbor get svc -o jsonpath="
-            "'{range .items[*]}{.metadata.name}{\" \"}{.spec.clusterIP}{\" \"}"
-            "{range .spec.ports[*]}{.port}{\",\"}{end}{\"\\n\"}{end}'",
-            timeout=timeout,
-        )
-        evidence["steps"].append(svc_q)
+        # 7) 节点 DNS：harbor 域名指网关数据面 svc ClusterIP（幂等，清旧行再写）。
+        # EG v1.6 的数据面 svc 落在控制器所在 ns（envoy-gateway-system），不在
+        # Gateway 同 ns——按 owning-gateway-name label 全集群发现（与
+        # install-harbor.sh 同路径），svc 出现滞后由轮询消竞态
         envoy_ip = ""
-        for line in svc_q.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and parts[0] != "harbor" and "443" in parts[2]:
-                envoy_ip = parts[1]
-                break
+
+        def _find_envoy_svc() -> bool:
+            nonlocal envoy_ip
+            svc_q = executor.execute(
+                "kubectl get svc -A "
+                "-l gateway.envoyproxy.io/owning-gateway-name=harbor-gateway "
+                "-o jsonpath='{range .items[*]}{.spec.clusterIP}{\"\\n\"}{end}'",
+                timeout=timeout,
+            )
+            evidence["steps"].append(svc_q)
+            ip = svc_q.stdout.strip().splitlines()[0] if svc_q.ok else ""
+            if ip and ip != "None":
+                envoy_ip = ip
+                return True
+            return False
+
+        try:
+            WaitHelper(timeout=poll_timeout, interval=interval).until_true(
+                _find_envoy_svc
+            )
+        except WaitTimeout:
+            pass
         if not envoy_ip:
             raise RuntimeError("harbor envoy dataplane service (443) not found")
         evidence["envoy_cluster_ip"] = envoy_ip
@@ -1671,12 +1766,9 @@ def deploy_harbor(
 
     # 节点侧 harbor 镜像拉取可达性：harbor 复用路径也可能被清理过该 DaemonSet，
     # 故无条件确保每节点 hosts + certs.d/hosts.toml 就位（平台 pod 拉镜像前提）。
-    # 网关 IP 每次从 svc 现取（ClusterIP 可能在 svc 重建后变化）。
-    gw_q = executor.execute(
-        "kubectl -n harbor get svc harbor-gateway -o jsonpath='{.spec.clusterIP}'",
-        timeout=timeout,
-    )
-    gateway_ip = gw_q.stdout.strip() if gw_q.ok else ""
+    # 网关 IP 复用 DNS 段的全集群 label 发现值（数据面 svc 在 envoy-gateway-system
+    # ns 且名字带 hash 后缀，按名/按端口都取不到；ClusterIP 可能在重建后变化）。
+    gateway_ip = envoy_ip
     node_ds = ensure_harbor_node_access(
         executor, harbor_cfg, gateway_ip, timeout, interval, poll_timeout
     )
@@ -2109,6 +2201,79 @@ def ensure_node_tools(
             )
 
 
+REQUIRED_CERT_FILES = (
+    "ca.key",
+    "ca.crt",
+    "console.crt",
+    "console.key",
+    "hub.crt",
+    "hub.key",
+    "hub-keycloak-http.crt",
+    "hub-keycloak-http.key",
+    "harbor.crt",
+    "harbor.key",
+)
+
+
+def ensure_certs(
+    executor: SSHExecutor, namespace: str, domainname: str, timeout: float
+) -> None:
+    """证书在位保证（生成真源=scripts/cert-build）：缺失时上传脚本全量重签。
+
+    required 文件探测（CERT_DIR=/root/sdp/certs 唯一产物目录，ca.key 是 CA
+    存在性判定的输入必须在内）→ 任一文件缺失即对全部组件跑
+    self-signed-ca-cert.sh（CERTPATH=CERT_DIR，SAN 覆盖
+    ``<svc>.<ns>.svc.cluster.local`` 链与 ``*.<domainname>``）→ 复测；补签失败
+    pytest.skip（生成失败不假绿）。全量重签语义：脚本对缺失 ca.key/ca.crt 会
+    重新生成 CA——只补缺的部分会留下「新 CA × 旧组件证书」混合体，BackendTLSPolicy
+    用各 secret 的 ca.crt 验证组件证书即 CERTIFICATE_VERIFY_FAILED（503 铁证）；
+    同一把 CA 下全量重签几秒完成且幂等。"""
+    probe_cmd = (
+        f"for f in {' '.join(REQUIRED_CERT_FILES)}; do "
+        f'[ -s "{CERT_DIR}/$f" ] || echo "missing: $f"; done'
+    )
+    probe = executor.execute(probe_cmd, timeout=timeout)
+    missing = [
+        line.removeprefix("missing: ")
+        for line in probe.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if probe.ok and not missing:
+        return
+
+    local_script = CERT_SCRIPTS_DIR / "self-signed-ca-cert.sh"
+    _upload_script(
+        executor, local_script, CERT_SCRIPTS_REMOTE_DIR, "self-signed-ca-cert.sh", timeout
+    )
+    ns = shlex.quote(namespace)
+    dn = shlex.quote(domainname)
+    # 任一缺失即全量重签四组件（脚本对缺失 ca.key/ca.crt 会重建 CA，只补缺
+    # 会留下「新 CA × 旧组件证书」混合体；CERT_COMPONENTS 与 env 仓 cert-create.sh 同源）
+    for component in CERT_COMPONENTS:
+        result = executor.execute(
+            f"CERTPATH={CERT_DIR} bash {shlex.quote(CERT_SCRIPTS_REMOTE_DIR)}"
+            f"/self-signed-ca-cert.sh --service {shlex.quote(component)} "
+            f"--namespace {ns} --domainname {dn}",
+            timeout=timeout,
+        )
+        if not result.ok:
+            pytest.skip(
+                f"cert generation failed for {component}: "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+    recheck = executor.execute(probe_cmd, timeout=timeout)
+    still_missing = [
+        line.removeprefix("missing: ")
+        for line in recheck.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if not recheck.ok or still_missing:
+        pytest.skip(
+            f"certs still missing under {CERT_DIR} after generation: "
+            + ", ".join(still_missing or ["probe failed"])
+        )
+
+
 def check_prerequisites(
     executor: SSHExecutor,
     registry: VersionRegistry,
@@ -2117,6 +2282,7 @@ def check_prerequisites(
     namespace: str,
     timeout: float,
     skip_login_probe: bool = False,
+    domainname: str = "",
 ) -> tuple[str, str, str, dict[str, PackageCandidate]]:
     """Probe all read-only prerequisites; SKIP on any missing item.
 
@@ -2127,7 +2293,8 @@ def check_prerequisites(
     happens inside deploy_harbor, so a pre-install probe would always fail. The
     database probe is NOT part of prerequisites — its timing depends on db_mode
     (remote: before deployment; local: after deploy_postgresql) and runs
-    in the case body instead.
+    in the case body instead. ``domainname`` feeds ensure_certs' certificate
+    SANs (public domain of the entry URL).
     """
     version = resolve_target_version(registry)
     arch = resolve_arch(executor)
@@ -2159,33 +2326,9 @@ def check_prerequisites(
     if not probe.ok:
         pytest.skip(f"kubectl not found on node (exit={probe.exit_code})")
 
-    # 证书准备检查：chart 引用的三个 TLS secret 由运维按 /root/sdp/certs 下的
-    # 共享 CA 证书手工创建（生产约定部署流程不生成私钥）；缺任一文件 pod 无法
-    # 就绪，提前 SKIP 并指路。
-    required_certs = (
-        "ca.crt",
-        "console.crt",
-        "console.key",
-        "hub.crt",
-        "hub.key",
-        "hub-keycloak-http.crt",
-        "hub-keycloak-http.key",
-    )
-    cert_probe = executor.execute(
-        f"for f in {' '.join(required_certs)}; do "
-        f'[ -s "/root/sdp/certs/$f" ] || echo "missing: $f"; done',
-        timeout=timeout,
-    )
-    missing_certs = [
-        line.removeprefix("missing: ")
-        for line in cert_probe.stdout.splitlines()
-        if line.startswith("missing: ")
-    ]
-    if missing_certs or not cert_probe.ok:
-        pytest.skip(
-            "certs not prepared under /root/sdp/certs (run env cert-build): "
-            + ", ".join(missing_certs or ["probe failed"])
-        )
+    # 证书在位保证：缺失时调 scripts/cert-build 按组件补签（见 ensure_certs）；
+    # 补签失败 SKIP 并带缺失清单，不假绿
+    ensure_certs(executor, namespace, domainname, timeout)
 
     # DB 探针不在前置内：时序依赖 db_mode（remote=部署前 / local=deploy_postgresql 后），
     # 由用例体按 combo 调用 check_database_ready。
@@ -2287,7 +2430,7 @@ def ensure_bundle_images(
         return []
     steps: list[SSHResult] = []
 
-    def _step(command: str) -> None:
+    def _step(command: str) -> SSHResult:
         result = executor.execute(command, timeout=timeout)
         steps.append(result)
         if not result.ok:
@@ -2295,6 +2438,7 @@ def ensure_bundle_images(
                 f"bundle image stock failed (exit={result.exit_code}, "
                 f"cmd={command!r}): {result.stderr.strip() or result.stdout.strip()}"
             )
+        return result
 
     workdir = ""
     try:
@@ -2321,13 +2465,16 @@ def ensure_bundle_images(
                 for line in load.stdout.splitlines()
                 if line.startswith("Loaded image:")
             ]
-            if len(loaded) != 1 or not loaded[0]:
+            # OCI index tar 会额外导入 import@sha256:<digest> 伪引用，同名 tag
+            # 也可能重复输出多条——按"不含 digest 引用"过滤后去重，仍不唯一即失败
+            tagged = sorted({ref for ref in loaded if ref and "@" not in ref})
+            if len(tagged) != 1:
                 raise RuntimeError(
                     f"cannot resolve loaded image ref from load output: "
-                    f"{load.stdout.strip()!r} (tar={tar_name})"
+                    f"{load.stdout.strip()!r} (tar={tar_name}, candidates={tagged})"
                 )
             _step(
-                f"{runtime} tag {shlex.quote(loaded[0])} "
+                f"{runtime} tag {shlex.quote(tagged[0])} "
                 f"{shlex.quote(target_ref)}"
             )
             _step(f"{runtime} push {shlex.quote(target_ref)}")
@@ -2390,6 +2537,11 @@ def test_deploy_sdp(
             ssh_config.wait_command_timeout,
         )
 
+    # 证书 SAN 公开域名：入口 URL host 去 www. 前缀（www.sdpworkflow.com →
+    # sdpworkflow.com，通配 *.<domainname> 须覆盖一级子域）
+    cert_domainname = (urlparse(common_config.web_base_url).hostname or "").removeprefix(
+        "www."
+    )
     version, arch, runtime, packages = check_prerequisites(
         ssh_executor,
         version_registry,
@@ -2398,6 +2550,7 @@ def test_deploy_sdp(
         namespace,
         ssh_config.timeout,
         skip_login_probe=(registry_mode == "local"),
+        domainname=cert_domainname,
     )
 
     # StorageClass 预检（A-sc）：helm_extra_sets 指定 storageClassName 而集群无此
@@ -2457,8 +2610,8 @@ def test_deploy_sdp(
         gateway_hostname,
         common_config.gateway_class,
         common_config.gateway_install,
-        common_config.gateway_helm_chart,
         common_config.gateway_helm_version,
+        common_config.gateway_elb_id_file,
         ssh_config.wait_command_timeout,
         ssh_config.wait_resources_timeout,
         wait_timing.interval,

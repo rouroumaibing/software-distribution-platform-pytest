@@ -194,8 +194,10 @@ def render_harbor_values(harbor_cfg, bootstrap_base, storage_class) -> list[str]
     allowInsecureImages + imageRegistry + pullSecrets。"""
 
 def deploy_harbor(executor, runtime, harbor_cfg, bootstrap_base, storage_class, timeout, interval, poll_timeout) -> dict:
-    """自建 harbor 全流程：helm install（含残留 PVC 名单清理）→ 独立网关 →
-    节点 DNS/login（DaemonSet 证明）→ admin 口令取回 → project 创建；
+    """自建 harbor 全流程：helm install（含残留 PVC 名单清理）→ 安装收口
+    （helm 安装 + pods 收敛 + 网关 apply + envoy svc 发现 + Gateway Programmed
+    真源=scripts/harbor/install-harbor.sh，上传节点执行）→ 节点 DNS/login
+    （DaemonSet 证明）→ admin 口令取回 → project 创建；
     已就绪则复用探针早退，DNS/login/project 幂等收尾。"""
 
 
@@ -208,13 +210,23 @@ def ensure_node_tools(executor, arch, timeout) -> None:
     经 scp 上传安装（nerdctl tar 根下即二进制；helm tar 内嵌 linux-<arch>/helm）；
     本地包也没有 → FAIL（硬依赖不得降级 SKIP）。安装验收以 version 命令输出为准。"""
 
-def check_prerequisites(executor, registry, registry_addr, registry_project, namespace, timeout, skip_login_probe: bool) -> tuple[str, str, str, dict[str, PackageCandidate]]:
+def ensure_certs(executor, namespace, domainname, timeout) -> None:
+    """证书在位保证（生成真源=本仓 scripts/cert-build）：required 文件探测
+    （CERT_DIR=/root/sdp/certs 唯一产物目录，ca.key 是 CA 存在性判定的输入）
+    → 任一文件缺失即对全部四组件跑 self-signed-ca-cert.sh（CERTPATH=CERT_DIR，
+    SAN 覆盖 <svc>.<ns>.svc.cluster.local 链与 *.<domainname>）→ 复测；补签失败
+    SKIP 不假绿。全量重签语义：脚本对缺失 ca.key/ca.crt 会重建 CA——只补缺的
+    部分会留下「新 CA × 旧组件证书」混合体，BackendTLSPolicy 以各 secret 的
+    ca.crt 验证组件证书即 CERTIFICATE_VERIFY_FAILED（入口 503）。"""
+
+def check_prerequisites(executor, registry, registry_addr, registry_project, namespace, timeout, skip_login_probe: bool, domainname: str = "") -> tuple[str, str, str, dict[str, PackageCandidate]]:
     """校验部署链硬依赖工具（ensure_node_tools，arch 解析后即查）、kubectl（CCE
-    节点自带件，缺失 SKIP）、registry 登录态、容器运行时、三包就位、证书文件就位；
-    返回 (version, arch, runtime, packages)。登录态读
-    ${DOCKER_CONFIG:-$HOME/.docker}/config.json 的 auths/credHelpers/credsStore
-    （credential helper 场景不验秘钥，push 自证）；skip_login_probe 用于 harbor
-    组合——登录发生在 deploy_harbor 内。"""
+    节点自带件，缺失 SKIP）、registry 登录态、容器运行时、三包就位、证书在位
+    （ensure_certs，缺失按组件自动补签）；返回 (version, arch, runtime, packages)。
+    登录态读 ${DOCKER_CONFIG:-$HOME/.docker}/config.json 的
+    auths/credHelpers/credsStore（credential helper 场景不验秘钥，push 自证）；
+    skip_login_probe 用于 harbor 组合——登录发生在 deploy_harbor 内；
+    domainname = 证书 SAN 公开域名（入口 URL host 去 www. 前缀）。"""
 
 
 # ---- 续跑：完成判据载体与跳过判定 ----
@@ -267,8 +279,9 @@ def stock_registry_images(executor, runtime, images, registry_base, timeout) -> 
 # ---- 数据面：集群内 PG 与 DB 探针 ----
 
 def deploy_postgresql(executor, namespace, image_ref, pull_secret, storage_class, timeout, poll_timeout) -> DeployEvidence:
-    """内嵌 PG manifest 渲染（render_pg_manifest 占位符替换）+ apply + 就绪轮询。
-    manifest 模板内嵌于本模块，本用例为部署真源。"""
+    """内嵌 PG manifest 渲染（render_pg_manifest 占位符替换）+ 安装动作
+    真源=scripts/postgresql/install-postgresql.sh（apply + rollout 收敛 +
+    超时诊断，上传节点执行）；脚本超时不硬失败，终态留 A-pg 断言兜底。"""
 
 def check_database_ready(executor, pg_image_ref, namespace, host, port, user, timeout) -> None:
     """集群内一次性 pg client pod 探针（kubectl run --rm，默认 SA 已挂
@@ -312,12 +325,18 @@ def check_storage_class(executor, storage_class, timeout) -> SSHResult:
     """helm_extra_sets 指定 artifact.storageClassName 时部署前只读校验该 SC 存在
     （云上部署前置预检；缺失属确定性错误，变更动作前早失败）。"""
 
-def ensure_platform_gateway(executor, namespace, hostname, gateway_class, install_enabled, helm_chart, helm_version, timeout, poll_timeout, interval) -> dict:
+def ensure_platform_gateway(executor, namespace, hostname, gateway_class, install_enabled, helm_version, elb_id_file, timeout, poll_timeout, interval) -> dict:
     """平台入口网关部署动作：GatewayClass/控制器探测（CCE 插件预装形态直接命中）
-    → 缺失按 gateway_install 开关 helm 安装（关闭则 SKIP 带指引）→ Gateway 幂等
-    apply（内嵌云上形态模板，https listener 引 console-ingress-tls）→ envoy 数据面
-    资源收敛 500m/512Mi（EnvoyProxy CR 优先、CCE envoy-gateway-config 兜底）→
-    Gateway address 出来后幂等写节点 /etc/hosts（Envoy 按 SNI 路由必须保留域名）。"""
+    → 缺失按 gateway_install 开关调 pytest/scripts/gateway 三脚本安装（关闭则
+    SKIP 带指引）：preload-gateway-images.sh（SWR 拉取 + ctr retag 节点预载，
+    覆盖 EG v1.6.1 消费的 gateway/envoy/ratelimit 三镜像）→ install-gateway.sh
+    （x-k8s.io 扩展 CRDs 幂等预应用 + helm --skip-crds 装 controller + 控制器
+    available 等待 + GatewayClass 兜底声明）→ Gateway 幂等 apply（内嵌云上形态
+    模板，https listener 引 console-ingress-tls）→ envoy 数据面资源收敛
+    500m/512Mi（EnvoyProxy CR 优先、CCE envoy-gateway-config 兜底）→ 安装形态
+    wire-gateway-elb.sh（CCE 云供应商要求 Service 显式 elb.id 注解，裸
+    LoadBalancer 不自动建 ELB；elb_id_file 留空 = 环境自行管理 ELB）→ Gateway
+    address 出来后幂等写节点 /etc/hosts（Envoy 按 SNI 路由必须保留域名）。"""
 
 def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
     """平台入口网关探针（A-gateway 验证侧；部署侧见 ensure_platform_gateway）：
@@ -333,7 +352,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 4. `--resume` 且 journal 命中（已 PASS 且包指纹一致）→ SKIP。
 5. `clean_before_install` → `clean_sdp` → A0 断言（清理永远全做，不因续跑跳过）。
 6. `create_cert_secrets` → `create_certs`（5 个 TLS/CA secret 幂等重建）。
-7. 平台入口网关 `ensure_platform_gateway`（控制器探测/安装 + Gateway apply + envoy 资源收敛 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言（gateway_install=false 且无控制器 → SKIP）。
+7. 平台入口网关 `ensure_platform_gateway`（控制器探测 + 缺失时 scripts/gateway 三脚本安装 + Gateway apply + envoy 资源收敛 + ELB 绑定 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言（gateway_install=false 且无控制器 → SKIP）。
 8. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
 9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
 10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
@@ -351,11 +370,12 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | --- | --- |
 | `clean_sdp` | 本用例（T2R+T2U 清理计划） |
 | `create_certs` | 本用例 CERT_SECRET_PLAN（证书文件真源=cert-build 产物） |
-| `deploy_postgresql` | 本用例内嵌 PG manifest 模板 |
-| `deploy_harbor` | `deploy-local.sh` harbor 段 + `harbor/values.yaml` + `harbor/harbor-gateway.yaml` |
-| `ensure_platform_gateway` | 本用例内嵌 Gateway 模板（CCE 插件形态；本地 kind 形态真源=env 仓 `local-kind-dev/deploy/gateway-sdp.yaml`） |
+| `deploy_postgresql` | 安装真源=本仓 `scripts/postgresql/install-postgresql.sh`（apply + 收敛等待 + 超时诊断）；manifest 模板内嵌本用例 |
+| `deploy_harbor` | 安装收口真源=本仓 `scripts/harbor/install-harbor.sh`；values/gateway 真源=`deploy-local.sh` harbor 段 + `harbor/values.yaml` + `harbor/harbor-gateway.yaml`（经 `render_harbor_values`/`HARBOR_GATEWAY_TEMPLATE` 渲染上传） |
+| `ensure_platform_gateway` | 安装真源=本仓 `scripts/gateway/` 三脚本 + chart tgz（镜像预载/安装/ELB 绑定）；Gateway 本体为本用例内嵌模板（本地 kind 形态真源=env 仓 `local-kind-dev/deploy/gateway-sdp.yaml`） |
 | `ensure_pull_secret` | pg_phase 的 SA patch 语义 |
 | `ensure_registry_image` / `stock_registry_images` | hub 仓 `scripts/sdp-node-ops.sh` stock |
+| `ensure_certs` | 生成真源=本仓 `scripts/cert-build/`（self-signed-ca-cert.sh 单组件补签；cert-create.sh 四组件一次性编排，节点手工初始化用）；env 仓 cert-build 为上游同源 |
 
 **内部约定**：远端临时目录用 `mktemp -d` 创建、命令链以绝对路径引用其内文件；`SSHResult.exit_code` 是提交阶段的唯一成功判据，`helm template` 预检失败视为确定性错误立即中止。证据经 `evidence_writer` 落 evidence，字段为 command/stdout/stderr/exit_code/duration。
 
@@ -417,6 +437,9 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | 2026-12-03 | `check_database_ready` 探针迁集群内：`kubectl run --rm` 临时 pod（消费者 pod 网络=权威探针位置，*.svc 集群 DNS 原生解析、外部地址走 SNAT 路径），删除 svc→ClusterIP 换算与 `--net=host` 两处节点侧绕行；签名去 `runtime` 参数 | 第一性原理=探针须回答「消费者网络位置能否到达 DB」，宿主机探针属网络位置错放（补 CNI 属改造被测环境，反向动作） |
 | 2026-12-03 | 不可变 tag 落码：镜像 tag=版本+构建时间戳（build.sh 派生），`commit_deployment` 从包内 chart values 解析 imageAddr（真源=包内容，plan 期不再拼 version）；A5 升级为 running 镜像==包内声明；config `helm_extra_sets` 退役 `image.pullPolicy=Always`（IfNotPresent 回归正确契约）；keycloak 备货通用化为 `ensure_bundle_images`（枚举包内非组件 tar、文件名解析 tag，删除 KEYCLOAK_IMAGE_TAG 硬编码，消 chart 升级漂移） | 用户裁定（B7 + keycloak tar 通用化）；第一性原理=引用须唯一确定内容，身份唯一性由构造保证而非纪律 |
 | 2026-12-03 | 新增 `ensure_node_tools` 工具自举预检查：check_prerequisites 在 arch 解析后调 ensure_node_tools（nerdctl/helm 缺则从本地 `scripts/<tool>/<tool>-*-linux-<arch>.tar.gz` 版本通配取最新上传安装，本地也没有 pytest.fail——硬依赖不降级 SKIP）；原 helm skip 探针退役，kubectl 探针保留（CCE 节点自带件无本地包语义） | 用户裁定（本地 scripts/ 二进制包替代 GitHub 下载自举；远端缺软件先查本地包，都没有报失败） |
+| 2026-12-03 | gateway 安装沉淀为 `scripts/gateway/` 三脚本真源（install-gateway.sh：x-k8s.io CRDs 预应用 + helm --skip-crds + GatewayClass 兜底；preload-gateway-images.sh：SWR 拉取 + ctr retag 节点预载 EG v1.6.1 三镜像；wire-gateway-elb.sh：数据面 Service 绑 elb.id），`ensure_platform_gateway` 安装分支改调脚本并新增资产上传；`create_certs` 前置幂等建 ns（全新集群首暴露）；config 增 `gateway_elb_id_file`、`gateway_helm_chart` 改指节点上传路径；charts/镜像依赖实证校准（EG v1.6.1 envoy 数据面默认 distroless-v1.36.3、自有 CRDs 并入 x-k8s.io 实验通道命名、certgen 复用主镜像） | 用户拍板（非核心部署软件沉淀 scripts 按需安装）+ 全新集群真跑暴露四处首跑缺陷（CRD 准入拦截/GatewayClass 缺失/controllerName 词形/CCE 裸 LoadBalancer 不自动建 ELB） |
+| 2026-12-03 | harbor/postgresql 安装沉淀为 `scripts/` 脚本真源（install-harbor.sh：helm upgrade --install + pods 收敛 + 网关 apply + envoy svc label 发现 + Gateway Programmed；install-postgresql.sh：apply + rollout 收敛 + 超时诊断），`deploy_harbor` 步骤 4-6 与 `deploy_postgresql` apply/轮询改调脚本（`_upload_script` 统一上传，缺本地资产硬失败）；manifest/values/chart 等可变输入仍由用例渲染上传 | 用户拍板（非核心部署软件沉淀 scripts 按需安装，同 gateway 模式） |
+| 2026-12-03 | cert-build 证书生成沉淀 `scripts/cert-build/`（self-signed-ca-cert.sh：CERTPATH 环境变量可覆盖产物目录，其余原样同源；cert-create.sh：CERT_OUTPUT_DIR 参数化 + 四组件编排）；新增 `ensure_certs`——证书前置从「缺失即 SKIP 指路手工备货」改为缺失自动全量重签（拍板废弃「生产部署流程不生成私钥」约定），补签失败仍 SKIP 不假绿；required 清单纳入 harbor.crt/key 与 ca.key；证书产物双源收敛：harbor `ca_cert_dir` 与前置检查统一为 `/root/sdp/certs`，`domainname` 由入口 URL host 去 www. 前缀推导；PG 收敛窗口取 max(资源窗口, 300s)（首启实测超默认窗口）；harbor 数据面 envoy 引用固定 v1.36.3（gateway 预载 DS 全节点缓存命中，消 quay 401） | 用户拍板（脚本同步沉淀 + 自动生成 + 统一 /root/sdp/certs）；run9-11 真跑排障（OCI index load 输出多引用、EG 数据面 svc 落控制器 ns、ca.key 缺失触发 CA 重建导致新旧 CA 混合 → BackendTLSPolicy CERTIFICATE_VERIFY_FAILED 503） |
 | 2026-12-02 | 全文重梳：接口定义按当前执行链重写（初版骨架 + 补丁堆叠 → 完整函数面 + 分步协作总结）；功能/状态视图补清理/证书/harbor/备货/PG/续跑阶段；断言验证状态回填实测结果；概念空间补 combo/bootstrap 仓库/续跑日志 | 用户反馈文档堆叠补丁过多不可读，按 software-story-design 迭代原则以最新实现为基线重构 |
 | 2026-12-03 | A-images 断言退役（`check_job_images` 删除 + evidence `job_images_missing` 键移除）：Job 镜像统一为 runner 自身镜像（工具内置，chart 模板 default 取 image.imageAddr），runner 镜像在位由 A5 等值断言覆盖，独立四镜像核验失去对象；对应备货入口 `sdp-node-ops.sh --only job-images` 同步退役 | 用户拍板 Job 镜像收敛到 runner 镜像（第一性：Job 镜像的必要性只有"shell+工具二进制"，四镜像收敛到一个载体） |
 | 2026-12-02 | 集成 prod-deplyment 覆盖缺口三项：A-sc StorageClass 预检（变更动作前早失败）、A-images harbor 组合 job 四镜像在位核验（缺失带清单 SKIP）、A-gateway 平台入口网关探针（HTTPRoute 在位 + 入口域名判活）；runner 独立任务 ns 拉取凭据裁定不集成（目标 ns 运行期由 TaskRun 指定，默认投平台 ns 已被 ensure_pull_secret 覆盖） | 用户选定集成范围；缺口分析对照 deploy-without-harbor.sh 阶段清单 |
