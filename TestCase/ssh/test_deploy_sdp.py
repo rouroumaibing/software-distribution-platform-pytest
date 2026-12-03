@@ -1730,11 +1730,15 @@ class PackageCandidate:
 
 @dataclass
 class DeployPlan:
-    """Single-component deployment plan; ``chart_dir`` is relative to the temp workdir."""
+    """Single-component deployment plan; ``chart_dir`` is relative to the temp workdir.
+
+    镜像 tag 不在 plan 期固化：不可变 tag（版本+构建时间戳）的权威值在包内
+    chart 渲染产物里，由 commit_deployment 解包后解析（registry 前缀在此配置）。
+    """
 
     component: str
     package: PackageCandidate
-    image_ref: str
+    registry: str
     chart_dir: str
     namespace: str
     helm_sets: list[str]
@@ -1746,6 +1750,7 @@ class DeployEvidence:
 
     steps: list[SSHResult] = field(default_factory=list)
     workdir: str = ""
+    image_ref: str = ""  # 从包内 chart 解析出的完整镜像引用（A5 断言的期望值）
 
 
 @dataclass
@@ -1843,16 +1848,13 @@ def build_deploy_plan(
             "registry_addr/registry_project must be configured in default.common"
         )
     longname = f"software-distribution-platform-{pkg.component}"
-    image_ref = f"{registry}/{longname}:{pkg.version}"
     return DeployPlan(
         component=pkg.component,
         package=pkg,
-        image_ref=image_ref,
+        registry=registry,
         chart_dir=f"charts/{longname}",
         namespace=namespace,
         helm_sets=[
-            "--set",
-            f"image.imageAddr={image_ref}",
             "--set",
             f"namespace={namespace}",
         ],
@@ -1892,24 +1894,42 @@ def commit_deployment(
             evidence,
             timeout,
         )
-        image_tar = f"{workdir}/images/{longname}-{plan.package.version}.tar"
         chart_dir = f"{workdir}/{plan.chart_dir}"
-        source_tag = f"{longname}:{plan.package.version}"
+        # 镜像引用真源 = 包内 chart 渲染产物：tag（版本+构建时间戳，不可变 tag）由
+        # build.sh 打包时写入，此处解析而非复刻命名约定；registry 前缀取配置
+        # （remote registry 组合经 --set 覆盖目标仓库）。
+        image_tag = _run_step(
+            executor,
+            "sed -nE 's/^[[:space:]]*imageAddr:[[:space:]]*(.*):([^:]*)[[:space:]]*$/"
+            "\\2/p' "
+            f"{shlex.quote(chart_dir)}/values.yaml | head -1",
+            evidence,
+            timeout,
+        ).stdout.strip()
+        if not image_tag or ":" in image_tag or "/" in image_tag:
+            raise RuntimeError(
+                f"cannot resolve imageAddr tag from {chart_dir}/values.yaml: "
+                f"{image_tag!r}"
+            )
+        image_tar = f"{workdir}/images/{longname}-{image_tag}.tar"
+        source_tag = f"{longname}:{image_tag}"
+        evidence.image_ref = f"{plan.registry}/{longname}:{image_tag}"
 
         _run_step(
             executor, f"{runtime} load -i {shlex.quote(image_tar)}", evidence, timeout
         )
         _run_step(
             executor,
-            f"{runtime} tag {shlex.quote(source_tag)} {shlex.quote(plan.image_ref)}",
+            f"{runtime} tag {shlex.quote(source_tag)} {shlex.quote(evidence.image_ref)}",
             evidence,
             timeout,
         )
         _run_step(
-            executor, f"{runtime} push {shlex.quote(plan.image_ref)}", evidence, timeout
+            executor, f"{runtime} push {shlex.quote(evidence.image_ref)}", evidence, timeout
         )
 
         helm_args = " ".join(shlex.quote(token) for token in plan.helm_sets)
+        helm_args += " --set " + shlex.quote(f"image.imageAddr={evidence.image_ref}")
         # namespace 先于 helm 就绪（与 env 部署真源 kubectl create ns 同构，幂等化）
         _run_step(
             executor,
@@ -2168,7 +2188,8 @@ def check_prerequisites(
     return version, arch, runtime, packages
 
 
-KEYCLOAK_IMAGE_TAG = "26.7.4"  # chart 子 chart 默认 tag；chart 升级须同步（sdp-node-ops.sh stock 同源）
+# keycloak tag 不在此固化：备货经 ensure_bundle_images 从包内 tar 文件名解析
+# （与 build.sh/chart 同源），上游兜底引用见 sdp-node-ops.sh stock
 PG_IMAGE_TAG = "16-alpine"  # PG manifest 模板与 sdp-node-ops.sh stock 同源版本
 PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（单一真源 = env 仓 public-images/postgres_16-alpine.tar，上传到节点此路径）
 HARBOR_READY_POLL_TIMEOUT = 600.0  # env 真源 deploy-local.sh：harbor pods ready 最长 600s
@@ -2202,33 +2223,49 @@ def ensure_registry_image(
     return stock_registry_images(executor, runtime, registry_base, (item,), timeout)
 
 
-def ensure_keycloak_from_bundle(
+def ensure_bundle_images(
     executor: SSHExecutor,
     runtime: str,
     hub_package: str,
-    keycloak_image_ref: str,
-    keycloak_source_ref: str,
+    registry_base: str,
     timeout: float,
 ) -> list[SSHResult]:
-    """从 hub 发布包自带的 keycloak 镜像备货到目标 registry。
+    """把 hub 发布包内附带的非组件镜像 tar 全量备货到目标 registry。
 
-    hub 包内 ``images/keycloak-<tag>.tar`` 由 build.sh 的 pull_keycloak_image
-    打包，其 tag 与 chart 子 chart 默认引用同源。registry 已有该镜像时 pull
-    探针直接命中；缺失时从包内 tar load→tag→push，部署不依赖 quay.io 可达。
+    包内 ``images/<name>-<tag>.tar``（组件自身 tar 由 commit_deployment 消费）由
+    build.sh 打包，文件名与包内 chart 引用同源——name/tag 从文件名解析，用例侧
+    不复刻 tag 命名约定（消双源漂移；chart 升级换 tag 无须同步用例）。registry
+    已有同名镜像时 pull 探针直接命中；缺失时 load→tag→push，部署不依赖上游镜像
+    源可达。load 输出解析实际引用（build.sh 按上游完整引用 save）。
     """
-    probe = executor.execute(
-        f"{runtime} pull {shlex.quote(keycloak_image_ref)}", timeout=timeout
+    listing = executor.execute(
+        f"tar -tzf {shlex.quote(hub_package)} | grep -E '^images/[^/]+[.]tar$'",
+        timeout=timeout,
     )
-    if probe.ok:
-        return [probe]
-    steps = [probe]
+    if not listing.ok:
+        raise RuntimeError(
+            f"bundle image listing failed: {listing.stderr.strip() or listing.stdout.strip()}"
+        )
+    component_prefixes = tuple(
+        f"images/software-distribution-platform-{c}-" for c in COMPONENTS
+    )
+    tar_names = [
+        line.strip()
+        for line in listing.stdout.splitlines()
+        if line.strip().startswith("images/")
+        and line.strip().endswith(".tar")
+        and not line.strip().startswith(component_prefixes)
+    ]
+    if not tar_names:
+        return []
+    steps: list[SSHResult] = []
 
     def _step(command: str) -> None:
         result = executor.execute(command, timeout=timeout)
         steps.append(result)
         if not result.ok:
             raise RuntimeError(
-                f"keycloak bundle stock failed (exit={result.exit_code}, "
+                f"bundle image stock failed (exit={result.exit_code}, "
                 f"cmd={command!r}): {result.stderr.strip() or result.stdout.strip()}"
             )
 
@@ -2237,19 +2274,36 @@ def ensure_keycloak_from_bundle(
         workdir = executor.execute("mktemp -d", timeout=timeout).stdout.strip()
         if not workdir:
             raise RuntimeError("mktemp -d returned an empty workdir")
-        _step(
-            f"tar -zxf {shlex.quote(hub_package)} -C {shlex.quote(workdir)} "
-            f"images/keycloak-{KEYCLOAK_IMAGE_TAG}.tar"
-        )
-        _step(
-            f"{runtime} load -i {shlex.quote(workdir)}/images/"
-            f"keycloak-{KEYCLOAK_IMAGE_TAG}.tar"
-        )
-        _step(
-            f"{runtime} tag {shlex.quote(keycloak_source_ref)} "
-            f"{shlex.quote(keycloak_image_ref)}"
-        )
-        _step(f"{runtime} push {shlex.quote(keycloak_image_ref)}")
+        for tar_name in tar_names:
+            base = tar_name.removeprefix("images/").removesuffix(".tar")
+            name, tag = base.rsplit("-", 1)
+            target_ref = f"{registry_base}/{name}:{tag}"
+            probe = executor.execute(
+                f"{runtime} pull {shlex.quote(target_ref)}", timeout=timeout
+            )
+            steps.append(probe)
+            if probe.ok:
+                continue
+            _step(
+                f"tar -zxf {shlex.quote(hub_package)} -C {shlex.quote(workdir)} "
+                f"{tar_name}"
+            )
+            load = _step(f"{runtime} load -i {shlex.quote(workdir)}/{tar_name}")
+            loaded = [
+                line.split(":", 1)[1].strip()
+                for line in load.stdout.splitlines()
+                if line.startswith("Loaded image:")
+            ]
+            if len(loaded) != 1 or not loaded[0]:
+                raise RuntimeError(
+                    f"cannot resolve loaded image ref from load output: "
+                    f"{load.stdout.strip()!r} (tar={tar_name})"
+                )
+            _step(
+                f"{runtime} tag {shlex.quote(loaded[0])} "
+                f"{shlex.quote(target_ref)}"
+            )
+            _step(f"{runtime} push {shlex.quote(target_ref)}")
     finally:
         if workdir:
             executor.execute(f"rm -rf {shlex.quote(workdir)}", timeout=timeout)
@@ -2409,7 +2463,6 @@ def test_deploy_sdp(
         if part
     )
     pg_image_ref = f"{registry_base}/postgres:{PG_IMAGE_TAG}"
-    keycloak_image_ref = f"{registry_base}/keycloak:{KEYCLOAK_IMAGE_TAG}"
 
     harbor_evidence: dict[str, Any] | None = None
     if registry_mode == "local":
@@ -2464,12 +2517,11 @@ def test_deploy_sdp(
         "source_ref": f"postgres:{PG_IMAGE_TAG}",
     }
     stock_steps.extend(
-        ensure_keycloak_from_bundle(
+        ensure_bundle_images(
             ssh_executor,
             runtime,
             packages["hub"].path,
-            keycloak_image_ref,
-            f"quay.io/keycloak/keycloak:{KEYCLOAK_IMAGE_TAG}",
+            registry_base,
             ssh_config.wait_command_timeout,
         )
     )
@@ -2521,8 +2573,8 @@ def test_deploy_sdp(
         assert listing.ok, f"A2: tar -tzf failed for {pkg.path}: {listing.stderr.strip()}"
         assert f"charts/{longname}/" in listing.stdout, f"A2: chart missing in {pkg.path}"
         assert (
-            f"images/{longname}-{version}.tar" in listing.stdout
-        ), f"A2: image tar missing in {pkg.path}"
+            f"images/{longname}-" in listing.stdout
+        ), f"A2: component image tar missing in {pkg.path}"
 
         plan = build_deploy_plan(pkg, registry_addr, registry_project, namespace)
         # 环境级附加 --set（如云上 storageClass 覆盖）：与固定两键同型追加
@@ -2540,10 +2592,12 @@ def test_deploy_sdp(
         plans.append(plan)
 
     steps: list[SSHResult] = []
+    commit_evidence: dict[str, DeployEvidence] = {}
     for plan in plans:
         result = commit_deployment(
             ssh_executor, plan, runtime, ssh_config.wait_command_timeout
         )
+        commit_evidence[plan.component] = result
         steps.extend(result.steps)
     assert all(step.ok for step in steps), "A3: at least one deploy command failed"
 
@@ -2557,9 +2611,11 @@ def test_deploy_sdp(
 
     for component in COMPONENTS:
         assert component in state.releases, f"A4: helm release {component} not found"
-        assert state.image_refs.get(component, "").endswith(
-            f":{version}"
-        ), f"A5: {component} image tag is not {version}: {state.image_refs.get(component)!r}"
+        expected_ref = commit_evidence[component].image_ref
+        assert state.image_refs.get(component, "") == expected_ref, (
+            f"A5: {component} running image is not the package-declared ref "
+            f"(expected {expected_ref!r}, got {state.image_refs.get(component)!r})"
+        )
         assert state.ready.get(component) is True, f"A6: {component} pods are not ready"
 
     # 平台入口网关探针（A-gateway）：HTTPRoute 在位 + 入口域名可达
