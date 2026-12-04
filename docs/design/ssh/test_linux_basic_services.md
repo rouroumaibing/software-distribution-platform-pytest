@@ -11,8 +11,9 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 
 ## 运行前提
 
-- config.yaml 登记 `envs.basic-services.ssh`（RedHat 系节点：systemd + yum，root 可登）；
-  用 `pytest --testkit-env=basic-services` 执行，`ssh_executor` fixture 自动切到该节点。
+- config.yaml 顶层 `default.basic_services` 段登记目标测试机与安装器原版参数；
+  连接只需一个 `node_ip`：`basic_services_executor` fixture 经 default.ssh 跳板机
+  隧道（SSHExecutor direct-tcpip）直达目标机，认证凭据与跳板机共用同一套。
 - 节点安装器路径：`/root/sdp/basic-services/`（用例上传，节点自持，不经 node.remote_work）。
 - yum 用例额外要求节点上存在发行版 ISO（`basic_services.iso_path`），缺失即 SKIP。
 
@@ -30,8 +31,8 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 | 实测现实 | 节点测量值 | `dns_map_ip` 与 yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
 | installer fidelity | 渲染输入 | dnsmasq 对 domain 与完整入口 host 均应答 map_ip（通配子域语义） |
 
-未配置字段（空值）SKIP 并提示，**不发明默认占位值**。default 环境缺
-`basic_services` 段 → fixture 在 SSH 连接前 SKIP（误打部署节点的第二道防线）。
+未配置字段（空值）/服务 `enable: false` SKIP 并提示，**不发明默认占位值**。
+`node_ip` 为空 → 连接 fixture 在建连前 SKIP（连跳板都不建立，部署节点零接触）。
 
 ## 接口定义
 
@@ -57,7 +58,7 @@ def _node_ip(executor, timeout) -> str
 def _assert_service_active(executor, unit, timeout) -> None
     """systemctl is-active == active，否则 raise 带 stdout/stderr。"""
 
-fixtures: basic_services_config（default 环境缺段 → SSH 前 SKIP）、common_config（web_base_url 规格权威）。
+fixtures: basic_services_config（顶层段加载）、basic_services_executor（node_ip 空 → 建连前 SKIP；jump=default.ssh）、common_config（web_base_url 规格权威）。
 ```
 
 ## 执行链与断言表
@@ -97,4 +98,4 @@ fixtures: basic_services_config（default 环境缺段 → SSH 前 SKIP）、com
 | 日期 | 变更 | 依据 |
 |---|---|---|
 | 2026-12-04 | 初版：迁移安装器（md5 同源）+ 环境化 config + 四用例（yum/nfs/ntp/dns）+ `envs.basic-services` 登记表条目；yum 无 ISO 即 SKIP（拍板）；安装后保留服务运行（拍板）；目标机=独立测试节点（拍板，节点凭证待填） | 用户指令 + 三项拍板 |
-| 2026-12-04 | oracle 独立性重构：安装器 config 从入库真源改为运行时渲染（仓内留 `config.yaml.example` 人用模板）；环境事实收口测试 config `envs.basic-services.basic_services`（`BasicServicesConfig` 模型 + conftest 注册 + fixture，default 缺段 SSH 前 SKIP）；断言按权威分四层，新增规格权威（domain ⊂ web_base_url host 后缀）与实测现实（map_ip/baseurl host ∈ 节点存活 IPv4）断言——配置漂移与虚构占位值从恒假绿变为必 FAIL | 用户指出 config 字段对测试库明显有问题，要求第一性原理 + 跨域分析找最优解 |
+| 2026-12-04 | oracle 独立性重构：安装器 config 从入库真源改为运行时渲染（仓内留 `config.yaml.example` 人用模板）；环境事实收口测试 config `envs.basic-services.basic_services`（`BasicServicesConfig` 模型 + conftest 注册 + fixture，default 缺段 SSH 前 SKIP）；断言按权威分四层，新增规格权威（domain ⊂ web_base_url host 后缀）与实测现实（map_ip/baseurl host ∈ 节点存活 IPv4）断言——配置漂移与虚构占位值从恒假绿变为必 FAIL | 用户指出 config 字段对测试库明显有问题，要求第一性原理 + 跨域分析找最优解 |\n| 2026-12-04 | 连接与配置形态重整（用户三点拍板）：①`basic_services` 从 `envs.basic-services` 子段改为 default 顶层独立段（`--testkit-env` 不再需要）；②连接信息收敛为一个 `node_ip`——`basic_services_executor` fixture 经 default.ssh 跳板机 direct-tcpip 隧道直达目标机，凭据共用跳板机配置；③安装器 config.yaml 原版字段（yum/nfs/ntp/dns 四段含 enable）原样进测试 config，渲染链按嵌套模型直出 | 用户拍板（独立段 / 单 IP 跳板连接 / 原版字段复制） |

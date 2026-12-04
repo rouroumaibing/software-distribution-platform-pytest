@@ -6,7 +6,7 @@ field placement mirrors config.yaml so a field's section is visible from its mod
 
 from __future__ import annotations
 
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, Field, RootModel
 
 
 class DbConfig(BaseModel):
@@ -121,19 +121,49 @@ class SshConfig(BaseModel):
         return bool(self.public_host and self.private_host)
 
 
-class BasicServicesConfig(BaseModel):
-    """Environment facts for the linux-basic-services test node.
+class YumServiceConfig(BaseModel):
+    """安装器 yum 段（env 仓 linux-basic-services/config.yaml 原版字段）。"""
 
-    断言期望值的唯一环境权威（oracle 独立性：期望值不得溯源自安装器自身的
-    输入文件）。安装器 config 由用例运行时从本段渲染，仓库不存第二份环境值。
-    空值 = 环境未登记，相关用例 SKIP 并提示（不发明默认占位值）。
+    enable: bool = True
+    iso_path: str = ""  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
+    repo_dir: str = "/var/www/html/yum-repo"  # yum 对外仓库持久目录（httpd Alias /repo/）
+
+
+class NfsServiceConfig(BaseModel):
+    """安装器 nfs 段（原版字段）。"""
+
+    enable: bool = True
+    data_path: str = "/data/nfs"  # nfs 导出目录
+
+
+class NtpServiceConfig(BaseModel):
+    """安装器 ntp 段（原版字段；本地时钟授时 stratum 10）。"""
+
+    enable: bool = True
+
+
+class DnsServiceConfig(BaseModel):
+    """安装器 dns 段（原版字段；dnsmasq 通配托管 domain 子域）。"""
+
+    enable: bool = True
+    domain: str = ""  # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
+    map_ip: str = ""  # 域名解析目标（空则 SKIP）；必须为节点存活 IPv4（实测现实断言）
+
+
+class BasicServicesConfig(BaseModel):
+    """linux 基础服务测试配置（default.basic_services，独立顶层段）。
+
+    连接只需一个目标机 IP：经 default.ssh 跳板机隧道连到 ``node_ip`` 执行
+    安装（SSHExecutor jump-host 模式），凭据沿用跳板机配置。服务参数即
+    安装器 config.yaml 的原版字段，安装器 config 由用例运行时从本段渲染，
+    仓库不存第二份。空值/未启用 = 相关用例 SKIP 并提示（不发明默认占位值）。
     """
 
-    iso_path: str = ""       # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
-    repo_dir: str = "/var/www/html/yum-repo"  # yum 对外仓库持久目录
-    nfs_data_path: str = "/data/nfs"          # nfs 导出目录
-    dns_domain: str = ""     # 托管域名；必须为平台入口域名（web_base_url host）的后缀
-    dns_map_ip: str = ""     # 域名解析目标；必须为节点存活 IPv4（实测现实断言）
+    node_ip: str = ""  # 目标测试机 IP（跳板机可达；空 = 全部用例 SKIP）
+    yum: YumServiceConfig = Field(default_factory=YumServiceConfig)
+    nfs: NfsServiceConfig = Field(default_factory=NfsServiceConfig)
+    ntp: NtpServiceConfig = Field(default_factory=NtpServiceConfig)
+    dns: DnsServiceConfig = Field(default_factory=DnsServiceConfig)
 
 
 class NodeConfig(BaseModel):

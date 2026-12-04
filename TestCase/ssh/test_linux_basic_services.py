@@ -23,10 +23,11 @@ authority — and never committed. Assertions are layered by authority:
 
 Unconfigured fields (empty values) SKIP with hints — no invented defaults.
 
-Run with ``--testkit-env=basic-services`` to target the dedicated node
-registered under ``envs.basic-services`` in config.yaml; under ``default``
-the section is absent and the suite skips before ever opening an SSH
-connection (deployment node stays untouched).
+The target machine is reached through the default.ssh jump host with a
+single configured address (``basic_services.node_ip``, SSHExecutor
+direct-tcpip tunnel) — no separate SSH credentials. An empty ``node_ip``
+skips the whole suite before any connection is opened (the deployment node
+is never touched).
 
 Evidence strategy: each remote command's full stdout/stderr is embedded in
 the failure message (pytest captures it), sufficient for single-phase cases
@@ -35,7 +36,9 @@ without multi-stage resume journals.
 
 from __future__ import annotations
 
+import os
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -43,9 +46,12 @@ import pytest
 from testkit.ssh.executor import SSHExecutor, SSHResult
 from testkit.utils.wait import WaitHelper, WaitTimeout
 
-from common.config_models import BasicServicesConfig, CommonConfig
+from common.config_models import BasicServicesConfig, CommonConfig, SshConfig
 
 pytestmark = [pytest.mark.ssh, pytest.mark.mutating]
+
+_PROXY_ENV = ("http_proxy", "https_proxy", "all_proxy",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 
 SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "linux-basic-services"
 INSTALLER_NAME = "install_services.py"
@@ -57,26 +63,79 @@ NTP_READY_TIMEOUT = 90.0  # 本地时钟（stratum 10）刚启动可能短时不
 
 
 def _render_installer_config(cfg: BasicServicesConfig) -> str:
-    """Render the installer's YAML config from the environment authority.
+    """Render the installer's YAML config from its original-field section.
 
-    Expected values live in test config.yaml; this file is a deployment input
-    generated from them — the two roles never share a committed artifact.
+    ``default.basic_services`` carries the installer config.yaml's original
+    fields verbatim (plus ``node_ip`` for the connection); the rendered file
+    is a deployment input generated at runtime — never a committed artifact.
     """
     return (
         "yum:\n"
-        "  enable: true\n"
-        f"  iso_path: {cfg.iso_path}\n"
-        f"  repo_dir: {cfg.repo_dir}\n"
+        f"  enable: {str(cfg.yum.enable).lower()}\n"
+        f"  iso_path: {cfg.yum.iso_path}\n"
+        f"  repo_dir: {cfg.yum.repo_dir}\n"
         "nfs:\n"
-        "  enable: true\n"
-        f"  data_path: {cfg.nfs_data_path}\n"
+        f"  enable: {str(cfg.nfs.enable).lower()}\n"
+        f"  data_path: {cfg.nfs.data_path}\n"
         "ntp:\n"
-        "  enable: true\n"
+        f"  enable: {str(cfg.ntp.enable).lower()}\n"
         "dns:\n"
-        "  enable: true\n"
-        f"  domain: {cfg.dns_domain}\n"
-        f"  map_ip: {cfg.dns_map_ip}\n"
+        f"  enable: {str(cfg.dns.enable).lower()}\n"
+        f"  domain: {cfg.dns.domain}\n"
+        f"  map_ip: {cfg.dns.map_ip}\n"
     )
+
+
+@pytest.fixture(scope="session")
+def basic_services_executor(
+    basic_services_config: BasicServicesConfig, ssh_config: SshConfig
+) -> Iterator[SSHExecutor]:
+    """目标测试机连接：经 default.ssh 跳板机隧道直达 node_ip（direct-tcpip）。
+
+    连接信息只需一个 node_ip——认证凭据与跳板机共用同一套。node_ip 为空 =
+    未登记测试机，SKIP（连跳板都不建立，部署节点零接触）。代理环境变量在
+    建连期间摘除（跳板链路不走代理）。
+    """
+    node_ip = basic_services_config.node_ip.strip()
+    if not node_ip:
+        pytest.skip("basic_services.node_ip not configured in config.yaml")
+
+    saved: dict[str, str] = {}
+    for name in _PROXY_ENV:
+        if name in os.environ:
+            saved[name] = os.environ.pop(name)
+    jump_host, jump_port = ssh_config.target
+    key_path = os.path.expanduser(ssh_config.key_filename) if ssh_config.key_filename else None
+    executor = SSHExecutor(
+        host=node_ip,
+        port=22,
+        username=ssh_config.username or None,
+        password=ssh_config.password or None,
+        key_filename=key_path,
+        timeout=ssh_config.timeout,
+        jump_host=jump_host,
+        jump_port=jump_port,
+        jump_username=ssh_config.username or None,
+        jump_password=ssh_config.password or None,
+        jump_key_filename=key_path,
+    )
+
+    def _connect_and_verify() -> bool:
+        executor.connect()
+        return executor.verify()
+
+    try:
+        try:
+            WaitHelper(timeout=max(ssh_config.timeout, 10.0), interval=1.0).until_true(
+                _connect_and_verify
+            )
+        except Exception as exc:  # noqa: BLE001 - 连接不可达属于环境前置缺失
+            pytest.skip(f"target node {node_ip} unreachable via jump host: {exc}")
+        yield executor
+    finally:
+        executor.close()
+        for name, value in saved.items():
+            os.environ[name] = value
 
 
 def _upload_installer(
@@ -181,7 +240,8 @@ def _assert_service_active(
 
 
 def test_yum_server_converges(
-    ssh_executor: SSHExecutor, basic_services_config: BasicServicesConfig
+    basic_services_executor: SSHExecutor,
+    basic_services_config: BasicServicesConfig,
 ) -> None:
     """yum-server：HTTP 仓库服务端对外可用（安装真源=scripts/linux-basic-services）。
 
@@ -190,17 +250,19 @@ def test_yum_server_converges(
     在此 FAIL）。ISO 未登记（iso_path 空）SKIP 不假绿。安装器每次运行先关
     防火墙并迁移 /etc/yum.repos.d/*.repo 到 .bk（不恢复，由 Base.repo 接管）。
     """
-    executor = ssh_executor
+    executor = basic_services_executor
     cfg = basic_services_config
-    if not cfg.iso_path:
-        pytest.skip("basic_services.iso_path not configured in envs.basic-services")
+    if not cfg.yum.enable:
+        pytest.skip("basic_services.yum.enable is false in config.yaml")
+    if not cfg.yum.iso_path:
+        pytest.skip("basic_services.yum.iso_path not configured in config.yaml")
     timeout = 60.0
     _require_redhat_node(executor, timeout)
     iso_probe = executor.execute(
-        f"[ -s {shlex.quote(cfg.iso_path)} ] && echo ISO-OK", timeout
+        f"[ -s {shlex.quote(cfg.yum.iso_path)} ] && echo ISO-OK", timeout
     )
     if "ISO-OK" not in iso_probe.stdout:
-        pytest.skip(f"installer ISO not present on node: {cfg.iso_path}")
+        pytest.skip(f"installer ISO not present on node: {cfg.yum.iso_path}")
 
     _upload_installer(executor, cfg, timeout)
     _assert_install_ok(_run_installer(executor, "yum", INSTALL_TIMEOUT), "yum")
@@ -234,19 +296,20 @@ def test_yum_server_converges(
 
 
 def test_nfs_server_converges(
-    ssh_executor: SSHExecutor, basic_services_config: BasicServicesConfig
+    basic_services_executor: SSHExecutor,
+    basic_services_config: BasicServicesConfig,
 ) -> None:
     """nfs-server：导出目录可查询、服务双单元 active（安装真源同上）。
 
     期望值来源分层——实测现实：data_path 是节点上真实存在的目录；协议真值：
     rpcbind/nfs active、exportfs -v 含导出项、showmount -e localhost 列出。
     """
-    executor = ssh_executor
+    executor = basic_services_executor
     cfg = basic_services_config
     timeout = 60.0
-    data_path = cfg.nfs_data_path.strip()
-    if not data_path:
-        pytest.skip("basic_services.nfs_data_path not configured in envs.basic-services")
+    if not cfg.nfs.enable:
+        pytest.skip("basic_services.nfs.enable is false in config.yaml")
+    data_path = cfg.nfs.data_path.strip()
     _require_redhat_node(executor, timeout)
     _upload_installer(executor, cfg, timeout)
 
@@ -273,7 +336,8 @@ def test_nfs_server_converges(
 
 
 def test_ntp_server_converges(
-    ssh_executor: SSHExecutor, basic_services_config: BasicServicesConfig
+    basic_services_executor: SSHExecutor,
+    basic_services_config: BasicServicesConfig,
 ) -> None:
     """ntp-server：ntpd active 且服务端可应答（安装真源同上）。
 
@@ -281,8 +345,10 @@ def test_ntp_server_converges(
     oracle。安装器自检失败仅告警，本用例以 90s 轮询窗口强化为硬断言
     （stratum 10 本地时钟启动初期可能短时不可用，窗口耗尽仍无应答即 FAIL）。
     """
-    executor = ssh_executor
+    executor = basic_services_executor
     timeout = 60.0
+    if not basic_services_config.ntp.enable:
+        pytest.skip("basic_services.ntp.enable is false in config.yaml")
     _require_redhat_node(executor, timeout)
     _upload_installer(executor, basic_services_config, timeout)
 
@@ -307,7 +373,7 @@ def test_ntp_server_converges(
 
 
 def test_dns_server_converges(
-    ssh_executor: SSHExecutor,
+    basic_services_executor: SSHExecutor,
     basic_services_config: BasicServicesConfig,
     common_config: CommonConfig,
 ) -> None:
@@ -319,14 +385,16 @@ def test_dns_server_converges(
     完整入口 host 都应答 map_ip（dnsmasq 通配子域语义）；协议真值：rcode=0。
     不依赖节点有无 dig——python3 原生 UDP 查询。
     """
-    executor = ssh_executor
+    executor = basic_services_executor
     cfg = basic_services_config
     timeout = 60.0
-    domain = cfg.dns_domain.strip()
-    map_ip = cfg.dns_map_ip.strip()
+    if not cfg.dns.enable:
+        pytest.skip("basic_services.dns.enable is false in config.yaml")
+    domain = cfg.dns.domain.strip()
+    map_ip = cfg.dns.map_ip.strip()
     if not domain or not map_ip:
         pytest.skip(
-            "basic_services.dns_domain/dns_map_ip not configured in envs.basic-services"
+            "basic_services.dns.domain/dns.map_ip not configured in config.yaml"
         )
     # 规格权威断言：平台入口 host（web_base_url，单一真源）必须落在托管域内
     entry_host = (urlparse(common_config.web_base_url).hostname or "").strip()
@@ -347,7 +415,7 @@ def test_dns_server_converges(
     live_ips = _node_ipv4s(executor, timeout)
     if map_ip not in live_ips:
         raise RuntimeError(
-            f"dns_map_ip {map_ip!r} is not a live node IPv4 (measured: "
+            f"dns.map_ip {map_ip!r} is not a live node IPv4 (measured: "
             f"{sorted(live_ips)}); domain would resolve to a dead address"
         )
     # fidelity 断言：托管域与完整入口 host 都应答 map_ip（通配子域语义）

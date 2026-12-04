@@ -167,20 +167,18 @@ def ssh_config(request: pytest.FixtureRequest) -> SshConfig:
 
 @pytest.fixture(scope="session")
 def basic_services_config(request: pytest.FixtureRequest) -> BasicServicesConfig:
-    """linux 基础服务测试节点的环境事实（envs.basic-services.basic_services）。
+    """linux 基础服务测试配置（default.basic_services 顶层段）。
 
-    段只登记在 basic-services 环境下：default 环境缺段 → SKIP——即使误不带
-    --testkit-env 跑这批用例（会连到部署节点），也在 SSH 连接前就被挡住。
+    目标机经 default.ssh 跳板执行（连接只需 node_ip 一个地址）；node_ip 为空
+    的连接 SKIP 在 basic_services_executor fixture 里做。段整体缺失（旧版
+    config）→ SKIP 兜底。
     """
     from testkit.exceptions import ConfigError
 
     try:
         return _registry(request).get("basic_services_config")
     except ConfigError:
-        pytest.skip(
-            "basic_services section not configured; run with "
-            "--testkit-env=basic-services and fill envs.basic-services"
-        )
+        pytest.skip("basic_services section not configured in config.yaml")
 
 
 @pytest.fixture(scope="session")

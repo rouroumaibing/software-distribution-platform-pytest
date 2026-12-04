@@ -1,6 +1,7 @@
 # linux-basic-services 安装器配置模板（示例文件，不被用例消费）。
-# 真源=测试 config.yaml 的 envs.basic-services.basic_services 段：
-# 用例运行时从该段渲染本文件并上传节点（SSOT 不下沉；本模板仅供电人工单跑安装器参考）。
+# 真源=测试 config.yaml 的 default.basic_services 顶层段（字段与本模板一致 +
+# node_ip 连接地址）：用例运行时从该段渲染本文件并上传节点
+# （SSOT 不下沉；本模板仅供人工单跑安装器参考）。
 # 目标环境：RedHat 系列（RHEL/CentOS/Rocky/Alma/HCE 等，systemd + yum），需以 root 执行。
 
 yum:

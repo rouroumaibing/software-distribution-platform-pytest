@@ -7,21 +7,6 @@
 # default，api/node 段与 PG 直查仍锚定部署节点。
 
 envs:                               # 其他环境的跳板机登记表（可选；查发布进展用）
-  basic-services:                   # linux 基础服务测试节点（test_linux_basic_services.py 专用；独立于部署节点——安装器会改系统：repo 迁移、关防火墙）
-    ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
-      public_host: ""               # 测试节点公网地址（RedHat 系：systemd + yum，root 可登）
-      public_port: 22
-      private_host: ""
-      username: "root"
-      password: "${SDP_SSH_BASIC_PASSWORD:-}"
-      key_filename: "~/.ssh/id_ed25519"
-      timeout: 10.0
-    basic_services:                 # 环境事实唯一权威：安装器 config 由用例运行时从这里渲染；空值=未登记，对应用例 SKIP
-      iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
-      repo_dir: "/var/www/html/yum-repo"   # yum 对外仓库持久目录（httpd Alias /repo/）
-      nfs_data_path: "/data/nfs"           # nfs 导出目录
-      dns_domain: ""                # 托管域名（空则 SKIP）；断言必须为平台入口域名（web_base_url host）后缀
-      dns_map_ip: ""                # 域名解析目标（空则 SKIP）；断言必须为节点存活 IPv4（占位/虚构值会 FAIL）
   cloud:
     ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
       public_host: ""               # 该环境跳板机公网地址
@@ -31,6 +16,21 @@ envs:                               # 其他环境的跳板机登记表（可选
       password: "${SDP_SSH_CLOUD_PASSWORD:-}"
 
 default:
+  basic_services:                   # linux 基础服务测试（test_linux_basic_services.py 专用）：目标机经 default.ssh 跳板执行；安装器会改系统（repo 迁移、关防火墙），必须用独立测试机
+    node_ip: ""                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
+    yum:                            # ↓ 以下四段 = 安装器 config.yaml 原版字段（env 仓 linux-basic-services），用例运行时渲染上传
+      enable: true
+      iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
+      repo_dir: /var/www/html/yum-repo   # yum 对外仓库持久目录（httpd Alias /repo/）
+    nfs:
+      enable: true
+      data_path: /data/nfs          # nfs 导出目录
+    ntp:
+      enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
+    dns:
+      enable: true
+      domain: ""                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
+      map_ip: ""                    # 域名解析目标（空则 SKIP）；必须为节点存活 IPv4（占位/虚构值会 FAIL）
   common:
     web_base_url: "https://www.sdpworkflow.com"
     arch_mode: "x86" # x86 / arm / multi-arch
