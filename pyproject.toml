@@ -24,6 +24,12 @@ dev = [
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
+# env 仓安装器的 md5 同源拷贝（scripts/linux-basic-services/install_services.py，
+# 真源契约要求与 env 仓逐字节一致），不为 lint 改写——上游 ruff 默认规则集
+# 扩张新增的违规项按文件豁免；其余代码跟随上游最新默认规则集（版本基线只按最新）。
+[tool.ruff.lint.per-file-ignores]
+"scripts/linux-basic-services/install_services.py" = ["I001", "PLW1510", "S110", "BLE001", "PERF102", "RUF100"]
+
 [tool.setuptools]
 # 测试工程通过根 conftest.py 把项目根加入 sys.path，不发布任何包。
 # 空列表阻止 setuptools 在 flat-layout 下自动发现 api/ssh/ui/... 顶层目录。
