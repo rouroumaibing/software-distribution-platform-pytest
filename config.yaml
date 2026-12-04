@@ -82,7 +82,7 @@ version_registry:
           amd: /root/sdp/runner_26.12.0*_amd64*.tar.gz
           arm: /root/sdp/runner_26.12.0*_arm64*.tar.gz
 basic_services:                   # linux 基础服务测试（test_linux_basic_services.py 专用）：目标机经 default.ssh 跳板执行；安装器会改系统（repo 迁移、关防火墙），必须用独立测试机
-  node_ip: ""                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
+  node_ip: "192.168.0.96"                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
   yum:                            # ↓ 以下四段 = 安装器 config.yaml 原版字段（env 仓 linux-basic-services），用例运行时渲染上传
     enable: true
     iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
@@ -94,5 +94,5 @@ basic_services:                   # linux 基础服务测试（test_linux_basic_
     enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
   dns:
     enable: true
-    domain: ""                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
-    map_ip: ""                    # 域名解析目标（空则 SKIP）；必须为节点存活 IPv4（占位/虚构值会 FAIL）
+    domain: "www.sdpworkflow.com"                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
+    map_ip: ""                    # 映射ip（浮动ip或elb地址）
