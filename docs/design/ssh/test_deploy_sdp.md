@@ -111,6 +111,8 @@ stateDiagram-v2
 | 部署动作的可观测证据与失败归因 | release 回滚（不可逆，越界） |
 | 破坏性开关门控与环境缺失时显式 SKIP | registry login（凭据由跳板机环境或 deploy_harbor 内部提供） |
 
+全量执行顺序由 `conftest.py` 的 `pytest_collection_modifyitems` 按 marker 分层：周边服务安装（`mutating`）→ SDP 部署（`destructive`）→ 其余验收层；层内保留收集顺序。`--allow-mutate` 与否均生效。
+
 用例与任何部署脚本**无调用关系**：两者共享的是包结构与命令语义。节点初始化、镜像备货与清理等运维动作真源在 hub 仓 `scripts/sdp-node-ops.sh`；大版本聚合包由 hub 仓 `scripts/release.sh` 产出。
 
 ### 2.6 存储对接场景（artifact-nfs 组合）
@@ -466,6 +468,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-04 | 全量执行顺序按 marker 分层固化：周边服务（mutating）→ SDP 部署（destructive）→ 其余验收层，层内保留收集顺序，两种门控模式下均生效 | 用户要求周边依赖服务先跑、SDP 部署后跑 |
 | 2026-12-04 | registry 登录态维持环境预配置：用例只读检查 `~/.docker/config.json` 的 host 条目存在性，不读取节点凭据文件、不代做登录；曾新增 `ensure_registry_login` 消费 `/root/dockerlogin.txt` 的方案已整体撤销 | 用户裁定登录步骤就要配置好，用例不接管登录 |
 | 2026-12-04 | 新增存储对接场景（artifact-nfs 组合，§2.6）：具名用例 `…_artifact_nfs` + `_run_deploy_combo(artifact_nfs=)` 正交轴；新增 `check_artifact_nfs_reachable` / `apply_artifact_nfs_pv` / `get_artifacts_pvc` 三 helper 与 A-nfs 断言（PV 幂等 apply + helm 三键同键覆盖 + PVC volumeName/RWX 锚定）；config 增 `common.artifact_nfs`（server/path/storage/pv_name，server 空 = 组合 SKIP）；PV 用例内嵌渲染（SSOT 不下沉），reclaimPolicy=Delete 支撑组合独立重跑 | 用户裁定 hub 制品盘对接部署节点侧 NFS 服务（形态 A；postgres 留 EVS、制品功能从 pvcEnabled=false 关闭态转 NFS 承接）；探针证实 2049 集群侧已可达 |
 | 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |

@@ -95,6 +95,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    # 执行分层：周边服务安装（mutating）→ SDP 部署（destructive）→ 其余验收层。
+    # 稳定排序保留各层内的收集顺序。
+    def _layer(item: pytest.Item) -> int:
+        if item.get_closest_marker("mutating"):
+            return 0
+        if item.get_closest_marker("destructive"):
+            return 1
+        return 2
+
+    items.sort(key=_layer)
+
     if config.getoption("--allow-mutate", default=False):
         return
     skip = pytest.mark.skip(reason="destructive tests require --allow-mutate")
