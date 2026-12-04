@@ -9,6 +9,8 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 安装器会改系统：yum 用例迁移 `/etc/yum.repos.d/*.repo` 到 `.bk` 不恢复、
 每次运行先关 firewalld/iptables）。
 
+**核心方案**：oracle 分层判定权独立——安装器 config 是**部署输入**（用例运行时从环境事实权威渲染上传，两个角色永不共享一份入库文件），断言期望值按权威分四层：协议真值（天然独立）→ 规格权威（`web_base_url`）→ 实测现实（节点与集群测量）→ installer fidelity（渲染输入）。dns 两参数缺省时从平台权威派生，config 零参数即可安装并测试。
+
 ## 运行前提
 
 - config.yaml 顶层 `basic_services` 段登记目标测试机与安装器原版参数；
@@ -72,6 +74,23 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 ```
 
 ## 执行链与断言表
+
+```mermaid
+flowchart LR
+    FIX["basic_services_executor<br>node_ip 空 → 建连前 SKIP<br>（default.ssh 跳板 direct-tcpip 隧道）"]
+    RH["_require_redhat_node<br>非 RedHat 系 SKIP"]
+    PC["_precheck_effective_config<br>dns domain/map_ip 从平台权威派生<br>测量不可得 → 渲染关闭 dns SKIP"]
+    UP["_upload_installer<br>渲染 config 上传节点"]
+    VAL["--validate --service X<br>校验面 = 影响面（60s）"]
+    INST["--service X 真装<br>安装器幂等清理后重装（1800s）"]
+    ORC{"断言按权威分层"}
+    O1["协议真值：systemd active /<br>HTTP 200 / ntpdate / showmount"]
+    O2["规格权威：domain ⊂<br>web_base_url host 后缀"]
+    O3["实测现实：map_ip ∈ gateway<br>地址集 / baseurl host ∈ 节点 IPv4"]
+    O4["fidelity：domain 与入口<br>host 均应答 map_ip"]
+    FIX --> RH --> PC --> UP --> VAL --> INST --> ORC
+    ORC --> O1 & O2 & O3 & O4
+```
 
 四个用例独立、乱序安全（安装器托管标记幂等清理后重装）：
 

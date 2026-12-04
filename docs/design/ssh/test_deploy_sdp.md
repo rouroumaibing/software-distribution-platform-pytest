@@ -8,6 +8,8 @@
 
 目标类型：**新功能**（用例层部署验证），复用已有 `SSHExecutor` / `WaitHelper` / conftest fixtures 与三层边界约定（`docs/conventions/CASE-DESIGN.md`）。
 
+**核心方案**：部署语义由用例内 Python 函数以原子命令承载（解压 → load/tag/push → `helm upgrade --install`，与任何部署脚本零调用关系），提交与收敛两阶段分离——命令链失败归因提交阶段、环境不健康归因收敛阶段。组合矩阵 = `db_mode` × `registry_mode` 四具名用例函数 + `artifact-nfs` 存储正交轴；`--resume` 以 journal 包指纹只跳「已验证」组合，安装前清理永远全做。
+
 起点状态：
 
 - `config.yaml` 的 `version_registry` 段登记三组件包路径（远端 glob），顶层键即目标版本身份；本文档中的 `<version>` 是版本身份占位符，后续版本变化只改配置与包路径，不改本文档结构。
