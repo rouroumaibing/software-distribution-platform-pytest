@@ -466,6 +466,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-04 | registry 登录态维持环境预配置：用例只读检查 `~/.docker/config.json` 的 host 条目存在性，不读取节点凭据文件、不代做登录；曾新增 `ensure_registry_login` 消费 `/root/dockerlogin.txt` 的方案已整体撤销 | 用户裁定登录步骤就要配置好，用例不接管登录 |
 | 2026-12-04 | 新增存储对接场景（artifact-nfs 组合，§2.6）：具名用例 `…_artifact_nfs` + `_run_deploy_combo(artifact_nfs=)` 正交轴；新增 `check_artifact_nfs_reachable` / `apply_artifact_nfs_pv` / `get_artifacts_pvc` 三 helper 与 A-nfs 断言（PV 幂等 apply + helm 三键同键覆盖 + PVC volumeName/RWX 锚定）；config 增 `common.artifact_nfs`（server/path/storage/pv_name，server 空 = 组合 SKIP）；PV 用例内嵌渲染（SSOT 不下沉），reclaimPolicy=Delete 支撑组合独立重跑 | 用户裁定 hub 制品盘对接部署节点侧 NFS 服务（形态 A；postgres 留 EVS、制品功能从 pvcEnabled=false 关闭态转 NFS 承接）；探针证实 2049 集群侧已可达 |
 | 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |
 | 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
