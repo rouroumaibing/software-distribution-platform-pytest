@@ -94,5 +94,5 @@ basic_services:                   # linux 基础服务测试（test_linux_basic_
     enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
   dns:
     enable: true
-    domain: "www.sdpworkflow.com"                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
-    map_ip: "192.168.0.190"       # 平台入口地址（sdp-gateway 的 ELB，用例独立测自集群 gateway status 校验）
+    domain: ""                    # 空 = 用例自动派生（平台入口域名 web_base_url host，规格权威）
+    map_ip: ""                    # 空 = 用例自动派生（集群实测 sdp-gateway 入口地址，实测现实）

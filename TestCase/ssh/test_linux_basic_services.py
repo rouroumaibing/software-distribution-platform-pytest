@@ -61,7 +61,8 @@ REMOTE_DIR = "/root/sdp/basic-services"  # 独立测试节点自持路径（不�
 REMOTE_CONFIG = f"{REMOTE_DIR}/config.yaml"  # 用例运行时渲染上传（非仓内文件）
 VALIDATE_TIMEOUT = 60.0
 INSTALL_TIMEOUT = 1800.0  # yum-server 含 ISO 拷贝 + createrepo，大 ISO 可达十分钟级
-NTP_READY_TIMEOUT = 90.0  # 本地时钟（stratum 10）刚启动可能短时不可应答，给轮询窗口
+NTP_READY_TIMEOUT = 420.0  # undisciplined local clock 需 3~4 个 64s 轮询间隔才选出（实测 5~6 分钟），90s 不够
+DNS_READY_TIMEOUT = 30.0  # 安装器重启 dnsmasq 后配置加载/监听就绪的短窗口
 
 
 def _render_installer_config(cfg: BasicServicesConfig) -> str:
@@ -86,6 +87,39 @@ def _render_installer_config(cfg: BasicServicesConfig) -> str:
         f"  domain: {cfg.dns.domain}\n"
         f"  map_ip: {cfg.dns.map_ip}\n"
     )
+
+
+def _precheck_effective_config(
+    cfg: BasicServicesConfig,
+    common_config: CommonConfig | None = None,
+    ssh_executor: SSHExecutor | None = None,
+    timeout: float = 30.0,
+) -> BasicServicesConfig:
+    """安装前置检查：dns 的 domain/map_ip 允许不配置，从平台权威派生可行子集
+    （config.yaml 原样不动；安装器 check_dns 对启用服务必填两参数）。
+
+    派生权威——domain = web_base_url host（规格权威）；map_ip = 集群实测
+    sdp-gateway 入口地址（实测现实；测量在部署节点 kubectl 侧，与配置输入
+    路径分离）。common_config/ssh_executor 缺省（非 dns 用例的上传路径）时
+    不派生；测量不可得（平台未部署/集群不可达）→ 渲染关闭 dns，dns 用例
+    据此 SKIP。
+    """
+    needs = cfg.dns.enable and (
+        not cfg.dns.domain.strip() or not cfg.dns.map_ip.strip()
+    )
+    if not needs or common_config is None or ssh_executor is None:
+        return cfg
+    entry_host = (urlparse(common_config.web_base_url).hostname or "").strip()
+    entry_ips = _platform_entry_ips(ssh_executor, timeout)
+    cfg = cfg.model_copy(deep=True)
+    if not entry_host or not entry_ips:
+        cfg.dns.enable = False  # 测量不可得 → 可行子集为空，dns 用例据此 SKIP
+        return cfg
+    if not cfg.dns.domain.strip():
+        cfg.dns.domain = entry_host
+    if not cfg.dns.map_ip.strip():
+        cfg.dns.map_ip = min(entry_ips)
+    return cfg
 
 
 @pytest.fixture(scope="session")
@@ -138,9 +172,18 @@ def basic_services_executor(
 
 
 def _upload_installer(
-    executor: SSHExecutor, cfg: BasicServicesConfig, timeout: float
-) -> None:
-    """Upload installer + rendered config to the node; missing asset is a hard failure."""
+    executor: SSHExecutor,
+    cfg: BasicServicesConfig,
+    timeout: float,
+    common_config: CommonConfig | None = None,
+    ssh_executor: SSHExecutor | None = None,
+) -> BasicServicesConfig:
+    """Upload installer + rendered config to the node; missing asset is a hard failure.
+
+    渲染前经 ``_precheck_effective_config`` 做安装前置检查（yum 可行子集 +
+    dns 权威派生）；dns 用例传入 common_config/ssh_executor 以启用集群测量，
+    其余用例缺省（dns 未配置时渲染关闭，不被安装器 check_dns 连坐）。
+    """
     installer = SCRIPTS_DIR / INSTALLER_NAME
     if not installer.is_file():
         raise RuntimeError(f"local installer asset missing: {installer}")
@@ -148,12 +191,14 @@ def _upload_installer(
     if not mkdir.ok:
         raise RuntimeError(f"mkdir {REMOTE_DIR} failed: {mkdir.stderr.strip()}")
     executor.scp_via_jump(str(installer), f"{REMOTE_DIR}/{INSTALLER_NAME}")
+    effective = _precheck_effective_config(cfg, common_config, ssh_executor, timeout)
     write = executor.execute(
-        f"cat > {REMOTE_CONFIG} <<'CFGEOF'\n{_render_installer_config(cfg)}CFGEOF",
+        f"cat > {REMOTE_CONFIG} <<'CFGEOF'\n{_render_installer_config(effective)}CFGEOF",
         timeout=timeout,
     )
     if not write.ok:
         raise RuntimeError(f"write rendered config failed: {write.stderr.strip()}")
+    return effective
 
 
 def _require_redhat_node(executor: SSHExecutor, timeout: float) -> None:
@@ -176,7 +221,7 @@ def _run_installer(
     """Validate config then install one service; raise with full output on failure."""
     validate = executor.execute(
         f"python3 {REMOTE_DIR}/{INSTALLER_NAME} "
-        f"--config {REMOTE_CONFIG} --validate",
+        f"--config {REMOTE_CONFIG} --validate --service {shlex.quote(service)}",
         timeout=VALIDATE_TIMEOUT,
     )
     if validate.exit_code != 0:
@@ -211,10 +256,15 @@ def _node_ipv4s(executor: SSHExecutor, timeout: float) -> set[str]:
 
 
 def _node_ip(executor: SSHExecutor, timeout: float) -> str:
-    """Primary external IPv4 (default-route source); falls back to 127.0.0.1."""
+    """Primary external IPv4 (default-route source); falls back to 127.0.0.1.
+
+    显式取 ``src`` 的后继字段而非 ``$NF``：HCE 等内核的 route get 输出尾部
+    带附加 token（如 ``uid 0``），按位置取末列会拿到非 IP 值。
+    """
     probe = executor.execute(
         "ip route get 1.1.1.1 2>/dev/null "
-        "| awk 'found==0 && / src / {print $NF; found=1}' "
+        "| awk 'f==0 {for (i = 1; i < NF; i++) "
+        "if ($i == \"src\") {print $(i + 1); f = 1}}' "
         "| grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' | head -1",
         timeout=timeout,
     )
@@ -402,54 +452,68 @@ def test_dns_server_converges(
 ) -> None:
     """dns-server：dnsmasq active 且托管域名端到端应答（安装真源同上）。
 
-    期望值来源四层齐用——规格权威：domain 必须是平台入口域名
-    （web_base_url host，单一真源）的后缀，配置漂移在此 FAIL；实测现实：
-    map_ip 必须是集群侧平台入口真实可达地址（独立测自部署节点 kubectl 读
-    sdp-gateway status，与 config 输入路径分离，虚构/漂移占位值在此 FAIL）；
-    fidelity：domain 与完整入口 host 都应答 map_ip（dnsmasq 通配子域语义）；
-    协议真值：rcode=0。不依赖节点有无 dig——python3 原生 UDP 查询。
+    domain/map_ip 允许不配置：预检查从平台权威派生（domain = web_base_url
+    host 规格权威；map_ip = 集群实测 sdp-gateway 入口地址），配置零参数即可
+    安装并测试；集群入口测量不可得 → SKIP（渲染可行子集为空）。期望值来源
+    分层——显式登记的值承担全部断言（规格权威：domain ⊂ 入口 host 后缀；
+    实测现实：map_ip ∈ 集群实测入口地址集，测量路径与输入路径分离，虚构/
+    漂移占位值在此 FAIL）；fidelity：domain 与完整入口 host 都应答 map_ip
+    （dnsmasq 通配子域语义）；协议真值：rcode=0。不依赖节点有无 dig——
+    python3 原生 UDP 查询。
     """
     executor = basic_services_executor
     cfg = basic_services_config
     timeout = 60.0
     if not cfg.dns.enable:
         pytest.skip("basic_services.dns.enable is false in config.yaml")
-    domain = cfg.dns.domain.strip()
-    map_ip = cfg.dns.map_ip.strip()
-    if not domain or not map_ip:
-        pytest.skip(
-            "basic_services.dns.domain/dns.map_ip not configured in config.yaml"
-        )
-    # 规格权威断言：平台入口 host（web_base_url，单一真源）必须落在托管域内
+    # 显式登记的值才承担规格权威/实测现实断言（派生值本就来自同一权威，
+    # 断言退化恒真）；domain/map_ip 允许不配置——由预检查从平台权威派生
+    explicit_domain = bool(cfg.dns.domain.strip())
+    explicit_map_ip = bool(cfg.dns.map_ip.strip())
+    # 规格权威断言（仅显式 domain）：平台入口 host 必须落在托管域内
     entry_host = (urlparse(common_config.web_base_url).hostname or "").strip()
-    if not entry_host or (entry_host != domain and not entry_host.endswith(f".{domain}")):
-        raise RuntimeError(
-            f"dns_domain {domain!r} is not a suffix of the platform entry host "
-            f"{entry_host!r} (web_base_url); the DNS server would not resolve "
-            "the platform entry — config drift"
-        )
+    if explicit_domain:
+        domain = cfg.dns.domain.strip()
+        if not entry_host or (
+            entry_host != domain and not entry_host.endswith(f".{domain}")
+        ):
+            raise RuntimeError(
+                f"dns_domain {domain!r} is not a suffix of the platform entry host "
+                f"{entry_host!r} (web_base_url); the DNS server would not resolve "
+                "the platform entry — config drift"
+            )
     _require_redhat_node(executor, timeout)
-    _upload_installer(executor, cfg, timeout)
+    rendered = _upload_installer(executor, cfg, timeout, common_config, ssh_executor)
+    if not rendered.dns.enable:
+        pytest.skip(
+            "sdp-gateway status has no IPAddress (platform not deployed or "
+            "cluster unreachable from the deploy node); dns feasible subset "
+            "is empty"
+        )
+    domain = rendered.dns.domain.strip()
+    map_ip = rendered.dns.map_ip.strip()
 
     _assert_install_ok(_run_installer(executor, "dns", INSTALL_TIMEOUT), "dns")
 
     _assert_service_active(executor, "dnsmasq", timeout)
     node_ip = _node_ip(executor, timeout)
-    # 实测现实断言：map_ip 必须是集群侧平台入口真实地址（独立测自
+    # 实测现实断言（仅显式 map_ip）：必须是集群侧平台入口真实地址（独立测自
     # sdp-gateway status，与 config 输入路径分离；虚构/漂移占位值在此暴露）
-    entry_ips = _platform_entry_ips(ssh_executor, timeout)
-    if not entry_ips:
-        pytest.skip(
-            "sdp-gateway status has no IPAddress (platform not deployed or "
-            "cluster unreachable from the deploy node)"
-        )
-    if map_ip not in entry_ips:
-        raise RuntimeError(
-            f"dns.map_ip {map_ip!r} is not a live platform entry address "
-            f"(measured from sdp-gateway status: {sorted(entry_ips)}); "
-            "domain would resolve away from the platform"
-        )
-    # fidelity 断言：托管域与完整入口 host 都应答 map_ip（通配子域语义）
+    if explicit_map_ip:
+        entry_ips = _platform_entry_ips(ssh_executor, timeout)
+        if not entry_ips:
+            pytest.skip(
+                "sdp-gateway status has no IPAddress (platform not deployed or "
+                "cluster unreachable from the deploy node)"
+            )
+        if map_ip not in entry_ips:
+            raise RuntimeError(
+                f"dns.map_ip {map_ip!r} is not a live platform entry address "
+                f"(measured from sdp-gateway status: {sorted(entry_ips)}); "
+                "domain would resolve away from the platform"
+            )
+    # fidelity 断言：托管域与完整入口 host 都应答 map_ip（通配子域语义）；
+    # 带就绪窗口——安装器重启 dnsmasq 后配置加载/监听就绪有短暂竞态
     probe_py = (
         "import socket,struct\n"
         f"server={node_ip!r}\n"
@@ -476,10 +540,11 @@ def test_dns_server_converges(
         "        else:\n"
         "            while r[i]: i+=r[i]+1\n"
         "            i+=1\n"
-        "        rtype,rdl=struct.unpack('>HH',r[i:i+4]);i+=4+4+2\n"
+        "        rtype,=struct.unpack('>H',r[i:i+2])\n"
+        "        rdl,=struct.unpack('>H',r[i+8:i+10])\n"
         "        if rtype==1 and rdl==4:\n"
-        "            answers.append('.'.join(str(b) for b in r[i:i+4]))\n"
-        "        i+=rdl\n"
+        "            answers.append('.'.join(str(b) for b in r[i+10:i+14]))\n"
+        "        i+=10+rdl\n"
         "    return answers\n"
         "for name in names:\n"
         "    got=query(name)\n"
@@ -490,8 +555,19 @@ def test_dns_server_converges(
         f"python3 - <<'DNSEOF'\n{probe_py}DNSEOF",
         timeout=timeout,
     )
-    if "DNS-OK" not in dns_q.stdout:
+
+    def _dns_answers() -> bool:
+        nonlocal dns_q
+        dns_q = executor.execute(
+            f"python3 - <<'DNSEOF'\n{probe_py}DNSEOF",
+            timeout=timeout,
+        )
+        return "DNS-OK" in dns_q.stdout
+
+    try:
+        WaitHelper(timeout=DNS_READY_TIMEOUT, interval=5.0).until_true(_dns_answers)
+    except WaitTimeout as exc:
         raise RuntimeError(
             f"dnsmasq on {node_ip} did not answer {domain} and {entry_host} "
-            f"with {map_ip}\n{dns_q.stdout}\n{dns_q.stderr}"
-        )
+            f"with {map_ip} within {DNS_READY_TIMEOUT:.0f}s\n{dns_q.stdout}\n{dns_q.stderr}"
+        ) from exc

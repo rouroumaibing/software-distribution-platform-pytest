@@ -28,11 +28,17 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 | 层 | 权威 | 断言 |
 |---|---|---|
 | 协议真值（天然独立） | 协议/系统事实 | systemd active、HTTP 200、ntpdate 应答、showmount/exportfs |
-| 规格权威 | `web_base_url`（平台入口域名单一真源） | `dns_domain` 必须是入口 host 的后缀（配置漂移在此 FAIL——安装器永远看不见这类错误） |
-| 实测现实 | 节点测量值 + 集群测量值 | `dns_map_ip` 必须是集群侧平台入口真实地址（部署节点 kubectl 读 sdp-gateway status，独立于 config 输入路径）；yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
+| 规格权威 | `web_base_url`（平台入口域名单一真源） | 显式登记的 `dns_domain` 必须是入口 host 的后缀（配置漂移在此 FAIL——安装器永远看不见这类错误）；**未登记时 domain 直接派生自该真源** |
+| 实测现实 | 节点测量值 + 集群测量值 | 显式登记的 `dns_map_ip` 必须是集群侧平台入口真实地址（部署节点 kubectl 读 sdp-gateway status，独立于 config 输入路径）；**未登记时 map_ip 直接派生自该测量**；yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
 | installer fidelity | 渲染输入 | dnsmasq 对 domain 与完整入口 host 均应答 map_ip（通配子域语义） |
 
-未配置字段（空值）/服务 `enable: false` SKIP 并提示，**不发明默认占位值**。
+`domain`/`map_ip` 允许不配置：安装前置检查（`_precheck_effective_config`）从
+平台权威**派生**可行子集——dns 安装器 `check_dns` 必填两参数，派生使 config
+零参数即可安装并测试；测量不可得（gateway 无地址）→ 渲染关闭 dns 并 SKIP。
+显式登记的值承担全部断言（派生值来自同一权威，断言退化恒真）。
+
+未配置字段（空值）/服务 `enable: false` SKIP 并提示，**不发明默认占位值**
+（唯一例外：dns 两参数按权威派生，见上）。
 `node_ip` 为空 → 连接 fixture 在建连前 SKIP（连跳板都不建立，部署节点零接触）。
 
 ## 接口定义
@@ -41,14 +47,17 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 def _render_installer_config(cfg: BasicServicesConfig) -> str
     """从环境事实权威（config.yaml 顶层 basic_services 段）渲染安装器 config 文本。"""
 
-def _upload_installer(executor, cfg, timeout) -> None
-    """上传 install_services.py + 渲染 config 到 REMOTE_DIR；本地资产缺失 raise（防假绿）。"""
+def _upload_installer(executor, cfg, timeout, common_config=None, ssh_executor=None) -> BasicServicesConfig
+    """前置检查派生 → 上传 install_services.py + 渲染 config 到 REMOTE_DIR；返回生效配置；本地资产缺失 raise（防假绿）。"""
+
+def _precheck_effective_config(cfg, common_config=None, ssh_executor=None, timeout=30.0) -> BasicServicesConfig
+    """dns domain/map_ip 缺失时从平台权威派生（规格权威 + 集群实测）；测量不可得 → 渲染关闭 dns。"""
 
 def _require_redhat_node(executor, timeout) -> None
     """yum/systemd/PID1=systemd 三探测；非 RedHat 系 SKIP。"""
 
 def _run_installer(executor, service, timeout) -> SSHResult
-    """先 --validate（60s）后 --service <name> 真装（1800s）；validate 失败 raise 带全量输出。"""
+    """先 --validate --service <name>（60s，校验面=影响面）后 --service 真装（1800s）；validate 失败 raise 带全量输出。"""
 
 def _node_ipv4s(executor, timeout) -> set[str]
     """节点全部存活 IPv4（实测现实 oracle；hostname -I / ip -4 -o addr）。"""
@@ -104,3 +113,5 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
 | 2026-12-04 | basic_services 配置装载修复：顶层段脱离 ConfigRegistry（后者只读 default/envs 叠加层，注册路径永远读不到顶层段，四用例以误导理由 SKIP），fixture 改同 version_registry 直读 YAML + 模型校验；真源表与接口注释同步纠正残留的 `envs.basic-services.*` 旧引用 | 真跑冒烟暴露的潜伏装载缺陷（node_ip 填值后首次触发） |
 | 2026-12-04 | dns 实测现实断言改挂平台入口：map_ip 从「节点存活 IPv4」改为「集群侧 sdp-gateway status 地址集」（部署节点 kubectl 独立测量，与 config 输入路径分离；gateway 无 IPAddress SKIP）——云上语义下入口是 ELB 地址而非测试机自身地址 | 用户指出 map_ip 应为部署 SDP 的 gateway 访问地址 |
+| 2026-12-04 | dns domain/map_ip 允许不配置：预检查从平台权威派生（domain=web_base_url host 规格权威，map_ip=集群实测入口地址，测量不可得渲染关闭 dns → SKIP）；显式登记值承担全部断言，config 零参数即可安装并测试 | 用户裁定两参数非必须、config 不配置 |
+| 2026-12-04 | 安装器校验面与影响面对齐（env 仓 + 本仓 md5 同源双改）：`--service X` 路径只校验 X（`_validate` 增 keys 集合，main 先算执行范围再校验），全量安装仍校验整份；yum iso_path 与 dns 空参数连坐其余服务为同一根因（整份校验否决单服务执行）的两症状，用例侧预检查连带分支随之收缩为纯 dns 派生；用例 `--validate` 命令同步带 `--service`；另修 ntp 收敛窗口（undisciplined local clock 需 3~4 个 64s 轮询，90s→420s 实测收敛）、dns fidelity 探测 DNS 应答解析偏移（type/class/TTL/rdl 字段错位致 A 记录恒不进 answers）与 `_node_ip` 取 `$NF` 被 route get 尾部 `uid 0` 破坏（改显式取 src 后继字段） | 用户第一性原理追问定位根因 + 授权双仓修改（env 仓单独 commit） |
