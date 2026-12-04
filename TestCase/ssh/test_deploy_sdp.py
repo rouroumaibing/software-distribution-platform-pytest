@@ -2370,10 +2370,13 @@ def check_prerequisites(
     """Probe all read-only prerequisites; SKIP on any missing item.
 
     Returns ``(version, arch, runtime, packages)`` so the caller never repeats a
-    probe. Credential-helper setups are accepted without inspecting secrets: the
-    push step itself proves whether the stored credential works. ``skip_login_probe``
-    covers registry_mode=local: node login to the not-yet-installed harbor
-    happens inside deploy_harbor, so a pre-install probe would always fail. The
+    probe. With ``/root/dockerlogin.txt`` present, the node is logged in from that
+    credential source first (``ensure_registry_login``), so a rotated credential
+    cannot leave a stale config entry; without it, credential-helper setups are
+    accepted and the push step proves whether the stored credential works.
+    ``skip_login_probe`` covers registry_mode=local: node login to the
+    not-yet-installed harbor happens inside deploy_harbor, so a pre-install probe
+    would always fail. The
     database probe is NOT part of prerequisites — its timing depends on db_mode
     (remote: before deployment; local: after deploy_postgresql) and runs
     in the case body instead. ``domainname`` feeds ensure_certs' certificate
@@ -2421,7 +2424,10 @@ def check_prerequisites(
     except RuntimeError as exc:
         pytest.skip(f"container runtime not available on node: {exc}")
 
-    if not skip_login_probe:
+    # 真源先行：节点有 /root/dockerlogin.txt 就幂等重登（凭据轮换后旧 config
+    # 条目会失效），无真源才回退到存在性探测——后者不验有效性，只作环境缺失
+    # 的 SKIP 判据，真正的鉴权由后续 push 证明。
+    if not skip_login_probe and not ensure_registry_login(executor, registry_addr, runtime, timeout):
         config = executor.execute(
             'cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null || true',
             timeout=timeout,
@@ -2435,10 +2441,56 @@ def check_prerequisites(
         if not logged_in:
             pytest.skip(
                 f"registry {host} not logged in on node: "
-                "run docker/nerdctl login on the jump host or configure a credential helper"
+                "place credentials in /root/dockerlogin.txt, or run "
+                "docker/nerdctl login on the jump host / configure a credential helper"
             )
 
     return version, arch, runtime, packages
+
+
+def ensure_registry_login(
+    executor: SSHExecutor,
+    registry_addr: str,
+    runtime: str,
+    timeout: float,
+) -> bool:
+    """从节点凭据真源登录外部 registry，使消费态与真源同步。
+
+    真源 = ``/root/dockerlogin.txt`` 的 ``docker login -u <user> -p <pass> <host>``
+    单行；``~/.docker/config.json`` 只是登录产物，凭据轮换后会残留旧条目。
+    每次组合幂等重登，登录失败即 FAIL（确定性凭据错误），不以 SKIP 假绿。
+    口令只在远端 shell 内经 stdin 流转，本地命令串与日志不含凭据。
+
+    返回 True=真源存在且登录成功；False=真源文件不存在（调用方回退到旧的
+    存在性探测并 SKIP）。真源存在但 host 不符或登录失败抛 RuntimeError。
+    """
+    host = registry_addr.strip().rstrip("/").split("//")[-1].split("/")[0]
+    source = "/root/dockerlogin.txt"
+    if not executor.execute(f"test -s {shlex.quote(source)}", timeout=timeout).ok:
+        return False
+    script = (
+        "set -e\n"
+        f"read -ra parts < {source}\n"
+        'u=""; p=""\n'
+        'for i in "${!parts[@]}"; do\n'
+        '  case "${parts[$i]}" in\n'
+        '    -u) u="${parts[$((i+1))]}" ;;\n'
+        '    -p) p="${parts[$((i+1))]}" ;;\n'
+        '  esac\n'
+        'done\n'
+        'h="${parts[${#parts[@]}-1]}"\n'
+        f'[ "$h" = {shlex.quote(host)} ]\n'
+        '[ -n "$u" ] && [ -n "$p" ]\n'
+        f'printf "%s" "$p" | {shlex.quote(runtime)} login -u "$u" --password-stdin {shlex.quote(host)}\n'
+    )
+    result = executor.execute(script, timeout=timeout)
+    if not result.ok:
+        raise RuntimeError(
+            f"registry login from {source} failed (exit={result.exit_code}, "
+            f"host={host}); check credentials and registry host in the source file: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return True
 
 
 # keycloak tag 不在此固化：备货经 ensure_bundle_images 从包内 tar 文件名解析
