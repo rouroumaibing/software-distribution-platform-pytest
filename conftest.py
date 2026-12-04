@@ -214,7 +214,6 @@ def _ssh_session(config: SshConfig, unconfigured_reason: str) -> Iterator[SSHExe
         port=port,
         username=config.username or None,
         password=config.password or None,
-        key_filename=os.path.expanduser(config.key_filename) if config.key_filename else None,
         timeout=config.timeout,
     )
 

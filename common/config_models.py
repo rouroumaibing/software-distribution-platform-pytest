@@ -23,20 +23,14 @@ class DbConfig(BaseModel):
 class RegistryHarborConfig(BaseModel):
     """Self-hosted harbor inputs (``registry_mode=local``).
 
-    ``chart_path``/``ca_cert_dir`` are node-side paths (env repo assets uploaded
-    beforehand); the admin password is never configured here — the bitnami chart
-    generates it randomly and it is retrieved from the harbor-core secret.
+    chart 路径用例在节点 remote_work 目录 find 查找；证书目录为代码常量
+    CERT_DIR；bootstrap/envoy 镜像引用均由代码派生/常量定版。the admin
+    password is never configured here — the bitnami chart generates it
+    randomly and it is retrieved from the harbor-core secret.
     """
 
     addr: str = "harbor.sdpworkflow.com"
     project: str = "sdp"
-    # harbor 网关数据面 envoy 镜像引用；空 = 代码默认 quay ref。quay 不可达环境
-    # 经镜像源备货后指向备货 ref（guard 核验与 gateway 渲染共用此值）。
-    envoy_image: str = ""
-    chart_path: str = "/root/sdp/harbor-27.0.3.tgz"  # env 仓 harbor/harbor-27.0.3.tgz 上传到节点
-    ca_cert_dir: str = "/root/sdp/certs"  # 证书产物目录（scripts/cert-build 生成或手工备货；含 harbor.crt/key 与共享 CA）
-    bootstrap_image_registry: str = ""  # harbor chart 镜像的 bootstrap 仓库；空 = registry_addr/project
-    bootstrap_image_project: str = ""  # bootstrap 镜像项目；空 = bootstrap_image_registry 单段仓库
 
 
 class CommonConfig(BaseModel):
@@ -55,20 +49,9 @@ class CommonConfig(BaseModel):
     default_image: str = ""
     helm_extra_sets: str = ""  # 附加 helm --set（空格分隔 k=v），如环境级 storageClass 覆盖
     clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）
-    create_cert_secrets: bool = True  # 部署前从 /root/sdp/certs 证书文件幂等重建 5 个 TLS/CA secret（文件为真源，覆盖已存在）
-    db_host: str = ""  # 自建 PG 的数据库地址（db_mode=local 时的探针目标；留空跳过就绪检查）
-    db_port: int = 5432
-    db_user: str = "postgresql"
-    db_mode: str = "local"  # local=部署集群内 PG | remote=对接外部库（连接信息走 db_external）
+    db_mode: str = "local"  # local=部署集群内 PG（chart 默认 value 对接，探针地址代码派生）| remote=对接外部库（连接信息走 db_external）
     registry_mode: str = "remote"  # remote=外部 OCI 仓库（registry_addr/project）| local=部署集群内 harbor
-    active_combos: list[str] = [
-        "database-local_registry-remote"
-    ]  # 当次真跑的部署组合；parametrize 全矩阵生成 4 id，未列出的 SKIP（k8s e2e focus 语义）
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
-    gateway_class: str = "envoy-gateway"  # 平台入口 Gateway 的 GatewayClass（CCE 插件自建同名 class）
-    gateway_install: bool = True  # GatewayClass 缺失时自动 helm 安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件须预装）
-    gateway_helm_version: str = "v1.6.1"  # envoy-gateway 控制器版本（与本地 kind 集群基线一致；chart 资产真源=pytest/scripts/gateway）
-    gateway_elb_id_file: str = ""  # 安装分支绑 ELB 用：节点上 ELB 实例 ID 文件路径（/root/elb-id.txt）；空=环境自行管理 ELB
     registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
 
 
@@ -101,7 +84,6 @@ class SshConfig(BaseModel):
     private_host: str = ""
     username: str = "root"
     password: str = ""
-    key_filename: str = ""  # 私钥路径；纯公钥免密的主机填 ~/.ssh/id_ed25519 等
     timeout: float = 10.0
     wait_command_timeout: float = 60.0
     wait_resources_timeout: float = 120.0

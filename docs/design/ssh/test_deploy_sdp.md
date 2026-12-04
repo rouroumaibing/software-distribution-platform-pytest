@@ -13,7 +13,7 @@
 - `config.yaml` 的 `version_registry` 段登记三组件包路径（远端 glob），顶层键即目标版本身份；本文档中的 `<version>` 是版本身份占位符，后续版本变化只改配置与包路径，不改本文档结构。
 - `envs.<name>.ssh` 登记目标跳板机，`default.ssh` 恒为 SDP 部署节点（api 域名与 PG 直查锚定它）；`--testkit-env=<name>` 深合并只覆盖 ssh 段。
 - env 仓 `run.sh` 固化部署链语义（解压 → load/tag/push → `helm upgrade --install`）；本用例与它无调用关系，以 Python 函数经 SSH 执行同构的原子命令（见 §2.5）。
-- 运行期开关：`default.common.active_combos`（combo 激活）、`clean_before_install`（安装前清理）、`create_cert_secrets`（证书 secret 重建）、`helm_extra_sets`（环境级附加 `--set`）；`--resume` 为 CLI 选项。
+- 运行期开关：`clean_before_install`（安装前清理）、`helm_extra_sets`（环境级附加 `--set`）；组合矩阵为四个具名用例函数（不经配置开关）；`--resume` 为 CLI 选项。证书 secret 重建恒执行、自建 PG 探针地址与 gateway/harbor 安装参数均由代码派生/常量（不进配置）。
 
 ## 2. 设计逻辑
 
@@ -24,7 +24,7 @@
 | 版本身份 | `<version>`（形如 `YY.MM.PATCH`），标识一次大版本发布；三组件同车同号 | 来自 docs 仓 `shared/VERSIONING.md`；实际值取 `version_registry` 顶层键 |
 | 制品身份 | 完整包名 `{组件}_{<version>}_{amd64\|arm64}_{北京时间秒级时间戳}.tar.gz`，标识一次具体构建 | 同一版本身份可对应多个制品身份（同版本多次构建） |
 | 包候选集 | 跳板机工作目录中匹配 `version_registry` glob 的远端路径集合 | 由制品身份构成；glob 按版本+架构收敛，仍可能多候选 |
-| 组合（combo） | `db_mode` × `registry_mode` 的一个取值对；token 形如 `database-local_registry-remote`，local=随平台部署的自建实例、remote=外部托管实例 | token 既是用例 id 也是 `active_combos` 配置键，ASCII 单一真源（中文对照仅存于常量注释） |
+| 组合（combo） | `db_mode` × `registry_mode` 的一个取值对；token 形如 `database-local_registry-remote`，local=随平台部署的自建实例、remote=外部托管实例 | token 即具名用例函数名后缀（四个函数=全矩阵排定，不经配置开关），ASCII 单一真源（中文对照仅存于常量注释） |
 | bootstrap 仓库 | harbor 组合安装 harbor 之前用于拉取 chart 镜像的外部仓库（common 层 `registry_addr`/`registry_project`） | 不能按 `registry_mode` 解析：local 模式解析结果就是 harbor 自身，拿安装目标当 bootstrap 是鸡生蛋 |
 | 安装前清理 | 卸载三组件 release → 删 5 个 TLS/CA secret → 删非保护 PVC 的收敛动作 | 真源 env 仓 `clean-without-harbor.sh`；postgres 数据卷（`postgres-data`、`data-postgres-*`）在保护名单 |
 | 原子命令 | 经 `SSHExecutor.execute()` 单条下发、产出 `SSHResult` 的远端命令 | 单条命令是失败归因与 evidence 的最小单位 |
@@ -165,7 +165,7 @@ classDiagram
 
 ## 4. 接口定义
 
-函数均实现在用例文件内，按执行链顺序分组；内部 helper（`_run_step`、`_pods_ready`、`render_pg_manifest`、`render_harbor_values`、`_harbor_already_ready`、`_harbor_missing_images`、`ensure_harbor_node_access`、`_resolve_envoy_image`、`resolve_harbor_bootstrap_base`、`_extra_sets_value`、`_pvc_protected`、`_resource_names`、`_helm_release_names`）不单独列签名。均使用 conftest 提供的 `ssh_executor`（随 `--testkit-env` 切换）与 `wait_timing`。
+函数均实现在用例文件内，按执行链顺序分组；内部 helper（`_run_step`、`_pods_ready`、`render_pg_manifest`、`render_harbor_values`、`_harbor_already_ready`、`_harbor_missing_images`、`ensure_harbor_node_access`、`_find_harbor_chart`、`_gateway_helm_version`、`_extra_sets_value`、`_pvc_protected`、`_resource_names`、`_helm_release_names`）不单独列签名。均使用 conftest 提供的 `ssh_executor`（随 `--testkit-env` 切换）与 `wait_timing`。
 
 ```python
 # ---- 组合解析：把 combo token 收敛为生效连接信息 ----
@@ -325,9 +325,9 @@ def check_storage_class(executor, storage_class, timeout) -> SSHResult:
     """helm_extra_sets 指定 artifact.storageClassName 时部署前只读校验该 SC 存在
     （云上部署前置预检；缺失属确定性错误，变更动作前早失败）。"""
 
-def ensure_platform_gateway(executor, namespace, hostname, gateway_class, install_enabled, helm_version, elb_id_file, timeout, poll_timeout, interval) -> dict:
+def ensure_platform_gateway(executor, namespace, hostname, timeout, poll_timeout, interval) -> dict:
     """平台入口网关部署动作：GatewayClass/控制器探测（CCE 插件预装形态直接命中）
-    → 缺失按 gateway_install 开关调 pytest/scripts/gateway 三脚本安装（关闭则
+    → 缺失即调 pytest/scripts/gateway 三脚本安装（是否安装由探测结果决定：class 在=复用环境控制器；安装参数为代码常量 GATEWAY_CLASS/GATEWAY_ELB_ID_FILE，EG 版本从仓内 chart 资产文件名派生
     SKIP 带指引）：preload-gateway-images.sh（SWR 拉取 + ctr retag 节点预载，
     覆盖 EG v1.6.1 消费的 gateway/envoy/ratelimit 三镜像）→ install-gateway.sh
     （x-k8s.io 扩展 CRDs 幂等预应用 + helm --skip-crds 装 controller + 控制器
@@ -346,13 +346,13 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 
 **执行链协作总结**（`test_deploy_sdp` 主体的阶段顺序）：
 
-1. combo 不在 `active_combos` → SKIP（k8s e2e focus 语义）；`resolve_db_config` / `resolve_registry_targets` 收敛生效连接信息。
+1. `resolve_db_config` / `resolve_registry_targets` 收敛生效连接信息（db_mode=local 的探针地址派生 `postgres.<ns>.svc`，对接 chart 默认 value，不进配置）。
 2. harbor 组合先过 `check_selfhosted_harbor_prerequisites` 三层 guard（bootstrap 仓库取 common 层，鸡生蛋消解）。
 3. `check_prerequisites` 只读前置检查（harbor 组合 `skip_login_probe=True`），任一缺失即 SKIP，不假绿。
 4. `--resume` 且 journal 命中（已 PASS 且包指纹一致）→ SKIP。
 5. `clean_before_install` → `clean_sdp` → A0 断言（清理永远全做，不因续跑跳过）。
-6. `create_cert_secrets` → `create_certs`（5 个 TLS/CA secret 幂等重建）。
-7. 平台入口网关 `ensure_platform_gateway`（控制器探测 + 缺失时 scripts/gateway 三脚本安装 + Gateway apply + envoy 资源收敛 + ELB 绑定 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言（gateway_install=false 且无控制器 → SKIP）。
+6. `create_certs`（5 个 TLS/CA secret 幂等重建，恒执行——测试环境统一 cert-build 证书）
+7. 平台入口网关 `ensure_platform_gateway`（GatewayClass 探测 + 缺失时 scripts/gateway 三脚本安装（ELB ID 文件=节点固定路径 /root/elb-id.txt）+ Gateway apply + envoy 资源收敛 + ELB 绑定 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言。
 8. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
 9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
 10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
@@ -421,6 +421,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |
 | 2026-11-30 | 首版：三段式设计（前置条件 / 操作 / 断言），登记四项用户裁定与 G1-G7 缺口 | 用户要求先生成设计文档 |
 | 2026-11-30 | 按 software-story-design 重构：补概念空间、功能/状态视图、核心取舍、数据结构、接口定义与一致性校验；断言 A1-A6 收口至 §5 | 用户要求梳理逻辑重新生成 |
 | 2026-11-30 | 文档通用化：版本身份/制品身份改为 `<version>` 占位表达；新增用例与 run.sh 无调用关系的边界说明 | 用户要求通用版本 |

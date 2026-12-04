@@ -1,11 +1,3 @@
-# SDP 验收测试配置（入库文件，不含任何密码）。密码一律写 ${VAR:-} 引用，
-# 真值放 .env（复制 .env.example，gitignored）；testkit 启动时把 .env 注入
-# os.environ 后做占位替换。本文件的字段映射与注释即配置的权威说明。
-# default.ssh = SDP 部署节点：默认跑用例的目标，api 域名与 PG 直查都锚定它。
-# 多环境：envs.<名字> 登记其他环境的跳板机（软件发布过去之后上去查进展），
-# 只写要覆盖的段（跳板机=ssh 段）；pytest --testkit-env=<名字> 时深合并进
-# default，api/node 段与 PG 直查仍锚定部署节点。
-
 envs:                               # 其他环境的跳板机登记表（可选；查发布进展用）
   cloud:
     ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
@@ -16,21 +8,6 @@ envs:                               # 其他环境的跳板机登记表（可选
       password: "${SDP_SSH_CLOUD_PASSWORD:-}"
 
 default:
-  basic_services:                   # linux 基础服务测试（test_linux_basic_services.py 专用）：目标机经 default.ssh 跳板执行；安装器会改系统（repo 迁移、关防火墙），必须用独立测试机
-    node_ip: ""                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
-    yum:                            # ↓ 以下四段 = 安装器 config.yaml 原版字段（env 仓 linux-basic-services），用例运行时渲染上传
-      enable: true
-      iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
-      repo_dir: /var/www/html/yum-repo   # yum 对外仓库持久目录（httpd Alias /repo/）
-    nfs:
-      enable: true
-      data_path: /data/nfs          # nfs 导出目录
-    ntp:
-      enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
-    dns:
-      enable: true
-      domain: ""                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
-      map_ip: ""                    # 域名解析目标（空则 SKIP）；必须为节点存活 IPv4（占位/虚构值会 FAIL）
   common:
     web_base_url: "https://www.sdpworkflow.com"
     arch_mode: "x86" # x86 / arm / multi-arch
@@ -45,21 +22,7 @@ default:
     default_image: ""               # 测试镜像可配（pipeline/task 用例缺省镜像）<registry_addr>/<registry_project>/<default_image>
     helm_extra_sets: "artifact.storageClassName=csi-disk artifact.pvcEnabled=false keycloak.image.repository=swr.cn-north-4.myhuaweicloud.com/sdp-2026/keycloak"  # 云上：CCE 无默认 SC（PG manifest/harbor PVC 用 csi-disk）；hub 多副本（chart 默认 2）filesystem+RWO 会被 chart 护栏拦（Multi-Attach + 字节不一致），故显式 pvcEnabled=false，制品功能待 driver=s3 接 OBS；keycloak 镜像走 SWR。镜像 tag 不可变（版本+构建时间戳），chart 默认 pullPolicy=IfNotPresent 即正确契约
     clean_before_install: true      # 部署前清理旧部署面（release+secret+PVC 全清、不保留数据）；postgres/Gateway/Envoy 共享设施为周边服务不动
-    create_cert_secrets: true       # 部署前从 /root/sdp/certs 幂等重建 console-ingress-tls/console-tls/hub-tls/hub-keycloak-tls/sdp-ca（证书文件为真源，覆盖已存在）
-    db_host: "postgres.sdp-workflow.svc"  # 自建 PG 地址（db_mode=local 的探针目标；留空则前置检查跳过 DB 就绪项）
-    db_port: 5432
-    db_user: "postgresql"
     db_mode: "local"                # local=部署集群内 PG（deploy_postgresql）| remote=对接外部库（连接信息走 db_external）
-    registry_mode: "remote"         # remote=外部 OCI 仓库（registry_addr/registry_project，节点须先 login）| local=部署集群内 harbor（registry_harbor）
-    active_combos:                  # 当次真跑的部署组合；parametrize 全矩阵 4 id，未列出的 SKIP（k8s e2e focus 语义）
-      - "database-local_registry-remote"
-      - "database-local_registry-local"
-      - "database-remote_registry-remote"
-      - "database-remote_registry-local"
-    gateway_class: "envoy-gateway"    # 平台入口 Gateway 的 GatewayClass（CCE 插件自建同名 class；本地 kind 为自建 class）
-    gateway_install: true             # GatewayClass 缺失时自动调 scripts/gateway 脚本安装 envoy-gateway 控制器；false=缺失即 SKIP（CCE 插件预装形态须显式装插件）
-    gateway_helm_version: "v1.6.1"    # envoy-gateway 控制器版本（chart 资产真源=pytest/scripts/gateway，用例按版本号上传节点）
-    gateway_elb_id_file: "/root/elb-id.txt"  # 安装分支绑 ELB：节点上 ELB 实例 ID 文件（echo <elb-id> > /root/elb-id.txt）
     db_external:                    # db_mode=remote 时的外部数据库连接信息（RDS 语义：不与服务同址的任意 PG）
       host: "192.168.0.141"
       port: 5432
@@ -67,14 +30,10 @@ default:
       password: "${DB_EXT_PASSWORD:-}"
       dbname: "CMDB"                # 【真源=外部库本身】库名大写 CMDB（用户确认）；真跑 DB 探针实际验证
       sslmode: "disable"
+    registry_mode: "remote"         # remote=外部 OCI 仓库（registry_addr/registry_project，节点须先 login）| local=部署集群内 harbor（registry_harbor）
     registry_harbor:                # registry_mode=local 时的仓库与部署输入
       addr: "harbor.sdpworkflow.com"
       project: "sdp"
-      chart_path: "/root/sdp/harbor-27.0.3.tgz"       # env 仓 harbor/harbor-27.0.3.tgz 上传到节点此路径
-      ca_cert_dir: "/root/sdp/certs"                  # 证书产物目录（scripts/cert-build 生成或手工备货；含 harbor.crt/key 与共享 CA）
-      bootstrap_image_registry: ""                    # harbor chart 镜像 bootstrap 仓库；空=registry_addr/registry_project
-      bootstrap_image_project: ""                     # bootstrap 镜像项目；空=bootstrap_image_registry 单段仓库
-      envoy_image: "docker.io/envoyproxy/envoy:distroless-v1.36.3"  # 网关数据面 envoy 引用=EG v1.6.1 默认数据面版本；v1.36.3 经 gateway 预载 DaemonSet 已 retag 进全部节点的 k8s.io 命名空间（IfNotPresent 命中即不拉网；quay 直拉 401、SWR v1.36.4 备货不全）
 
   api:                              # hub API 与浏览器访问
     api_base_url: "https://www.sdpworkflow.com/api/v1"
@@ -94,7 +53,6 @@ default:
     private_host: "192.168.0.25"    # 私网地址；纯内网环境两个都填私网地址
     username: "root"
     password: "${SDP_SSH_PASSWORD:-}"
-    key_filename: "~/.ssh/id_ed25519"  # 纯公钥免密主机填私钥路径；密码认证则留空
     timeout: 10.0
     wait_command_timeout: 60.0      # 远端命令执行超时（秒）
     wait_resources_timeout: 120.0   # 资源恢复轮询超时（秒）
@@ -123,4 +81,18 @@ version_registry:
         main:
           amd: /root/sdp/runner_26.12.0*_amd64*.tar.gz
           arm: /root/sdp/runner_26.12.0*_arm64*.tar.gz
-
+basic_services:                   # linux 基础服务测试（test_linux_basic_services.py 专用）：目标机经 default.ssh 跳板执行；安装器会改系统（repo 迁移、关防火墙），必须用独立测试机
+  node_ip: ""                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
+  yum:                            # ↓ 以下四段 = 安装器 config.yaml 原版字段（env 仓 linux-basic-services），用例运行时渲染上传
+    enable: true
+    iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
+    repo_dir: /var/www/html/yum-repo   # yum 对外仓库持久目录（httpd Alias /repo/）
+  nfs:
+    enable: true
+    data_path: /data/nfs          # nfs 导出目录
+  ntp:
+    enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
+  dns:
+    enable: true
+    domain: ""                    # 托管域名（空则 SKIP）；必须为平台入口域名（web_base_url host）的后缀
+    map_ip: ""                    # 域名解析目标（空则 SKIP）；必须为节点存活 IPv4（占位/虚构值会 FAIL）

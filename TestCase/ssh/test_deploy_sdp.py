@@ -339,8 +339,15 @@ spec:
           port: 80
 """
 
-# harbor 数据面 envoy 镜像（云上：节点直连 quay 已实测可达；本地真源走 localhost:5000 bootstrap）
-HARBOR_ENVOY_IMAGE = "quay.io/envoyproxy/envoy:distroless-v1.36.4"
+# harbor 数据面 envoy 镜像：定版 docker.io v1.36.3（EG v1.6.1 默认数据面版本；
+# gateway 预载 DaemonSet 已 retag 进全部节点的 k8s.io 命名空间，IfNotPresent
+# 命中即不拉网。quay 直拉 401、SWR v1.36.4 备货不全，均为实测。）
+HARBOR_ENVOY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.36.3"
+
+# 平台入口网关安装参数（安装真源=scripts/gateway 三脚本；是否安装由用例
+# 探测 GatewayClass 决定，不进配置）。
+GATEWAY_CLASS = "envoy-gateway"  # CCE 插件与本地 kind 自建同名 class
+GATEWAY_ELB_ID_FILE = "/root/elb-id.txt"  # 安装分支绑 ELB：echo <elb-id> > /root/elb-id.txt
 
 # 节点侧 harbor 镜像拉取可达性（云上多节点）。真源 = env 仓
 # 用例内嵌自包含执行（本节即 harbor-ca-trust DaemonSet 真源，运行期无外部文件依赖）。
@@ -660,14 +667,6 @@ def create_certs(executor: SSHExecutor, namespace: str, timeout: float) -> CertE
 # registry-remote=外部仓库 registry-local=自建Harbor。
 DB_TOKENS = {"local": "database-local", "remote": "database-remote"}
 REGISTRY_TOKENS = {"remote": "registry-remote", "local": "registry-local"}
-COMBO_ORDER: tuple[tuple[str, str], ...] = (
-    ("local", "remote"),
-    ("local", "local"),
-    ("remote", "remote"),
-    ("remote", "local"),
-)
-
-
 def combo_token(db_mode: str, registry_mode: str) -> str:
     """Stable combo token used in ``default.common.active_combos``.
 
@@ -676,8 +675,12 @@ def combo_token(db_mode: str, registry_mode: str) -> str:
     return f"{DB_TOKENS[db_mode]}_{REGISTRY_TOKENS[registry_mode]}"
 
 
-def resolve_db_config(common_config: Any, db_mode: str) -> Any:
-    """Return the effective DbConfig for the combo; SKIP when its block is unconfigured."""
+def resolve_db_config(common_config: Any, db_mode: str, namespace: str) -> Any:
+    """Return the effective DbConfig for the combo; SKIP when its block is unconfigured.
+
+    ``db_mode=local`` 对接 hub chart 默认 value 装出的集群内 PG：探针地址按
+    chart 服务名常量派生 ``postgres.<ns>.svc``（其余连接参数用 DbConfig 模型
+    默认），不进配置。"""
     if db_mode == "remote":
         db = common_config.db_external
         if not db.host:
@@ -685,13 +688,7 @@ def resolve_db_config(common_config: Any, db_mode: str) -> Any:
                 "db_mode=remote but db_external.host is empty (edit config.yaml)"
             )
         return db
-    if not common_config.db_host:
-        pytest.skip("db_mode=local but db_host is empty in default.common")
-    return DbConfig(
-        host=common_config.db_host,
-        port=common_config.db_port,
-        user=common_config.db_user,
-    )
+    return DbConfig(host=f"postgres.{namespace}.svc")
 
 
 def resolve_registry_targets(
@@ -942,22 +939,6 @@ def stock_registry_images(
     return steps
 
 
-def resolve_harbor_bootstrap_base(
-    harbor_cfg: Any, fallback_registry_base: str
-) -> str:
-    """bootstrap 仓库地址：bootstrap_image_registry/project 优先，回落 registry_addr/project。"""
-    base = fallback_registry_base
-    if harbor_cfg.bootstrap_image_registry.strip():
-        parts = (
-            harbor_cfg.bootstrap_image_registry.strip().rstrip("/"),
-            harbor_cfg.bootstrap_image_project.strip().strip("/"),
-        )
-        base = "/".join(part for part in parts if part)
-    if not base:
-        raise RuntimeError("harbor bootstrap image registry is empty")
-    return base
-
-
 def _harbor_already_ready(executor: SSHExecutor, timeout: float) -> bool:
     """harbor release 在且全部 Deployment 副本满员才视为就绪。
 
@@ -998,16 +979,27 @@ def render_harbor_values(
     )
 
 
-def _resolve_envoy_image(harbor_cfg: Any) -> str:
-    """harbor 网关数据面镜像引用：配置项优先（registry_harbor.envoy_image），
-    空 = HARBOR_ENVOY_IMAGE 默认值。quay 不可达的环境经镜像源备货后指向备货 ref。"""
-    configured = getattr(harbor_cfg, "envoy_image", "") or ""
-    return configured.strip() or HARBOR_ENVOY_IMAGE
+def _find_harbor_chart(
+    executor: SSHExecutor, remote_work: str, timeout: float
+) -> str:
+    """节点 remote_work 目录 find harbor chart tgz（资产入节点即用，不写死版本号）。"""
+    probe = executor.execute(
+        f"find {shlex.quote(remote_work)} -maxdepth 1 -name 'harbor-*.tgz' "
+        f"2>/dev/null | head -1",
+        timeout=timeout,
+    )
+    chart = probe.stdout.strip().splitlines()[0] if probe.stdout.strip() else ""
+    if not chart:
+        pytest.skip(
+            f"harbor chart tgz not found under {remote_work} on node "
+            "(upload env repo harbor/harbor-*.tgz there first)"
+        )
+    return chart
 
 
 def _harbor_missing_images(
-    executor: SSHExecutor, harbor_cfg: Any, bootstrap_base: str, storage_class: str,
-    timeout: float,
+    executor: SSHExecutor, harbor_cfg: Any, chart_path: str, bootstrap_base: str,
+    storage_class: str, timeout: float,
 ) -> list[str]:
     """枚举 chart 全部镜像 + envoy 数据面镜像，逐个 manifest inspect；返回缺失清单。
 
@@ -1017,11 +1009,11 @@ def _harbor_missing_images(
     替换有防篡改校验，不带该开关 template/install 直接 fail）。
     """
     values_text = render_harbor_values(harbor_cfg, bootstrap_base, storage_class)
-    envoy_image = _resolve_envoy_image(harbor_cfg)
+    envoy_image = HARBOR_ENVOY_IMAGE
     script = (
         "RT=$(command -v docker >/dev/null 2>&1 && echo docker || echo nerdctl); "
         f"cat > /tmp/harbor-values.yaml <<'HVEOF'\n{values_text}\nHVEOF\n"
-        f"helm template harbor {shlex.quote(harbor_cfg.chart_path)} -n harbor "
+        f"helm template harbor {shlex.quote(chart_path)} -n harbor "
         "-f /tmp/harbor-values.yaml 2>/tmp/harbor-tpl.err "
         "| awk '/^[[:space:]]*image:[[:space:]]/{print $2}' | sort -u "
         "> /tmp/harbor-images.txt; "
@@ -1050,6 +1042,7 @@ def _harbor_missing_images(
 def check_selfhosted_harbor_prerequisites(
     executor: SSHExecutor,
     harbor_cfg: Any,
+    remote_work: str,
     fallback_registry_base: str,
     storage_class: str,
     timeout: float,
@@ -1061,10 +1054,11 @@ def check_selfhosted_harbor_prerequisites(
     与 envoy 数据面镜像已在 bootstrap 仓库（缺镜像 → 安装后 ImagePullBackOff，
     不能等到轮询超时才发现）；③harbor 已就绪则直接复用（跨组合共享设施）。
     """
+    chart = _find_harbor_chart(executor, remote_work, timeout)
     checks = (
-        (harbor_cfg.chart_path, "chart"),
-        (f"{harbor_cfg.ca_cert_dir}/harbor.crt", "harbor.crt"),
-        (f"{harbor_cfg.ca_cert_dir}/harbor.key", "harbor.key"),
+        (chart, "chart"),
+        (f"{CERT_DIR}/harbor.crt", "harbor.crt"),
+        (f"{CERT_DIR}/harbor.key", "harbor.key"),
     )
     guard = executor.execute(
         " ; ".join(
@@ -1085,9 +1079,9 @@ def check_selfhosted_harbor_prerequisites(
         )
     if _harbor_already_ready(executor, timeout):
         return
-    bootstrap_base = resolve_harbor_bootstrap_base(harbor_cfg, fallback_registry_base)
+    bootstrap_base = fallback_registry_base
     missing_images = _harbor_missing_images(
-        executor, harbor_cfg, bootstrap_base, storage_class, timeout
+        executor, harbor_cfg, chart, bootstrap_base, storage_class, timeout
     )
     if missing_images:
         pytest.skip(
@@ -1327,29 +1321,34 @@ echo "warn: no EnvoyProxy CR nor CCE envoy-gateway-config found; resource tune s
 """
 
 
+def _gateway_helm_version() -> str:
+    """EG 版本从仓内 chart 资产文件名派生（资产即版本真源，升版本只换 tgz）。"""
+    charts = sorted(GATEWAY_SCRIPTS_DIR.glob("gateway-helm-*.tgz"))
+    if not charts:
+        raise RuntimeError(f"gateway chart asset missing under {GATEWAY_SCRIPTS_DIR}")
+    return charts[-1].name.removeprefix("gateway-helm-").removesuffix(".tgz")
+
+
 def ensure_platform_gateway(
     executor: SSHExecutor,
     namespace: str,
     hostname: str,
-    gateway_class: str,
-    install_enabled: bool,
-    helm_version: str,
-    elb_id_file: str,
     timeout: float,
     poll_timeout: float,
     interval: float,
 ) -> dict[str, Any]:
-    """平台入口网关部署动作：探测控制器 → 缺失按开关调 pytest/scripts/gateway
+    """平台入口网关部署动作：探测 GatewayClass → 缺失即调 pytest/scripts/gateway
     安装脚本固化安装（镜像预载 → install-gateway.sh：xCRDs 预应用 + helm
     --skip-crds + GatewayClass 兜底）→ 幂等 apply Gateway → 数据面资源收敛 →
     安装形态下 wire-gateway-elb.sh 绑 ELB → address 出来后幂等固化节点 hosts。
 
-    前置：ns 可创建；console-ingress-tls secret 已由 create_certs 建好
-    （Gateway https listener 引用它）；安装分支依赖节点 /root/dockerlogin.txt
-    （SWR 凭据）与 elb_id_file（ELB 实例 ID）。CCE 插件预装形态探测直接命中，
-    不走安装分支（插件自行管 ELB）；gateway_install 开关关闭时缺失即返回未装
-    事实，由调用方带指引 SKIP。返回 {controller_present, installed,
-    gateway_applied, tuned, address, hosts_fixed, steps}。"""
+    是否安装由探测结果决定（class 在=环境已有控制器，直接复用；class 缺=用例
+    自装），不进配置。前置：ns 可创建；console-ingress-tls secret 已由
+    create_certs 建好（Gateway https listener 引用它）；安装分支依赖节点
+    /root/dockerlogin.txt（SWR 凭据）与 GATEWAY_ELB_ID_FILE（ELB 实例 ID）。
+    返回 {controller_present, installed, gateway_applied, tuned, address,
+    hosts_fixed, steps}。"""
+    gateway_class = GATEWAY_CLASS
     evidence: dict[str, Any] = {"steps": []}
     evidence["controller_present"] = False
     evidence["installed"] = False
@@ -1363,13 +1362,9 @@ def ensure_platform_gateway(
     evidence["controller_present"] = controller_present
 
     if not controller_present:
-        if not install_enabled:
-            evidence["gateway_applied"] = False
-            evidence["address"] = None
-            evidence["hosts_fixed"] = False
-            return evidence
         # 安装分支全流程收口在 pytest/scripts/gateway 三脚本（安装真源），
         # 本地资产经 scp 上传节点执行；缺本地资产直接失败，静默跳过 = 假绿
+        helm_version = _gateway_helm_version()
         remote_dir = GATEWAY_REMOTE_DIR
         uploader = executor.execute(f"mkdir -p {shlex.quote(remote_dir)}", timeout=timeout)
         evidence["steps"].append(asdict(uploader))
@@ -1441,16 +1436,11 @@ def ensure_platform_gateway(
     evidence["tuned"] = tune.ok
 
     # 安装形态：数据面 Service 绑 ELB（CCE 云供应商要求显式 elb.id 注解，
-    # 裸 LoadBalancer 不自动建 ELB）；elb_id_file 留空 = 环境自行管理 ELB
+    # 裸 LoadBalancer 不自动建 ELB）；ELB ID 文件为固定节点路径
     if evidence["installed"]:
-        if not elb_id_file:
-            raise RuntimeError(
-                "gateway: install branch requires elb_id_file (config "
-                "gateway_elb_id_file) to bind the envoy Service to an ELB"
-            )
         wire = executor.execute(
             f"bash {GATEWAY_REMOTE_DIR}/wire-gateway-elb.sh "
-            f"--elb-id-file {shlex.quote(elb_id_file)} "
+            f"--elb-id-file {shlex.quote(GATEWAY_ELB_ID_FILE)} "
             f"--gw-ns {shlex.quote(namespace)} --gw-name sdp-gateway "
             f"--timeout {int(poll_timeout)}",
             timeout=poll_timeout,
@@ -1538,6 +1528,7 @@ def deploy_harbor(
     executor: SSHExecutor,
     runtime: str,
     harbor_cfg: Any,
+    remote_work: str,
     fallback_registry_base: str,
     storage_class: str,
     timeout: float,
@@ -1554,8 +1545,9 @@ def deploy_harbor(
     surfaces them as case failure, not SKIP — harbor install is part of the
     combo under test).
     """
-    bootstrap_base = resolve_harbor_bootstrap_base(harbor_cfg, fallback_registry_base)
+    bootstrap_base = fallback_registry_base
     evidence: dict[str, Any] = {"bootstrap": bootstrap_base, "steps": []}
+    chart_path = _find_harbor_chart(executor, remote_work, timeout)
 
     # 0) 已就绪复用：harbor 跨组合共享（clean_sdp 不卸 harbor release），全部副本
     #    满员则跳过 install/gateway/就绪等待三段，仅保留 DNS/login/project 幂等收尾
@@ -1610,7 +1602,7 @@ def deploy_harbor(
             evidence["pull_secret"] = pull_secret
 
             # 2) harbor-tls（cert 产物目录，SAN *.sdpworkflow.com 由 cert-create.sh 保证）
-            cert_dir = shlex.quote(harbor_cfg.ca_cert_dir)
+            cert_dir = shlex.quote(CERT_DIR)
             tls = executor.execute(
                 f"kubectl create secret tls harbor-tls -n harbor "
                 f"--cert={cert_dir}/harbor.crt --key={cert_dir}/harbor.key "
@@ -1626,7 +1618,7 @@ def deploy_harbor(
             gateway_text = (
                 HARBOR_GATEWAY_TEMPLATE.replace("__NAMESPACE__", "harbor")
                 .replace("__EXTERNAL_URL__", harbor_cfg.addr)
-                .replace("__ENVOY_IMAGE__", _resolve_envoy_image(harbor_cfg))
+                .replace("__ENVOY_IMAGE__", HARBOR_ENVOY_IMAGE)
                 .replace("__PULL_SECRET_NAME__", PULL_SECRET_NAME)
             )
             mktemp = executor.execute("mktemp -d", timeout=timeout)
@@ -1663,7 +1655,7 @@ def deploy_harbor(
             )
             install = executor.execute(
                 f"bash {shlex.quote(HARBOR_REMOTE_DIR)}/install-harbor.sh "
-                f"--chart {shlex.quote(harbor_cfg.chart_path)} "
+                f"--chart {shlex.quote(chart_path)} "
                 f"--values {shlex.quote(workdir)}/values.yaml "
                 f"--gateway-yaml {shlex.quote(workdir)}/gateway.yaml "
                 f"--namespace harbor --gateway-name harbor-gateway "
@@ -2484,17 +2476,13 @@ def ensure_bundle_images(
     return steps
 
 
-@pytest.mark.parametrize(
-    "db_mode,registry_mode",
-    COMBO_ORDER,
-    ids=[combo_token(*combo) for combo in COMBO_ORDER],
-)
-def test_deploy_sdp(
+def _run_deploy_combo(
     request: pytest.FixtureRequest,
     db_mode: str,
     registry_mode: str,
     ssh_executor: SSHExecutor,
     ssh_config: Any,
+    node_config: Any,
     common_config: Any,
     api_config: Any,
     version_registry: VersionRegistry,
@@ -2504,18 +2492,12 @@ def test_deploy_sdp(
     """Deploy SDP for one db×registry combo and prove the cluster reached a ready state.
 
     Every combo runs the full clean→deploy→converge cycle on its own (state
-    isolation, combos never depend on each other); the two dimensions live in
-    the parametrize ids per the naming convention, and combo activation is
-    governed by ``default.common.active_combos`` (k8s e2e focus semantics).
+    isolation, combos never depend on each other); the 2×2 matrix is four
+    named test functions below（组合与参数排定，不经配置开关）.
     """
     combo = combo_token(db_mode, registry_mode)
-    if combo not in common_config.active_combos:
-        pytest.skip(
-            f"combo {combo} not in active_combos {common_config.active_combos!r}; "
-            "edit default.common.active_combos to activate it"
-        )
     namespace = api_config.namespace
-    db = resolve_db_config(common_config, db_mode)
+    db = resolve_db_config(common_config, db_mode, namespace)
     registry_addr, registry_project = resolve_registry_targets(
         common_config, registry_mode
     )
@@ -2532,6 +2514,7 @@ def test_deploy_sdp(
         check_selfhosted_harbor_prerequisites(
             ssh_executor,
             common_config.registry_harbor,
+            node_config.remote_work,
             external_registry_base,
             storage_class,
             ssh_config.wait_command_timeout,
@@ -2595,10 +2578,9 @@ def test_deploy_sdp(
         )
 
     cert_evidence: CertEvidence | None = None
-    if common_config.create_cert_secrets:
-        cert_evidence = create_certs(
-            ssh_executor, namespace, ssh_config.wait_command_timeout
-        )
+    cert_evidence = create_certs(
+        ssh_executor, namespace, ssh_config.wait_command_timeout
+    )
 
     # 平台入口网关（A-gateway 部署侧）：控制器探测/安装 + Gateway 幂等 apply +
     # envoy 数据面资源收敛 + 节点 hosts 固化。console-ingress-tls 依赖 certs 先行，
@@ -2608,20 +2590,10 @@ def test_deploy_sdp(
         ssh_executor,
         namespace,
         gateway_hostname,
-        common_config.gateway_class,
-        common_config.gateway_install,
-        common_config.gateway_helm_version,
-        common_config.gateway_elb_id_file,
         ssh_config.wait_command_timeout,
         ssh_config.wait_resources_timeout,
         wait_timing.interval,
     )
-    if not gateway_evidence["controller_present"] and not common_config.gateway_install:
-        pytest.skip(
-            "A-gateway: GatewayClass envoy-gateway missing and gateway_install=false; "
-            "install the CCE Envoy Gateway plugin (or any envoy-gateway control plane) "
-            "or set gateway_install=true"
-        )
     assert gateway_evidence["gateway_applied"], (
         "A-gateway: platform Gateway apply failed (see evidence.gateway.steps)"
     )
@@ -2650,6 +2622,7 @@ def test_deploy_sdp(
             ssh_executor,
             runtime,
             common_config.registry_harbor,
+            node_config.remote_work,
             external_registry_base,
             storage_class,
             ssh_config.wait_command_timeout,
@@ -2827,3 +2800,81 @@ def test_deploy_sdp(
     )
     # 收敛断言全过后记 journal，--resume 据此跳过该组合（包指纹变了记录即失效）
     _record_combo_passed(evidence_writer, combo, packages)
+
+
+# ---------------------------------------------------------------------------
+
+# 2×2 组合矩阵的四个具名用例（参数排定，不经配置开关）；-k 按函数名过滤，
+# 函数名即 combo token（database-local_registry-remote 等）。
+
+
+def test_deploy_sdp_database_local_registry_remote(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """自建 PG × 外部仓库：集群内 PG（chart 默认 value）+ SWR 拉镜像。"""
+    _run_deploy_combo(
+        request, "local", "remote", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+    )
+
+
+def test_deploy_sdp_database_local_registry_local(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """自建 PG × 自建 harbor：集群内 PG + 集群内 harbor 全自建形态。"""
+    _run_deploy_combo(
+        request, "local", "local", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+    )
+
+
+def test_deploy_sdp_database_remote_registry_remote(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """外部 PG × 外部仓库：db_external 连接信息 + SWR 拉镜像。"""
+    _run_deploy_combo(
+        request, "remote", "remote", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+    )
+
+
+def test_deploy_sdp_database_remote_registry_local(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """外部 PG × 自建 harbor：db_external 连接信息 + 集群内 harbor。"""
+    _run_deploy_combo(
+        request, "remote", "local", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+    )
