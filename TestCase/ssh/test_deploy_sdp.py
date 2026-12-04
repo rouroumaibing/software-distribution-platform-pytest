@@ -1716,7 +1716,7 @@ def deploy_harbor(
         # login 前置：harbor 域名证书由共享 CA 签发，节点系统信任库缺 CA 时
         # nerdctl login 直接 x509 unknown authority——幂等安装 CA 后 update-ca-trust
         ca_trust = executor.execute(
-            f"ca={shlex.quote(harbor_cfg.ca_cert_dir)}/ca.crt; "
+            f"ca={shlex.quote(CERT_DIR)}/ca.crt; "
             f"[ -s \"$ca\" ] && cp \"$ca\" /etc/pki/ca-trust/source/anchors/sdp-ca.crt "
             "&& update-ca-trust extract",
             timeout=timeout,

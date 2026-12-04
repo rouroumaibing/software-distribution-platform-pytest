@@ -83,7 +83,8 @@ class SshConfig(BaseModel):
     public_port: int = 22
     private_host: str = ""
     username: str = "root"
-    password: str = ""
+    password: str = ""  # 密码认证填（${VAR:-} 引 .env）；纯公钥免密留空
+    key_filename: str = "~/.ssh/id_ed25519"  # 公钥认证默认私钥；config 不体现，密码认证环境自动回退密码
     timeout: float = 10.0
     wait_command_timeout: float = 60.0
     wait_resources_timeout: float = 120.0

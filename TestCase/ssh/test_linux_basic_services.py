@@ -105,16 +105,19 @@ def basic_services_executor(
         if name in os.environ:
             saved[name] = os.environ.pop(name)
     jump_host, jump_port = ssh_config.target
+    key_path = os.path.expanduser(ssh_config.key_filename) if ssh_config.key_filename else None
     executor = SSHExecutor(
         host=node_ip,
         port=22,
         username=ssh_config.username or None,
         password=ssh_config.password or None,
+        key_filename=key_path,
         timeout=ssh_config.timeout,
         jump_host=jump_host,
         jump_port=jump_port,
         jump_username=ssh_config.username or None,
         jump_password=ssh_config.password or None,
+        jump_key_filename=key_path,
     )
 
     def _connect_and_verify() -> bool:
