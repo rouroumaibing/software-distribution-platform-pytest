@@ -7,6 +7,15 @@
 # default，api/node 段与 PG 直查仍锚定部署节点。
 
 envs:                               # 其他环境的跳板机登记表（可选；查发布进展用）
+  basic-services:                   # linux 基础服务测试节点（test_linux_basic_services.py 专用；独立于部署节点——安装器会改系统：repo 迁移、关防火墙）
+    ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
+      public_host: ""               # 测试节点公网地址（RedHat 系：systemd + yum，root 可登）
+      public_port: 22
+      private_host: ""
+      username: "root"
+      password: "${SDP_SSH_BASIC_PASSWORD:-}"
+      key_filename: "~/.ssh/id_ed25519"
+      timeout: 10.0
   cloud:
     ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
       public_host: ""               # 该环境跳板机公网地址
