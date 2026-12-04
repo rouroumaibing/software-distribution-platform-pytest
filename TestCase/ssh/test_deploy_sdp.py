@@ -2852,9 +2852,9 @@ def _run_deploy_combo(
             # 同键覆盖环境级 helm_extra_sets（追加在后，后者生效）
             plan.helm_sets.extend(
                 (
-                    ("--set", "artifact.storageClassName="),
-                    ("--set", "artifact.accessModes={ReadWriteMany}"),
-                    ("--set", "artifact.pvcEnabled=true"),
+                    "--set", "artifact.storageClassName=",
+                    "--set", "artifact.accessModes={ReadWriteMany}",
+                    "--set", "artifact.pvcEnabled=true",
                 )
             )
         plans.append(plan)
