@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Acceptance tests for the software distribution platform: api, ssh and ui layers."
 requires-python = ">=3.10"
 dependencies = [
-    "testkit @ git+https://github.com/rouroumaibing/Pytest.git@234c8e769ed38e08b610227ce0d2c03786d39c72",
+    "testkit @ git+https://github.com/rouroumaibing/Pytest.git@247e145fc71684e7bd6d11708cbb501461af37aa",
     "pytest>=7.4",
     "pytest-playwright>=0.5",
     "requests>=2.28",
