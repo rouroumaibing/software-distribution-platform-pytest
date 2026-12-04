@@ -425,8 +425,8 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | `clean_sdp` | 本用例（T2R+T2U 清理计划） |
 | `create_certs` | 本用例 CERT_SECRET_PLAN（证书文件真源=cert-build 产物） |
 | `deploy_postgresql` | 安装真源=本仓 `scripts/postgresql/install-postgresql.sh`（apply + 收敛等待 + 超时诊断）；manifest 模板内嵌本用例 |
-| `deploy_harbor` | 安装收口真源=本仓 `scripts/harbor/install-harbor.sh`；values/gateway 真源=`deploy-local.sh` harbor 段 + `harbor/values.yaml` + `harbor/harbor-gateway.yaml`（经 `render_harbor_values`/`HARBOR_GATEWAY_TEMPLATE` 渲染上传） |
-| `ensure_platform_gateway` | 安装真源=本仓 `scripts/gateway/` 三脚本 + chart tgz（镜像预载/安装/ELB 绑定）；Gateway 本体为本用例内嵌模板（本地 kind 形态真源=env 仓 `local-kind-dev/deploy/gateway-sdp.yaml`） |
+| `deploy_harbor` | 安装收口真源=本仓 `scripts/harbor/install-harbor.sh`；values/gateway 真源=env `harbor/values.yaml` + `harbor/harbor-gateway.yaml`（经 `render_harbor_values`/`HARBOR_GATEWAY_TEMPLATE` 渲染上传） |
+| `ensure_platform_gateway` | 安装真源=本仓 `scripts/gateway/` 三脚本 + chart tgz（镜像预载/安装/ELB 绑定）；Gateway 本体为本用例内嵌模板 |
 | `ensure_pull_secret` | pg_phase 的 SA patch 语义 |
 | `ensure_registry_image` / `stock_registry_images` | hub 仓 `scripts/sdp-node-ops.sh` stock |
 | `ensure_certs` | 生成真源=本仓 `scripts/cert-build/`（self-signed-ca-cert.sh 单组件补签；cert-create.sh 四组件一次性编排，节点手工初始化用）；env 仓 cert-build 为上游同源 |
@@ -458,7 +458,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | A5 | running 镜像 == 包内 chart `imageAddr` 声明（不可变 tag=版本+构建时间戳） | 解包后从 chart values 解析引用，与 kubectl 实测镜像等值比较 | docs 仓 VERSIONING.md §3 | 解析/断言已实现；新 tag 形态真跑【未运行验证】（云重建后） |
 | A6 | 三组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
 | A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | env 仓 postgres.yaml | 已实测（local 两组合） |
-| A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | env 仓 deploy-local.sh harbor 段 | 已实测（local 两组合） |
+| A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | 本仓 scripts/harbor/install-harbor.sh | 已实测（local 两组合） |
 | A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | 云上部署前置预检 | 已实测（配置未指定时不触发） |
 | A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
 | A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |

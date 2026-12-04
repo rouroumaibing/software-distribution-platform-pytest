@@ -558,7 +558,7 @@ def clean_sdp(
     return evidence
 
 
-# ---------- 证书 secret 重建（真源：env 仓 local-kind-dev/deploy-local.sh 接线） ----------
+# ---------- 证书 secret 重建（secret plan 内嵌于本用例 CERT_SECRET_PLAN） ----------
 CERTS_DIR = "/root/sdp/certs"
 # (secret 名, 类型, ((secret key, 证书文件名), ...))；key 命名是 chart volume 挂载契约，禁改
 CERT_SECRET_PLAN: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
@@ -1330,8 +1330,7 @@ def _upload_script(
 # 平台统一入口 Gateway（GatewayClass 由安装分支兜底创建或 CCE 插件预建；
 # 控制器按 listeners 自动创建独享型 ELB；hub/console/runner 三仓 chart 自带
 # HTTPRoute parentRef 到本 Gateway，无需在此重复声明）。
-# 本地 kind 形态（GatewayClass/EnvoyProxy 自建、8443 端口映射）真源是
-# env 仓 local-kind-dev/deploy/gateway-sdp.yaml，不入本用例。
+# 本模板是平台入口 Gateway 唯一真源。
 PLATFORM_GATEWAY_YAML_TEMPLATE = """\
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -1636,7 +1635,7 @@ def deploy_harbor(
 ) -> dict[str, Any]:
     """Install self-hosted harbor and prepare node-side push/pull access.
 
-    真源 = env 仓 deploy-local.sh harbor 段（bitnami chart 27.0.3、admin 口令随机生成
+    真源 = 本仓 scripts/harbor/install-harbor.sh（bitnami chart 27.0.3、admin 口令随机生成
     从 harbor-core-envvars 取回、独立 harbor-gateway 网关暴露）。云上差异点走参数：
     chart 镜像经 bootstrap 仓库备货（global.imageRegistry），envoy 数据面直拉 quay，
     节点 DNS 经 /etc/hosts 指网关 svc ClusterIP（本地真源是 CoreDNS rewrite，kind 专属）。
@@ -2464,7 +2463,7 @@ def check_prerequisites(
 # （与 build.sh/chart 同源），上游兜底引用见 sdp-node-ops.sh stock
 PG_IMAGE_TAG = "16-alpine"  # PG manifest 模板与 sdp-node-ops.sh stock 同源版本
 PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（单一真源 = env 仓 public-images/postgres_16-alpine.tar，上传到节点此路径）
-HARBOR_READY_POLL_TIMEOUT = 600.0  # env 真源 deploy-local.sh：harbor pods ready 最长 600s
+HARBOR_READY_POLL_TIMEOUT = 600.0  # harbor pods ready 最长 600s
 
 
 def ensure_registry_image(

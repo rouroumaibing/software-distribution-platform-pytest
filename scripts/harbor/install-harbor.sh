@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # 自建 Harbor 安装（部署用例 registry_mode=local 的安装动作真源；
-# 参考真源=env 仓 local-kind-dev/deploy-local.sh stage_harbor，云上差异点：
-# 无 nodePort 固定 patch（kind extraPortMappings 专属）、无 CoreDNS rewrite
-# 与口令/项目初始化（用例侧 /etc/hosts + login 流程承接））。
+# 实现真源=本脚本 + env/harbor/values.yaml + env/harbor/harbor-gateway.yaml；
+# 不依赖 kind nodePort patch 与 CoreDNS rewrite，口令/项目初始化由用例侧 /etc/hosts + login 流程承接。
 # values/gateway-yaml 由调用方渲染上传（镜像地址/域名/存储类可变），
 # 本脚本固化「helm 安装 + pods 收敛 + 网关 apply + 数据面 svc 发现 + Programmed 等待」；
 # 幂等可重入（helm upgrade --install、kubectl apply、重复等待均无副作用）。
