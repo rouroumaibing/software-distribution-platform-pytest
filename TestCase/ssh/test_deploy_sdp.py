@@ -2365,6 +2365,16 @@ def ensure_certs(
         )
 
 
+@dataclass
+class Prereqs:
+    """check_prerequisites 的探测结果：调用方不再重复探测，也无需记忆元组顺序。"""
+
+    version: str
+    arch: str
+    runtime: str
+    packages: dict[str, PackageCandidate]
+
+
 def check_prerequisites(
     executor: SSHExecutor,
     registry: VersionRegistry,
@@ -2372,20 +2382,21 @@ def check_prerequisites(
     registry_project: str,
     namespace: str,
     timeout: float,
-    skip_login_probe: bool = False,
+    registry_login_probe: bool = True,
     domainname: str = "",
-) -> tuple[str, str, str, dict[str, PackageCandidate]]:
+) -> Prereqs:
     """Probe all read-only prerequisites; SKIP on any missing item.
 
-    Returns ``(version, arch, runtime, packages)`` so the caller never repeats a
-    probe. Credential-helper setups are accepted without inspecting secrets: the
-    push step itself proves whether the stored credential works. ``skip_login_probe``
-    covers registry_mode=local: node login to the not-yet-installed harbor
-    happens inside deploy_harbor, so a pre-install probe would always fail. The
-    database probe is NOT part of prerequisites — its timing depends on db_mode
-    (remote: before deployment; local: after deploy_postgresql) and runs
-    in the case body instead. ``domainname`` feeds ensure_certs' certificate
-    SANs (public domain of the entry URL).
+    Returns a :class:`Prereqs` so the caller never repeats a probe.
+    Credential-helper setups are accepted without inspecting secrets: the
+    push step itself proves whether the stored credential works.
+    ``registry_login_probe=False`` covers registry_mode=local: node login to
+    the not-yet-installed harbor happens inside deploy_harbor, so a
+    pre-install probe would always fail. The database probe is NOT part of
+    prerequisites — its timing depends on db_mode (remote: before deployment;
+    local: after deploy_postgresql) and runs in the case body instead.
+    ``domainname`` feeds ensure_certs' certificate SANs (public domain of the
+    entry URL).
     """
     version = resolve_target_version(registry)
     arch = resolve_arch(executor)
@@ -2429,7 +2440,7 @@ def check_prerequisites(
     except RuntimeError as exc:
         pytest.skip(f"container runtime not available on node: {exc}")
 
-    if not skip_login_probe:
+    if registry_login_probe:
         config = executor.execute(
             'cat "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>/dev/null || true',
             timeout=timeout,
@@ -2629,14 +2640,14 @@ def _run_deploy_combo(
     cert_domainname = (urlparse(common_config.web_base_url).hostname or "").removeprefix(
         "www."
     )
-    version, arch, runtime, packages = check_prerequisites(
+    prereqs = check_prerequisites(
         ssh_executor,
         version_registry,
         registry_addr,
         registry_project,
         namespace,
         ssh_config.timeout,
-        skip_login_probe=(registry_mode == "local"),
+        registry_login_probe=(registry_mode != "local"),
         domainname=cert_domainname,
     )
 
@@ -2667,11 +2678,11 @@ def _run_deploy_combo(
 
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
     if request.config.getoption("--resume", default=False) and _combo_passed_before(
-        evidence_writer, combo, packages
+        evidence_writer, combo, prereqs.packages
     ):
         pytest.skip(
             f"resume: combo {combo} already PASSED with package stamp "
-            f"{_packages_stamp(packages)!r}"
+            f"{_packages_stamp(prereqs.packages)!r}"
         )
 
     clean_evidence: CleanEvidence | None = None
@@ -2748,7 +2759,7 @@ def _run_deploy_combo(
     if registry_mode == "local":
         harbor_evidence = deploy_harbor(
             ssh_executor,
-            runtime,
+            prereqs.runtime,
             common_config.registry_harbor,
             node_config.remote_work,
             external_registry_base,
@@ -2785,8 +2796,8 @@ def _run_deploy_combo(
     stock_steps.extend(
         ensure_bundle_images(
             ssh_executor,
-            runtime,
-            packages["hub"].path,
+            prereqs.runtime,
+            prereqs.packages["hub"].path,
             registry_base,
             ssh_config.wait_command_timeout,
         )
@@ -2794,7 +2805,7 @@ def _run_deploy_combo(
     stock_steps.extend(
         ensure_registry_image(
             ssh_executor,
-            runtime,
+            prereqs.runtime,
             pg_image_ref,
             registry_base,
             pg_stock,
@@ -2830,11 +2841,11 @@ def _run_deploy_combo(
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
     for component in COMPONENTS:
-        pkg = packages[component]
+        pkg = prereqs.packages[component]
         selected[component] = pkg.path
 
         longname = f"software-distribution-platform-{component}"
-        listing = verify_package(ssh_executor, pkg, longname, version)
+        listing = verify_package(ssh_executor, pkg, longname, prereqs.version)
         assert listing.ok, f"A2: tar -tzf failed for {pkg.path}: {listing.stderr.strip()}"
         assert f"charts/{longname}/" in listing.stdout, f"A2: chart missing in {pkg.path}"
         assert (
@@ -2871,7 +2882,7 @@ def _run_deploy_combo(
     commit_evidence: dict[str, DeployEvidence] = {}
     for plan in plans:
         result = commit_deployment(
-            ssh_executor, plan, runtime, ssh_config.wait_command_timeout
+            ssh_executor, plan, prereqs.runtime, ssh_config.wait_command_timeout
         )
         commit_evidence[plan.component] = result
         steps.extend(result.steps)
@@ -2939,9 +2950,9 @@ def _run_deploy_combo(
             "combo": combo,
             "db_mode": db_mode,
             "registry_mode": registry_mode,
-            "version": version,
-            "arch": arch,
-            "runtime": runtime,
+            "version": prereqs.version,
+            "arch": prereqs.arch,
+            "runtime": prereqs.runtime,
             "namespace": namespace,
             "registry": {"addr": registry_addr, "project": registry_project},
             "pull_secret": pull_secret,
@@ -2968,7 +2979,7 @@ def _run_deploy_combo(
         },
     )
     # 收敛断言全过后记 journal，--resume 据此跳过该组合（包指纹变了记录即失效）
-    _record_combo_passed(evidence_writer, combo, packages)
+    _record_combo_passed(evidence_writer, combo, prereqs.packages)
 
 
 # ---------------------------------------------------------------------------

@@ -249,13 +249,18 @@ def ensure_certs(executor, namespace, domainname, timeout) -> None:
     部分会留下「新 CA × 旧组件证书」混合体，BackendTLSPolicy 以各 secret 的
     ca.crt 验证组件证书即 CERTIFICATE_VERIFY_FAILED（入口 503）。"""
 
-def check_prerequisites(executor, registry, registry_addr, registry_project, namespace, timeout, skip_login_probe: bool, domainname: str = "") -> tuple[str, str, str, dict[str, PackageCandidate]]:
+@dataclass
+class Prereqs:
+    """check_prerequisites 的探测结果（version/arch/runtime/packages）。"""
+
+
+def check_prerequisites(executor, registry, registry_addr, registry_project, namespace, timeout, registry_login_probe: bool = True, domainname: str = "") -> Prereqs:
     """校验部署链硬依赖工具（ensure_node_tools，arch 解析后即查）、kubectl（CCE
     节点自带件，缺失 SKIP）、registry 登录态、容器运行时、三包就位、证书在位
-    （ensure_certs，缺失按组件自动补签）；返回 (version, arch, runtime, packages)。
+    （ensure_certs，缺失按组件自动补签）；返回 Prereqs（调用方按属性取，不记元组顺序）。
     登录态读 ${DOCKER_CONFIG:-$HOME/.docker}/config.json 的
     auths/credHelpers/credsStore（credential helper 场景不验秘钥，push 自证）；
-    skip_login_probe 用于 harbor 组合——登录发生在 deploy_harbor 内；
+    registry_login_probe=False 用于 harbor 组合——登录发生在 deploy_harbor 内；
     domainname = 证书 SAN 公开域名（入口 URL host 去 www. 前缀）。"""
 
 
@@ -395,7 +400,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 1. `resolve_db_config` / `resolve_registry_targets` 收敛生效连接信息（db_mode=local 的探针地址派生 `postgres.<ns>.svc`，对接 chart 默认 value，不进配置）。
 2. harbor 组合先过 `check_selfhosted_harbor_prerequisites` 三层 guard（bootstrap 仓库取 common 层，鸡生蛋消解）。
-3. `check_prerequisites` 只读前置检查（harbor 组合 `skip_login_probe=True`），任一缺失即 SKIP，不假绿。
+3. `check_prerequisites` 只读前置检查（harbor 组合 `registry_login_probe=False`），任一缺失即 SKIP，不假绿。
 4. `--resume` 且 journal 命中（已 PASS 且包指纹一致）→ SKIP。
 5. `clean_before_install` → `clean_sdp` → A0 断言（清理永远全做，不因续跑跳过）。
 6. `create_certs`（5 个 TLS/CA secret 幂等重建，恒执行——测试环境统一 cert-build 证书）
