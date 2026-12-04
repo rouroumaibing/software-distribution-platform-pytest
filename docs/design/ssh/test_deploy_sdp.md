@@ -128,8 +128,8 @@ sequenceDiagram
 
     T->>C: server/path/storage/pv_name
     T->>N: A-nfs 前置：部署节点 → 2049 TCP 探测（部署节点与集群同 VPC，节点侧可达是集群侧挂载必要前提）
-    T->>K: clean_sdp（删 PVC；静态 PV 为 Delete 策略，随 PVC 删除回收）
-    T->>K: apply_artifact_nfs_pv（幂等重建 Available 态 PV，vers=4.1 只走 2049）
+    T->>K: clean_sdp（删 PVC）
+    T->>K: apply_artifact_nfs_pv（先删同名旧 PV 再 apply 全新 Available 态，vers=4.1 只走 2049）
     T->>K: helm --set artifact.storageClassName= / accessModes={ReadWriteMany} / pvcEnabled=true（同键覆盖环境级 extras）
     T->>K: wait_converged（挂载失败 → hub 副本起不来，A6 兜底）
     T->>K: get_artifacts_pvc：Bound + volumeName==pv_name + 含 ReadWriteMany（A-nfs）
@@ -138,7 +138,7 @@ sequenceDiagram
 设计约束与取舍：
 
 1. **PV 由用例内嵌模板渲染 apply（SSOT 不下沉）**：server/path/storage/pv_name 全部来自 `common.artifact_nfs` 配置，仓内不存第二份 manifest——与 Gateway 本体同一约定（manifest/values 类可变输入由用例渲染上传）。
-2. **reclaimPolicy=Delete 而非 Retain**：组合独立全量重跑（clean 删 PVC）时 PV 对象随之回收，下次 apply 重建即重绑；制品数据真身在 NFS 服务端目录（basic-services 安装器 `data_path` 下的 `path` 子目录），PV 对象删除不触及数据。Retain 会让重跑卡在 Released 态无法重绑。
+2. **reclaimPolicy=Retain + apply 前主动删同名 PV**：NFS 没有 deleter 插件，Delete 会在 PVC 删除时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态、PVC 永久 Pending。改用 Retain，并在 apply 前 force delete 同名旧 PV（清 Released/Failed 状态与旧 claimRef），每次重跑得到全新 Available PV。制品数据真身在 NFS 服务端目录（basic-services 安装器 `data_path` 下的 `path` 子目录），PV 对象删除不触及数据。
 3. **挂载面只走 2049**：mountOptions `vers=4.1`，不依赖 rpcbind/mountd 端口面；NFS 导出面为任意主机可挂载。
 4. **helm 三键同键覆盖**：追加在环境级 `helm_extra_sets`（云上默认 `pvcEnabled=false` 关制品面）之后，仅 hub 计划注入——storageClassName 置空脱离动态供给、RWX 满足多副本 filesystem 的 chart 护栏、开 PVC 挂载。
 5. **绑定锚定**：A-nfs 断言 PVC `volumeName == pv_name`——证明绑的是 NFS 那块盘而非任意可用卷；配合 A6（挂载失败副本起不来）构成"供给正确 × 消费可用"双面闭环。
@@ -381,9 +381,10 @@ def check_artifact_nfs_reachable(executor, server: str, timeout) -> tuple[bool, 
     节点侧可达是集群侧挂载必要前提；不通为确定性错误，早失败）。"""
 
 def apply_artifact_nfs_pv(executor, nfs: ArtifactNfsConfig, timeout) -> SSHResult:
-    """幂等 apply 制品静态 PV（server/path/storage/pv_name 由 config 渲染，
-    SSOT 不下沉）；reclaimPolicy=Delete——组合重跑时 PV 随 PVC 删除回收重建，
-    制品数据真身在 NFS 服务端目录不受影响；mountOptions vers=4.1 只走 2049。"""
+    """重建制品静态 PV（server/path/storage/pv_name 由 config 渲染，SSOT 不下沉）：
+    先 force delete 同名旧 PV 再 apply 全新对象（NFS 无 deleter 插件，Delete 策略
+    会把 PV 打成 Failed），reclaimPolicy=Retain；制品数据真身在 NFS 服务端目录，
+    PV 对象删除不受影响；mountOptions vers=4.1 只走 2049。"""
 
 def get_artifacts_pvc(executor, namespace, timeout) -> dict:
     """读制品 PVC 绑定态（kubectl get pvc -o json，按 *-artifacts 后缀唯一匹配）：
@@ -468,6 +469,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-04 | 修正制品静态 PV 重跑策略：`reclaimPolicy` 由 Delete 改 Retain，apply 前主动 force delete 同名旧 PV（清 Released/Failed 与旧 claimRef）再建全新 Available 态；`helm_sets` 三键覆盖改为扁平字符串序列 | 组合全量首跑暴露：NFS 无 deleter 插件，Delete 在 clean 删 PVC 时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态 → PVC 永久 Pending、hub 副本 Pending；另 artifact-nfs 的 `--set` 被写成嵌套 tuple，`shlex.quote` 报 TypeError |
 | 2026-12-04 | 全量执行顺序按 marker 分层固化：周边服务（mutating）→ SDP 部署（destructive）→ 其余验收层，层内保留收集顺序，两种门控模式下均生效 | 用户要求周边依赖服务先跑、SDP 部署后跑 |
 | 2026-12-04 | registry 登录态维持环境预配置：用例只读检查 `~/.docker/config.json` 的 host 条目存在性，不读取节点凭据文件、不代做登录；曾新增 `ensure_registry_login` 消费 `/root/dockerlogin.txt` 的方案已整体撤销 | 用户裁定登录步骤就要配置好，用例不接管登录 |
 | 2026-12-04 | 新增存储对接场景（artifact-nfs 组合，§2.6）：具名用例 `…_artifact_nfs` + `_run_deploy_combo(artifact_nfs=)` 正交轴；新增 `check_artifact_nfs_reachable` / `apply_artifact_nfs_pv` / `get_artifacts_pvc` 三 helper 与 A-nfs 断言（PV 幂等 apply + helm 三键同键覆盖 + PVC volumeName/RWX 锚定）；config 增 `common.artifact_nfs`（server/path/storage/pv_name，server 空 = 组合 SKIP）；PV 用例内嵌渲染（SSOT 不下沉），reclaimPolicy=Delete 支撑组合独立重跑 | 用户裁定 hub 制品盘对接部署节点侧 NFS 服务（形态 A；postgres 留 EVS、制品功能从 pvcEnabled=false 关闭态转 NFS 承接）；探针证实 2049 集群侧已可达 |

@@ -729,13 +729,21 @@ def check_artifact_nfs_reachable(
 
 
 def apply_artifact_nfs_pv(executor: SSHExecutor, nfs: Any, timeout: float) -> SSHResult:
-    """幂等 apply 制品静态 PV manifest（server/path/storage/pv_name 由 config 渲染，
-    SSOT 不下沉——不落仓内 manifest 文件）。
+    """重建制品静态 PV（server/path/storage/pv_name 由 config 渲染，SSOT 不下沉）。
 
-    reclaimPolicy=Delete 是刻意的：组合独立全量重跑（clean 删 PVC）时 PV 对象
-    随 PVC 删除而回收，下次 apply 重建即可重绑；制品数据真身在 NFS 服务端目录，
-    PV 对象删除不触及数据。
+    NFS 没有 deleter 插件：reclaimPolicy=Delete 会在 PVC 删除时把 PV 打成 Failed
+    （no deletable volume plugin matched），同名 re-apply 因 spec 未变不会清状态。
+    用 Retain，并在 apply 前主动删同名旧 PV（清 Released/Failed 状态与旧 claimRef），
+    保证组合每次重跑得到全新 Available PV。制品数据真身在 NFS 服务端目录，PV
+    对象删除不触及数据。
     """
+    deleted = executor.execute(
+        f"kubectl delete pv {shlex.quote(nfs.pv_name)} "
+        "--ignore-not-found --force --grace-period=0",
+        timeout=timeout,
+    )
+    if not deleted.ok:
+        return deleted
     manifest = (
         "apiVersion: v1\n"
         "kind: PersistentVolume\n"
@@ -746,7 +754,7 @@ def apply_artifact_nfs_pv(executor: SSHExecutor, nfs: Any, timeout: float) -> SS
         f"    storage: {nfs.storage}\n"
         "  accessModes:\n"
         "    - ReadWriteMany\n"
-        "  persistentVolumeReclaimPolicy: Delete\n"
+        "  persistentVolumeReclaimPolicy: Retain\n"
         '  storageClassName: ""\n'
         "  mountOptions:\n"
         "    - vers=4.1\n"
@@ -2686,8 +2694,8 @@ def _run_deploy_combo(
             f"{clean_evidence.leftover_pvcs}"
         )
 
-    # NFS 制品 PV（artifact_nfs 组合）：clean 删 PVC 后旧 PV（Delete 策略）已被
-    # 回收，此处重建全新 Available 态，helm install 的制品 PVC 才能即时绑定
+    # NFS 制品 PV（artifact_nfs 组合）：clean 删 PVC 后先清旧 PV 再建全新 Available
+    # 态，helm install 的制品 PVC 才能即时绑定
     if artifact_nfs:
         pv_apply = apply_artifact_nfs_pv(
             ssh_executor, nfs_cfg, ssh_config.wait_command_timeout
