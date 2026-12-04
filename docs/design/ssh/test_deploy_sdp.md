@@ -13,7 +13,7 @@
 起点状态：
 
 - `config.yaml` 的 `version_registry` 段登记三组件包路径（远端 glob），顶层键即目标版本身份；本文档中的 `<version>` 是版本身份占位符，后续版本变化只改配置与包路径，不改本文档结构。
-- `envs.<name>.ssh` 登记目标跳板机，`default.ssh` 恒为 SDP 部署节点（api 域名与 PG 直查锚定它）；`--testkit-env=<name>` 深合并只覆盖 ssh 段。
+- `node_pool.yaml` 的 `environments.<name>.ssh` 登记目标跳板机，`default.ssh` 恒为 SDP 部署节点（api 域名与 PG 直查锚定它）；`--testkit-env=<name>` 由 conftest 深合并只覆盖 ssh 段。
 - env 仓 `run.sh` 固化部署链语义（解压 → load/tag/push → `helm upgrade --install`）；本用例与它无调用关系，以 Python 函数经 SSH 执行同构的原子命令（见 §2.5）。
 - 运行期开关：`clean_before_install`（安装前清理）、`helm_extra_sets`（环境级附加 `--set`）；组合矩阵为四个具名用例函数（不经配置开关）；`--resume` 为 CLI 选项。证书 secret 重建恒执行、自建 PG 探针地址与 gateway/harbor 安装参数均由代码派生/常量（不进配置）。
 

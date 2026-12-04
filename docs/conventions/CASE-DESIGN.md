@@ -73,8 +73,8 @@ pytest ssh --allow-mutate --resume   # 断点续跑：仅跳过已 PASS 且包�
 
 配置统一走仓库根 `config.yaml`（入库文件，密码只写 `${VAR:-}` 引用，真值放
 gitignored 的 `.env`；字段映射与注释即权威说明）。`default.ssh` 是 SDP 部署
-节点：默认跑用例的目标，api 域名与 PG 直查都锚定它。多环境在顶层 `envs:`
-下按名字登记其他环境的跳板机（软件发布过去之后上去查进展），只覆盖 `ssh`
+节点：默认跑用例的目标，api 域名与 PG 直查都锚定它。多环境在 `node_pool.yaml`
+顶层 `environments:` 下按名字登记其他环境的跳板机（软件发布过去之后上去查进展），只覆盖 `ssh`
 段：
 
 - Hub 登录凭据：`api.user` / `api.password`
@@ -82,8 +82,8 @@ gitignored 的 `.env`；字段映射与注释即权威说明）。`default.ssh` 
   PG pod（`api.pg_pod` 留空自动发现）；节点没装 kubectl 时报错
 - SSH 环境部署：`ssh.public_host` / `ssh.public_port` / `ssh.private_host` /
   `ssh.username` / `ssh.password`（公网优先，私网固定 22 端口）
-- 环境选择：`--testkit-env=<name>` 取顶层 `envs.<name>` 覆盖 `ssh` 段（查
+- 环境选择：`--testkit-env=<name>` 取 `node_pool.yaml` 的 `environments.<name>` 覆盖 `ssh` 段（查
   其他环境发布进展），api/node 段与 PG 直查仍锚定部署节点；env 未登记时
-  直接报错（列出可用名），缺省读 `default`
+  直接报错（列出可用名），缺省、显式 `default` 与 `TESTKIT_ENV` 空值均读 `default`
 
 前置不满足时相关 fixture 明确 SKIP，不产生假绿。

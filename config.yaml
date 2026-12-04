@@ -1,12 +1,3 @@
-envs:                               # 其他环境的跳板机登记表（可选；查发布进展用）
-  cloud:
-    ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
-      public_host: ""               # 该环境跳板机公网地址
-      public_port: 30033
-      private_host: ""              # 该环境跳板机私网地址
-      username: "root"
-      password: "${SDP_SSH_CLOUD_PASSWORD:-}"
-
 default:
   common:
     web_base_url: "https://www.sdpworkflow.com"
@@ -101,3 +92,9 @@ basic_services:                   # linux 基础服务测试（test_linux_basic_
     enable: true
     domain: ""                    # 空 = 用例自动派生（平台入口域名 web_base_url host，规格权威）
     map_ip: ""                    # 空 = 用例自动派生（集群实测 sdp-gateway 入口地址，实测现实）
+k8s_install:                      # ECS 通用 k8s 安装（test_install_k8s.py 专用）：1 master + 1 node；机器从 node_pool.yaml 按 type 选，脚本上传目标机执行会改系统，必须用独立空机器
+  pod_cidr: "10.0.0.0/16"
+  service_cidr: "10.247.0.0/16"
+  k8s_repo: "https://pkgs.k8s.io/core:/stable:/v1.33/rpm"
+  containerd_repo: "https://download.docker.com/linux/centos/docker-ce.repo"
+  monitoring: false               # true = master 额外装 Prometheus + Hubble dashboard

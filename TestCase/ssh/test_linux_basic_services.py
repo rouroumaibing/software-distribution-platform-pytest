@@ -8,8 +8,8 @@ behavior on the node. Installer reruns are idempotent (managed-mark cleanup
 then reinstall), so tests stay order-independent.
 
 Oracle independence (判定权独立): the installer's config is RENDERED at
-runtime from ``envs.basic-services.basic_services`` — the single environment
-authority — and never committed. Assertions are layered by authority:
+runtime from the top-level ``basic_services`` section of ``config.yaml`` —
+the single authority — and never committed. Assertions are layered by authority:
 
 - protocol truth (independent): systemd active / HTTP 200 / ntpdate answer /
   showmount export listing;

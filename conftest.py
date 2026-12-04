@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import yaml
 from testkit import ConfigRegistry
+from testkit.config.loader import load_env_file, substitute_placeholders
 from testkit.logging_setup import get_effective_level, setup_logging
 from testkit.ssh.executor import SSHExecutor
 from testkit.utils.wait import WaitHelper
@@ -27,6 +28,7 @@ from common.config_models import (
     BasicServicesConfig,
     CommonConfig,
     NodeConfig,
+    NodePoolConfig,
     SshConfig,
     VersionRegistry,
 )
@@ -38,18 +40,51 @@ _REGISTRIES: dict[str, ConfigRegistry] = {}
 
 
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+NODE_POOL_PATH = PROJECT_ROOT / "node_pool.yaml"
+
+
+def _read_node_pool() -> NodePoolConfig:
+    """Read the node pool; environment ssh placeholders resolve from .env first."""
+    if not NODE_POOL_PATH.exists():
+        raise FileNotFoundError(f"node_pool.yaml not found at {NODE_POOL_PATH}")
+    load_env_file(PROJECT_ROOT / ".env")
+    document = yaml.safe_load(NODE_POOL_PATH.read_text(encoding="utf-8")) or {}
+    if not isinstance(document, dict):
+        raise TypeError(
+            f"node_pool.yaml root must be a mapping, got {type(document).__name__}"
+        )
+    return NodePoolConfig.model_validate(substitute_placeholders(document, os.environ))
+
+
+def _active_env(request: pytest.FixtureRequest) -> str | None:
+    """环境名单一入口：None/空串/显式 default 都归一为「无覆盖」。"""
+    env = request.config.getoption("--testkit-env", default=None) or os.environ.get(
+        "TESTKIT_ENV"
+    )
+    return None if not env or env == "default" else env
 
 
 def _assert_env_exists(env: str) -> None:
-    """env 名必须在 config.yaml 顶层 envs 里登记过，防止拼错静默回落 default。"""
-    document = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
-    envs = document.get("envs") or {}
-    if not isinstance(envs, dict) or env not in envs:
+    """env 名必须在 node_pool.yaml environments 里登记过，防止拼错静默回落 default。"""
+    envs = _read_node_pool().environments
+    if env not in envs:
         available = ", ".join(sorted(envs)) or "(none)"
         raise RuntimeError(
-            f"env '{env}' not registered in {CONFIG_PATH} top-level 'envs' section "
+            f"env '{env}' not registered in {NODE_POOL_PATH} 'environments' "
             f"(available: {available})"
         )
+
+
+def _merge_ssh_overlay(base: SshConfig, overlay: dict[str, object]) -> SshConfig:
+    """Apply sparse environment overrides without inheriting model defaults."""
+    merged: dict[str, object] = base.model_dump()
+    for key, value in overlay.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = {**current, **value}
+        else:
+            merged[key] = value
+    return SshConfig.model_validate(merged)
 
 
 def _read_common_toggles() -> dict[str, Any]:
@@ -115,9 +150,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
-    env = request.config.getoption("--testkit-env", default=None) or os.environ.get(
-        "TESTKIT_ENV"
-    )
+    env = _active_env(request)
     key = env or "default"
     if key not in _REGISTRIES:
         if not CONFIG_PATH.exists():
@@ -127,8 +160,8 @@ def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
             )
         if env:
             _assert_env_exists(env)
-        # env 名非 default 时，testkit 用顶层 envs.<name> 深合并覆盖 default
-        # （多环境只登记跳板机字段，api/node 段沿用 default）。
+        # 环境登记表真源为 node_pool.yaml environments，config.yaml 不设 envs 段；
+        # 环境 ssh 覆盖由 ssh_config fixture 读取后深合并，其余段沿用 default。
         registry = ConfigRegistry(CONFIG_PATH, env=key)
         registry.register(["common"], CommonConfig, fixture_name="common_config")
         registry.register(["api"], ApiConfig, fixture_name="api_config")
@@ -169,8 +202,20 @@ def version_registry() -> VersionRegistry:
 
 
 @pytest.fixture(scope="session")
+def node_pool_config() -> NodePoolConfig:
+    """Top-level ``node_pool.yaml``: machine pool and release environments."""
+    return _read_node_pool()
+
+
+@pytest.fixture(scope="session")
 def ssh_config(request: pytest.FixtureRequest) -> SshConfig:
-    return _registry(request).get("ssh_config")
+    """default 用部署节点；非 default 叠加 node_pool.yaml 的稀疏 ssh 覆盖。"""
+    base = _registry(request).get("ssh_config")
+    env = _active_env(request)
+    if env is None:
+        return base
+    _assert_env_exists(env)
+    return _merge_ssh_overlay(base, _read_node_pool().environments[env].ssh)
 
 
 @pytest.fixture(scope="session")

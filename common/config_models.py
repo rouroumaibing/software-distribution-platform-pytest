@@ -195,3 +195,27 @@ class ComponentPackages(BaseModel):
 
 class VersionRegistry(RootModel[dict[str, dict[str, ComponentPackages]]]):
     """Top-level ``version_registry``: version identity -> component -> entry."""
+
+
+class NodeEntry(BaseModel):
+    """One machine in ``node_pool.yaml``, available to test cases."""
+
+    ip: str = ""
+    type: str = ""
+    os: str = ""
+    arch: str = ""
+    vip: str = ""
+    status: str = "free"
+
+
+class EnvironmentEntry(BaseModel):
+    """One release environment's sparse overrides; only explicit fields win."""
+
+    ssh: dict[str, object] = Field(default_factory=dict)
+
+
+class NodePoolConfig(BaseModel):
+    """Top-level ``node_pool.yaml``: machine pool plus release environments."""
+
+    nodes: list[NodeEntry] = Field(default_factory=list)
+    environments: dict[str, EnvironmentEntry] = Field(default_factory=dict)

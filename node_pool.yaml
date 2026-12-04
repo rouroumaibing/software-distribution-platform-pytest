@@ -1,0 +1,22 @@
+nodes:                          # 可被测试用例使用的机器；破坏性用例须用独立空机器
+  - ip: ""                      # 节点 IP；空 = 对应类型用例 SKIP
+    type: master                # master | node
+    os: centos-stream9          # 声明的操作系统；与安装脚本目标不符即 SKIP
+    arch: x86                   # x86 | arm；安装脚本无架构分支，仅登记
+    vip: ""                     # 节点对外 VIP/EIP；当前用例不消费
+    status: free                # free=可申请 | allocated=已被用例占用（用例退出自动释放）
+  - ip: ""
+    type: node
+    os: centos-stream9
+    arch: x86
+    vip: ""
+    status: free
+
+environments:                   # 发布环境对接信息；ssh 段只写与 default.ssh 不同的字段
+  cloud:
+    ssh:
+      public_host: ""
+      public_port: 30033
+      private_host: ""
+      username: "root"
+      password: "${SDP_SSH_CLOUD_PASSWORD:-}"
