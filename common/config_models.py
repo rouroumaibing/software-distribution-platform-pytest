@@ -121,6 +121,21 @@ class SshConfig(BaseModel):
         return bool(self.public_host and self.private_host)
 
 
+class BasicServicesConfig(BaseModel):
+    """Environment facts for the linux-basic-services test node.
+
+    断言期望值的唯一环境权威（oracle 独立性：期望值不得溯源自安装器自身的
+    输入文件）。安装器 config 由用例运行时从本段渲染，仓库不存第二份环境值。
+    空值 = 环境未登记，相关用例 SKIP 并提示（不发明默认占位值）。
+    """
+
+    iso_path: str = ""       # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
+    repo_dir: str = "/var/www/html/yum-repo"  # yum 对外仓库持久目录
+    nfs_data_path: str = "/data/nfs"          # nfs 导出目录
+    dns_domain: str = ""     # 托管域名；必须为平台入口域名（web_base_url host）的后缀
+    dns_map_ip: str = ""     # 域名解析目标；必须为节点存活 IPv4（实测现实断言）
+
+
 class NodeConfig(BaseModel):
     """Remote node work directory for the ssh-layer test cases.
 

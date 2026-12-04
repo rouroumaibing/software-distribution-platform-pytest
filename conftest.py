@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from common.clients import ApiCapture, HubClient, PgClient
 from common.config_models import (
     ApiConfig,
+    BasicServicesConfig,
     CommonConfig,
     NodeConfig,
     SshConfig,
@@ -122,6 +123,9 @@ def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
         registry.register(["api"], ApiConfig, fixture_name="api_config")
         registry.register(["ssh"], SshConfig, fixture_name="ssh_config")
         registry.register(["node"], NodeConfig, fixture_name="node_config")
+        registry.register(
+            ["basic_services"], BasicServicesConfig, fixture_name="basic_services_config"
+        )
         _REGISTRIES[key] = registry
     return _REGISTRIES[key]
 
@@ -159,6 +163,24 @@ def version_registry() -> VersionRegistry:
 @pytest.fixture(scope="session")
 def ssh_config(request: pytest.FixtureRequest) -> SshConfig:
     return _registry(request).get("ssh_config")
+
+
+@pytest.fixture(scope="session")
+def basic_services_config(request: pytest.FixtureRequest) -> BasicServicesConfig:
+    """linux 基础服务测试节点的环境事实（envs.basic-services.basic_services）。
+
+    段只登记在 basic-services 环境下：default 环境缺段 → SKIP——即使误不带
+    --testkit-env 跑这批用例（会连到部署节点），也在 SSH 连接前就被挡住。
+    """
+    from testkit.exceptions import ConfigError
+
+    try:
+        return _registry(request).get("basic_services_config")
+    except ConfigError:
+        pytest.skip(
+            "basic_services section not configured; run with "
+            "--testkit-env=basic-services and fill envs.basic-services"
+        )
 
 
 @pytest.fixture(scope="session")

@@ -16,6 +16,12 @@ envs:                               # 其他环境的跳板机登记表（可选
       password: "${SDP_SSH_BASIC_PASSWORD:-}"
       key_filename: "~/.ssh/id_ed25519"
       timeout: 10.0
+    basic_services:                 # 环境事实唯一权威：安装器 config 由用例运行时从这里渲染；空值=未登记，对应用例 SKIP
+      iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
+      repo_dir: "/var/www/html/yum-repo"   # yum 对外仓库持久目录（httpd Alias /repo/）
+      nfs_data_path: "/data/nfs"           # nfs 导出目录
+      dns_domain: ""                # 托管域名（空则 SKIP）；断言必须为平台入口域名（web_base_url host）后缀
+      dns_map_ip: ""                # 域名解析目标（空则 SKIP）；断言必须为节点存活 IPv4（占位/虚构值会 FAIL）
   cloud:
     ssh:                            # 只覆盖跳板机信息；api/node 段沿用 default
       public_host: ""               # 该环境跳板机公网地址

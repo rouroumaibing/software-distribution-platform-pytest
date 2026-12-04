@@ -1,0 +1,21 @@
+# linux-basic-services 安装器配置模板（示例文件，不被用例消费）。
+# 真源=测试 config.yaml 的 envs.basic-services.basic_services 段：
+# 用例运行时从该段渲染本文件并上传节点（SSOT 不下沉；本模板仅供电人工单跑安装器参考）。
+# 目标环境：RedHat 系列（RHEL/CentOS/Rocky/Alma/HCE 等，systemd + yum），需以 root 执行。
+
+yum:
+  enable: true
+  iso_path: /path/to/distro.iso      # 发行版 ISO 路径（节点上须存在）
+  repo_dir: /var/www/html/yum-repo   # 对外仓库持久目录（httpd Alias /repo/ 对外）
+
+nfs:
+  enable: true
+  data_path: /data/nfs               # 导出目录（允许任意主机挂载）
+
+ntp:
+  enable: true                       # 本地时钟授时（127.127.1.0 stratum 10）
+
+dns:
+  enable: true
+  domain: platform.example.com       # 托管域名（须为平台入口域名后缀；dnsmasq 通配子域）
+  map_ip: <node-ip>                  # 域名解析目标（须为环境中真实存活地址）

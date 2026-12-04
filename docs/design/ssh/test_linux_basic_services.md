@@ -13,18 +13,34 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 
 - config.yaml 登记 `envs.basic-services.ssh`（RedHat 系节点：systemd + yum，root 可登）；
   用 `pytest --testkit-env=basic-services` 执行，`ssh_executor` fixture 自动切到该节点。
-  **不带该参数会落在 SDP 部署节点上——这些用例绝不该碰部署节点。**
 - 节点安装器路径：`/root/sdp/basic-services/`（用例上传，节点自持，不经 node.remote_work）。
-- yum 用例额外要求节点上存在发行版 ISO（config `yum.iso_path`），缺失即 SKIP。
+- yum 用例额外要求节点上存在发行版 ISO（`basic_services.iso_path`），缺失即 SKIP。
+
+### 判定权独立性（oracle 分层，本设计的核心原则）
+
+断言期望值必须独立于被测行为的输入。安装器 config 是**部署输入**，由用例运行时从
+**环境事实唯一权威**（测试 config.yaml 的 `envs.basic-services.basic_services` 段，
+模型 `BasicServicesConfig`）渲染上传——两个角色永不共享一份入库文件（仓内仅留
+`config.yaml.example` 人用模板）。断言按权威分四层：
+
+| 层 | 权威 | 断言 |
+|---|---|---|
+| 协议真值（天然独立） | 协议/系统事实 | systemd active、HTTP 200、ntpdate 应答、showmount/exportfs |
+| 规格权威 | `web_base_url`（平台入口域名单一真源） | `dns_domain` 必须是入口 host 的后缀（配置漂移在此 FAIL——安装器永远看不见这类错误） |
+| 实测现实 | 节点测量值 | `dns_map_ip` 与 yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
+| installer fidelity | 渲染输入 | dnsmasq 对 domain 与完整入口 host 均应答 map_ip（通配子域语义） |
+
+未配置字段（空值）SKIP 并提示，**不发明默认占位值**。default 环境缺
+`basic_services` 段 → fixture 在 SSH 连接前 SKIP（误打部署节点的第二道防线）。
 
 ## 接口定义
 
 ```python
-def _load_installer_config() -> dict
-    """读 scripts/linux-basic-services/config.yaml；其值是断言期望值来源。"""
+def _render_installer_config(cfg: BasicServicesConfig) -> str
+    """从环境事实权威（envs.basic-services.basic_services）渲染安装器 config 文本。"""
 
-def _upload_installer(executor, timeout) -> None
-    """上传 install_services.py + config.yaml 到 REMOTE_DIR；本地资产缺失 raise（防假绿）。"""
+def _upload_installer(executor, cfg, timeout) -> None
+    """上传 install_services.py + 渲染 config 到 REMOTE_DIR；本地资产缺失 raise（防假绿）。"""
 
 def _require_redhat_node(executor, timeout) -> None
     """yum/systemd/PID1=systemd 三探测；非 RedHat 系 SKIP。"""
@@ -32,23 +48,28 @@ def _require_redhat_node(executor, timeout) -> None
 def _run_installer(executor, service, timeout) -> SSHResult
     """先 --validate（60s）后 --service <name> 真装（1800s）；validate 失败 raise 带全量输出。"""
 
+def _node_ipv4s(executor, timeout) -> set[str]
+    """节点全部存活 IPv4（实测现实 oracle；hostname -I / ip -4 -o addr）。"""
+
 def _node_ip(executor, timeout) -> str
-    """节点对外 IPv4（ip route get 1.1.1.1 src；失败退 127.0.0.1）。"""
+    """主用对外 IPv4（ip route get 1.1.1.1 src；失败退 127.0.0.1）。"""
 
 def _assert_service_active(executor, unit, timeout) -> None
     """systemctl is-active == active，否则 raise 带 stdout/stderr。"""
+
+fixtures: basic_services_config（default 环境缺段 → SSH 前 SKIP）、common_config（web_base_url 规格权威）。
 ```
 
 ## 执行链与断言表
 
 四个用例独立、乱序安全（安装器托管标记幂等清理后重装）：
 
-| 用例 | 安装 | 断言（期望值来源） |
+| 用例 | 安装 | 断言（按权威分层） |
 |---|---|---|
-| `test_yum_server_converges` | `--service yum`（ISO 前置探测，缺失 SKIP） | httpd active；`/etc/yum.repos.d/Base.repo` baseurl 含 `/repo/`；对外 `repodata/repomd.xml` HTTP 200（安装器 `_verify_yum_repo` 同路径） |
-| `test_nfs_server_converges` | `--service nfs` | rpcbind/nfs 双单元 active；`exportfs -v` 含 data_path；`showmount -e localhost` 列出导出项 |
-| `test_ntp_server_converges` | `--service ntp` | ntpd active；`ntpdate -q <node_ip>` 可应答——安装器自检失败仅告警，本用例以 90s WaitHelper 轮询**强化为硬断言**（stratum 10 本地时钟启动初期可能短时不可用，窗口耗尽仍无应答即 FAIL） |
-| `test_dns_server_converges` | `--service dns` | dnsmasq active；python3 原生 UDP A 查询应答——**比安装器自检更强**：安装器只验"有应答"，用例校验 A 记录值 == config `map_ip` 且 rcode=0（不依赖 dig） |
+| `test_yum_server_converges` | `--service yum`（ISO 前置探测，缺失 SKIP） | 协议：httpd active、`repodata/repomd.xml` HTTP 200；实测：`Base.repo` baseurl host ∈ 节点存活 IPv4 |
+| `test_nfs_server_converges` | `--service nfs` | 协议：rpcbind/nfs active、`exportfs -v` 含导出项、`showmount -e localhost` 列出；实测：data_path 为节点真实目录 |
+| `test_ntp_server_converges` | `--service ntp` | 协议：ntpd active、`ntpdate -q <node_ip>` 90s 轮询硬断言（安装器自检仅告警，此处强化；stratum 10 启动初期可能短时不可用） |
+| `test_dns_server_converges` | `--service dns` | 规格：domain ⊂ web_base_url host 后缀；实测：map_ip ∈ 节点存活 IPv4；fidelity：domain 与完整入口 host 均应答 map_ip（python3 原生 UDP 查询，rcode=0，不依赖 dig） |
 
 副作用声明（不断言为期望值）：每次安装器运行都会 `disable_firewall`
 （firewalld/iptables stop + disable）——四个用例任意执行均触发，幂等。
@@ -67,11 +88,13 @@ def _assert_service_active(executor, unit, timeout) -> None
 | 用例环节 | 真源 |
 |---|---|
 | 安装动作/自检语义 | 本仓 `scripts/linux-basic-services/install_services.py`（env 仓 md5 同源：`948578552f7b145964724de5b95156a0`） |
-| 断言期望值（domain/map_ip/data_path/iso_path） | 本仓 `scripts/linux-basic-services/config.yaml`（环境参数，随环境修订） |
-| 服务行为语义 | install_services.py 各 deploy_* 函数与 README（README 未随迁，安装器 docstring 已自含） |
+| 环境事实与断言期望值 | 测试 config.yaml `envs.basic-services.basic_services`（`BasicServicesConfig`，唯一权威） |
+| 安装器 config | 用例运行时渲染上传（仓内 `config.yaml.example` 仅供人单跑安装器参考，不被用例消费） |
+| 平台入口域名 | `web_base_url`（既有单一真源，dns 规格权威断言的消费方） |
 
 ## 变更历史
 
 | 日期 | 变更 | 依据 |
 |---|---|---|
 | 2026-12-04 | 初版：迁移安装器（md5 同源）+ 环境化 config + 四用例（yum/nfs/ntp/dns）+ `envs.basic-services` 登记表条目；yum 无 ISO 即 SKIP（拍板）；安装后保留服务运行（拍板）；目标机=独立测试节点（拍板，节点凭证待填） | 用户指令 + 三项拍板 |
+| 2026-12-04 | oracle 独立性重构：安装器 config 从入库真源改为运行时渲染（仓内留 `config.yaml.example` 人用模板）；环境事实收口测试 config `envs.basic-services.basic_services`（`BasicServicesConfig` 模型 + conftest 注册 + fixture，default 缺段 SSH 前 SKIP）；断言按权威分四层，新增规格权威（domain ⊂ web_base_url host 后缀）与实测现实（map_ip/baseurl host ∈ 节点存活 IPv4）断言——配置漂移与虚构占位值从恒假绿变为必 FAIL | 用户指出 config 字段对测试库明显有问题，要求第一性原理 + 跨域分析找最优解 |
