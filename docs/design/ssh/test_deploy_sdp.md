@@ -109,7 +109,7 @@ stateDiagram-v2
 | 远端包定位与结构校验、第三方镜像备货、helm 提交、环境 Ready | UI 展示（ui/ 层）、Hub API 编排逻辑（api/ 层） |
 | 安装前清理、证书 secret 重建、平台入口网关部署、自建 harbor/集群内 PG 部署 | 外部部署工具的调用（本用例直接执行原子命令） |
 | 部署动作的可观测证据与失败归因 | release 回滚（不可逆，越界） |
-| 破坏性开关门控与环境缺失时显式 SKIP | registry login（凭据真源 = 节点 `/root/dockerlogin.txt`，用例幂等消费；local 组合由 deploy_harbor 提供） |
+| 破坏性开关门控与环境缺失时显式 SKIP | registry login（凭据由跳板机环境或 deploy_harbor 内部提供） |
 
 用例与任何部署脚本**无调用关系**：两者共享的是包结构与命令语义。节点初始化、镜像备货与清理等运维动作真源在 hub 仓 `scripts/sdp-node-ops.sh`；大版本聚合包由 hub 仓 `scripts/release.sh` 产出。
 
@@ -247,18 +247,12 @@ def ensure_certs(executor, namespace, domainname, timeout) -> None:
     部分会留下「新 CA × 旧组件证书」混合体，BackendTLSPolicy 以各 secret 的
     ca.crt 验证组件证书即 CERTIFICATE_VERIFY_FAILED（入口 503）。"""
 
-def ensure_registry_login(executor, registry_addr, runtime, timeout) -> bool:
-    """凭据真源 /root/dockerlogin.txt（docker login -u <u> -p <p> <host> 单行）
-    幂等登录外部 registry，使 ~/.docker/config.json 与真源同步；口令只在远端
-    经 stdin 流转。真源存在但 host 不符/登录失败 FAIL，无真源返回 False。"""
-
 def check_prerequisites(executor, registry, registry_addr, registry_project, namespace, timeout, skip_login_probe: bool, domainname: str = "") -> tuple[str, str, str, dict[str, PackageCandidate]]:
     """校验部署链硬依赖工具（ensure_node_tools，arch 解析后即查）、kubectl（CCE
     节点自带件，缺失 SKIP）、registry 登录态、容器运行时、三包就位、证书在位
     （ensure_certs，缺失按组件自动补签）；返回 (version, arch, runtime, packages)。
-    登录态先经 ensure_registry_login 消费真源（凭据轮换后旧 config 条目会残留）；
-    无真源才回退读 ${DOCKER_CONFIG:-$HOME/.docker}/config.json 的存在性
-    （auths/credHelpers/credsStore，credential helper 场景 push 自证）；
+    登录态读 ${DOCKER_CONFIG:-$HOME/.docker}/config.json 的
+    auths/credHelpers/credsStore（credential helper 场景不验秘钥，push 自证）；
     skip_login_probe 用于 harbor 组合——登录发生在 deploy_harbor 内；
     domainname = 证书 SAN 公开域名（入口 URL host 去 www. 前缀）。"""
 
@@ -472,7 +466,6 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
-| 2026-12-04 | registry 登录态改由凭据真源驱动：新增 `ensure_registry_login`（节点 `/root/dockerlogin.txt` 单行 `docker login -u/-p <host>` 幂等重登，口令远端 stdin 流转不进命令串），`check_prerequisites` 先消费真源、无真源才回退旧 config 存在性探测；真源 host 不符或登录失败 FAIL 不再 SKIP 假绿。全量首跑三个 remote 组合在 push 阶段 401——旧 config 残留轮换前凭据，存在性门控放行所致 | 用户第一性原理追问定位根因（真源无代码消费 + 存在性≠有效性），要求修复而非重登绕过 |
 | 2026-12-04 | 新增存储对接场景（artifact-nfs 组合，§2.6）：具名用例 `…_artifact_nfs` + `_run_deploy_combo(artifact_nfs=)` 正交轴；新增 `check_artifact_nfs_reachable` / `apply_artifact_nfs_pv` / `get_artifacts_pvc` 三 helper 与 A-nfs 断言（PV 幂等 apply + helm 三键同键覆盖 + PVC volumeName/RWX 锚定）；config 增 `common.artifact_nfs`（server/path/storage/pv_name，server 空 = 组合 SKIP）；PV 用例内嵌渲染（SSOT 不下沉），reclaimPolicy=Delete 支撑组合独立重跑 | 用户裁定 hub 制品盘对接部署节点侧 NFS 服务（形态 A；postgres 留 EVS、制品功能从 pvcEnabled=false 关闭态转 NFS 承接）；探针证实 2049 集群侧已可达 |
 | 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |
 | 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
