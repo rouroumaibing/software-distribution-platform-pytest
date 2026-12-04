@@ -29,7 +29,7 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 |---|---|---|
 | 协议真值（天然独立） | 协议/系统事实 | systemd active、HTTP 200、ntpdate 应答、showmount/exportfs |
 | 规格权威 | `web_base_url`（平台入口域名单一真源） | `dns_domain` 必须是入口 host 的后缀（配置漂移在此 FAIL——安装器永远看不见这类错误） |
-| 实测现实 | 节点测量值 | `dns_map_ip` 与 yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
+| 实测现实 | 节点测量值 + 集群测量值 | `dns_map_ip` 必须是集群侧平台入口真实地址（部署节点 kubectl 读 sdp-gateway status，独立于 config 输入路径）；yum 对外地址必须是节点存活 IPv4（虚构占位值在此 FAIL） |
 | installer fidelity | 渲染输入 | dnsmasq 对 domain 与完整入口 host 均应答 map_ip（通配子域语义） |
 
 未配置字段（空值）/服务 `enable: false` SKIP 并提示，**不发明默认占位值**。
@@ -71,7 +71,7 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | `test_yum_server_converges` | `--service yum`（ISO 前置探测，缺失 SKIP） | 协议：httpd active、`repodata/repomd.xml` HTTP 200；实测：`Base.repo` baseurl host ∈ 节点存活 IPv4 |
 | `test_nfs_server_converges` | `--service nfs` | 协议：rpcbind/nfs active、`exportfs -v` 含导出项、`showmount -e localhost` 列出；实测：data_path 为节点真实目录 |
 | `test_ntp_server_converges` | `--service ntp` | 协议：ntpd active、`ntpdate -q <node_ip>` 90s 轮询硬断言（安装器自检仅告警，此处强化；stratum 10 启动初期可能短时不可用） |
-| `test_dns_server_converges` | `--service dns` | 规格：domain ⊂ web_base_url host 后缀；实测：map_ip ∈ 节点存活 IPv4；fidelity：domain 与完整入口 host 均应答 map_ip（python3 原生 UDP 查询，rcode=0，不依赖 dig） |
+| `test_dns_server_converges` | `--service dns` | 规格：domain ⊂ web_base_url host 后缀；实测：map_ip ∈ sdp-gateway status 地址集（kubectl 经部署节点，缺 gateway SKIP）；fidelity：domain 与完整入口 host 均应答 map_ip（python3 原生 UDP 查询，rcode=0，不依赖 dig） |
 
 副作用声明（不断言为期望值）：每次安装器运行都会 `disable_firewall`
 （firewalld/iptables stop + disable）——四个用例任意执行均触发，幂等。
@@ -103,3 +103,4 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 2026-12-04 | 连接与配置形态重整（用户三点拍板）：①`basic_services` 从 `envs.basic-services` 子段改为 default 顶层独立段（`--testkit-env` 不再需要）；②连接信息收敛为一个 `node_ip`——`basic_services_executor` fixture 经 default.ssh 跳板机 direct-tcpip 隧道直达目标机，凭据共用跳板机配置；③安装器 config.yaml 原版字段（yum/nfs/ntp/dns 四段含 enable）原样进测试 config，渲染链按嵌套模型直出 | 用户拍板（独立段 / 单 IP 跳板连接 / 原版字段复制） |
 | 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
 | 2026-12-04 | basic_services 配置装载修复：顶层段脱离 ConfigRegistry（后者只读 default/envs 叠加层，注册路径永远读不到顶层段，四用例以误导理由 SKIP），fixture 改同 version_registry 直读 YAML + 模型校验；真源表与接口注释同步纠正残留的 `envs.basic-services.*` 旧引用 | 真跑冒烟暴露的潜伏装载缺陷（node_ip 填值后首次触发） |
+| 2026-12-04 | dns 实测现实断言改挂平台入口：map_ip 从「节点存活 IPv4」改为「集群侧 sdp-gateway status 地址集」（部署节点 kubectl 独立测量，与 config 输入路径分离；gateway 无 IPAddress SKIP）——云上语义下入口是 ELB 地址而非测试机自身地址 | 用户指出 map_ip 应为部署 SDP 的 gateway 访问地址 |

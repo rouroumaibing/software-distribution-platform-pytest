@@ -16,8 +16,10 @@ authority — and never committed. Assertions are layered by authority:
 - spec authority: ``dns_domain`` must be a suffix of the platform entry host
   derived from ``web_base_url`` (detects config drift the installer can never
   see);
-- measured reality: ``dns_map_ip`` and the yum repo advertise address must be
-  live IPv4 addresses on the node (a fabricated placeholder FAILS here);
+- measured reality: ``dns_map_ip`` must be a live platform entry address
+  measured from the cluster's sdp-gateway status on the deploy node, and the
+  yum repo advertise address must be a live IPv4 on the node (a fabricated
+  placeholder FAILS here);
 - installer fidelity: dnsmasq answers the managed domain with the rendered
   map_ip (wildcard covers the full entry host too).
 
@@ -220,6 +222,29 @@ def _node_ip(executor: SSHExecutor, timeout: float) -> str:
     return ip or "127.0.0.1"
 
 
+def _platform_entry_ips(executor: SSHExecutor, timeout: float) -> set[str]:
+    """Live platform entry addresses measured from the cluster (reality oracle).
+
+    Reads the sdp-gateway status on the deploy node (``kubectl`` with the
+    cluster kubeconfig) and keeps IPAddress-typed entries. Measured on a
+    separate path from the dns config input, so a drifted ``map_ip`` cannot
+    self-certify. No gateway / unreachable cluster -> empty set (caller
+    decides SKIP vs FAIL).
+    """
+    probe = executor.execute(
+        "kubectl get gateway -n sdp-workflow -o jsonpath="
+        "'{range .items[*]}{range .status.addresses[*]}{.type}={.value}"
+        "{\"\\n\"}{end}{end}' 2>/dev/null || true",
+        timeout=timeout,
+    )
+    ips: set[str] = set()
+    for line in probe.stdout.splitlines():
+        kind, _, value = line.strip().partition("=")
+        if kind == "IPAddress" and value:
+            ips.add(value)
+    return ips
+
+
 def _assert_service_active(
     executor: SSHExecutor, unit: str, timeout: float
 ) -> None:
@@ -373,14 +398,16 @@ def test_dns_server_converges(
     basic_services_executor: SSHExecutor,
     basic_services_config: BasicServicesConfig,
     common_config: CommonConfig,
+    ssh_executor: SSHExecutor,
 ) -> None:
     """dns-server：dnsmasq active 且托管域名端到端应答（安装真源同上）。
 
     期望值来源四层齐用——规格权威：domain 必须是平台入口域名
     （web_base_url host，单一真源）的后缀，配置漂移在此 FAIL；实测现实：
-    map_ip 必须是节点存活 IPv4（虚构占位值在此 FAIL）；fidelity：domain 与
-    完整入口 host 都应答 map_ip（dnsmasq 通配子域语义）；协议真值：rcode=0。
-    不依赖节点有无 dig——python3 原生 UDP 查询。
+    map_ip 必须是集群侧平台入口真实可达地址（独立测自部署节点 kubectl 读
+    sdp-gateway status，与 config 输入路径分离，虚构/漂移占位值在此 FAIL）；
+    fidelity：domain 与完整入口 host 都应答 map_ip（dnsmasq 通配子域语义）；
+    协议真值：rcode=0。不依赖节点有无 dig——python3 原生 UDP 查询。
     """
     executor = basic_services_executor
     cfg = basic_services_config
@@ -408,12 +435,19 @@ def test_dns_server_converges(
 
     _assert_service_active(executor, "dnsmasq", timeout)
     node_ip = _node_ip(executor, timeout)
-    # 实测现实断言：map_ip 必须是节点存活地址（虚构占位值在此暴露）
-    live_ips = _node_ipv4s(executor, timeout)
-    if map_ip not in live_ips:
+    # 实测现实断言：map_ip 必须是集群侧平台入口真实地址（独立测自
+    # sdp-gateway status，与 config 输入路径分离；虚构/漂移占位值在此暴露）
+    entry_ips = _platform_entry_ips(ssh_executor, timeout)
+    if not entry_ips:
+        pytest.skip(
+            "sdp-gateway status has no IPAddress (platform not deployed or "
+            "cluster unreachable from the deploy node)"
+        )
+    if map_ip not in entry_ips:
         raise RuntimeError(
-            f"dns.map_ip {map_ip!r} is not a live node IPv4 (measured: "
-            f"{sorted(live_ips)}); domain would resolve to a dead address"
+            f"dns.map_ip {map_ip!r} is not a live platform entry address "
+            f"(measured from sdp-gateway status: {sorted(entry_ips)}); "
+            "domain would resolve away from the platform"
         )
     # fidelity 断言：托管域与完整入口 host 都应答 map_ip（通配子域语义）
     probe_py = (
