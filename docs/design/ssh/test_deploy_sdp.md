@@ -422,6 +422,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
 | 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |
+| 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
 | 2026-11-30 | 首版：三段式设计（前置条件 / 操作 / 断言），登记四项用户裁定与 G1-G7 缺口 | 用户要求先生成设计文档 |
 | 2026-11-30 | 按 software-story-design 重构：补概念空间、功能/状态视图、核心取舍、数据结构、接口定义与一致性校验；断言 A1-A6 收口至 §5 | 用户要求梳理逻辑重新生成 |
 | 2026-11-30 | 文档通用化：版本身份/制品身份改为 `<version>` 占位表达；新增用例与 run.sh 无调用关系的边界说明 | 用户要求通用版本 |

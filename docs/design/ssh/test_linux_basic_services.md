@@ -11,16 +11,17 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 
 ## 运行前提
 
-- config.yaml 顶层 `default.basic_services` 段登记目标测试机与安装器原版参数；
+- config.yaml 顶层 `basic_services` 段登记目标测试机与安装器原版参数；
   连接只需一个 `node_ip`：`basic_services_executor` fixture 经 default.ssh 跳板机
-  隧道（SSHExecutor direct-tcpip）直达目标机，认证凭据与跳板机共用同一套。
+  隧道（SSHExecutor direct-tcpip）直达目标机，认证凭据与跳板机共用同一套
+  （凭据二态：配置密码走密码认证；免密环境由 SSH 客户端默认发现 agent / `~/.ssh/id_*`）。
 - 节点安装器路径：`/root/sdp/basic-services/`（用例上传，节点自持，不经 node.remote_work）。
 - yum 用例额外要求节点上存在发行版 ISO（`basic_services.iso_path`），缺失即 SKIP。
 
 ### 判定权独立性（oracle 分层，本设计的核心原则）
 
 断言期望值必须独立于被测行为的输入。安装器 config 是**部署输入**，由用例运行时从
-**环境事实唯一权威**（测试 config.yaml 的 `envs.basic-services.basic_services` 段，
+**环境事实唯一权威**（测试 config.yaml 顶层 `basic_services` 段，
 模型 `BasicServicesConfig`）渲染上传——两个角色永不共享一份入库文件（仓内仅留
 `config.yaml.example` 人用模板）。断言按权威分四层：
 
@@ -38,7 +39,7 @@ md5 同源拷贝 + 环境化 config.yaml），用例负责「上传 → 校验�
 
 ```python
 def _render_installer_config(cfg: BasicServicesConfig) -> str
-    """从环境事实权威（envs.basic-services.basic_services）渲染安装器 config 文本。"""
+    """从环境事实权威（config.yaml 顶层 basic_services 段）渲染安装器 config 文本。"""
 
 def _upload_installer(executor, cfg, timeout) -> None
     """上传 install_services.py + 渲染 config 到 REMOTE_DIR；本地资产缺失 raise（防假绿）。"""
@@ -89,7 +90,7 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 用例环节 | 真源 |
 |---|---|
 | 安装动作/自检语义 | 本仓 `scripts/linux-basic-services/install_services.py`（env 仓 md5 同源：`948578552f7b145964724de5b95156a0`） |
-| 环境事实与断言期望值 | 测试 config.yaml `envs.basic-services.basic_services`（`BasicServicesConfig`，唯一权威） |
+| 环境事实与断言期望值 | 测试 config.yaml 顶层 `basic_services` 段（`BasicServicesConfig`，唯一权威） |
 | 安装器 config | 用例运行时渲染上传（仓内 `config.yaml.example` 仅供人单跑安装器参考，不被用例消费） |
 | 平台入口域名 | `web_base_url`（既有单一真源，dns 规格权威断言的消费方） |
 
@@ -98,4 +99,7 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 日期 | 变更 | 依据 |
 |---|---|---|
 | 2026-12-04 | 初版：迁移安装器（md5 同源）+ 环境化 config + 四用例（yum/nfs/ntp/dns）+ `envs.basic-services` 登记表条目；yum 无 ISO 即 SKIP（拍板）；安装后保留服务运行（拍板）；目标机=独立测试节点（拍板，节点凭证待填） | 用户指令 + 三项拍板 |
-| 2026-12-04 | oracle 独立性重构：安装器 config 从入库真源改为运行时渲染（仓内留 `config.yaml.example` 人用模板）；环境事实收口测试 config `envs.basic-services.basic_services`（`BasicServicesConfig` 模型 + conftest 注册 + fixture，default 缺段 SSH 前 SKIP）；断言按权威分四层，新增规格权威（domain ⊂ web_base_url host 后缀）与实测现实（map_ip/baseurl host ∈ 节点存活 IPv4）断言——配置漂移与虚构占位值从恒假绿变为必 FAIL | 用户指出 config 字段对测试库明显有问题，要求第一性原理 + 跨域分析找最优解 |\n| 2026-12-04 | 连接与配置形态重整（用户三点拍板）：①`basic_services` 从 `envs.basic-services` 子段改为 default 顶层独立段（`--testkit-env` 不再需要）；②连接信息收敛为一个 `node_ip`——`basic_services_executor` fixture 经 default.ssh 跳板机 direct-tcpip 隧道直达目标机，凭据共用跳板机配置；③安装器 config.yaml 原版字段（yum/nfs/ntp/dns 四段含 enable）原样进测试 config，渲染链按嵌套模型直出 | 用户拍板（独立段 / 单 IP 跳板连接 / 原版字段复制） |
+| 2026-12-04 | oracle 独立性重构：安装器 config 从入库真源改为运行时渲染（仓内留 `config.yaml.example` 人用模板）；环境事实收口测试 config `envs.basic-services.basic_services`（`BasicServicesConfig` 模型 + conftest 注册 + fixture，default 缺段 SSH 前 SKIP）；断言按权威分四层，新增规格权威（domain ⊂ web_base_url host 后缀）与实测现实（map_ip/baseurl host ∈ 节点存活 IPv4）断言——配置漂移与虚构占位值从恒假绿变为必 FAIL | 用户指出 config 字段对测试库明显有问题，要求第一性原理 + 跨域分析找最优解 |
+| 2026-12-04 | 连接与配置形态重整（用户三点拍板）：①`basic_services` 从 `envs.basic-services` 子段改为 default 顶层独立段（`--testkit-env` 不再需要）；②连接信息收敛为一个 `node_ip`——`basic_services_executor` fixture 经 default.ssh 跳板机 direct-tcpip 隧道直达目标机，凭据共用跳板机配置；③安装器 config.yaml 原版字段（yum/nfs/ntp/dns 四段含 enable）原样进测试 config，渲染链按嵌套模型直出 | 用户拍板（独立段 / 单 IP 跳板连接 / 原版字段复制） |
+| 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
+| 2026-12-04 | basic_services 配置装载修复：顶层段脱离 ConfigRegistry（后者只读 default/envs 叠加层，注册路径永远读不到顶层段，四用例以误导理由 SKIP），fixture 改同 version_registry 直读 YAML + 模型校验；真源表与接口注释同步纠正残留的 `envs.basic-services.*` 旧引用 | 真跑冒烟暴露的潜伏装载缺陷（node_ip 填值后首次触发） |

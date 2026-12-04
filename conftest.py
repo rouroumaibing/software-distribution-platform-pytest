@@ -123,9 +123,6 @@ def _registry(request: pytest.FixtureRequest) -> ConfigRegistry:
         registry.register(["api"], ApiConfig, fixture_name="api_config")
         registry.register(["ssh"], SshConfig, fixture_name="ssh_config")
         registry.register(["node"], NodeConfig, fixture_name="node_config")
-        registry.register(
-            ["basic_services"], BasicServicesConfig, fixture_name="basic_services_config"
-        )
         _REGISTRIES[key] = registry
     return _REGISTRIES[key]
 
@@ -167,18 +164,23 @@ def ssh_config(request: pytest.FixtureRequest) -> SshConfig:
 
 @pytest.fixture(scope="session")
 def basic_services_config(request: pytest.FixtureRequest) -> BasicServicesConfig:
-    """linux 基础服务测试配置（default.basic_services 顶层段）。
+    """linux 基础服务测试配置（config.yaml 顶层 basic_services 段）。
 
-    目标机经 default.ssh 跳板执行（连接只需 node_ip 一个地址）；node_ip 为空
-    的连接 SKIP 在 basic_services_executor fixture 里做。段整体缺失（旧版
-    config）→ SKIP 兜底。
+    独立测试机的环境事实，与 --testkit-env 无关：顶层段不经 default/envs
+    叠加，ConfigRegistry 读不到，同 version_registry 直读 YAML。段缺失
+    （旧版 config）→ SKIP 兜底；node_ip 为空的连接 SKIP 在
+    basic_services_executor fixture 里做。
     """
-    from testkit.exceptions import ConfigError
-
-    try:
-        return _registry(request).get("basic_services_config")
-    except ConfigError:
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            "config.yaml not found at project root; "
+            "restore it with 'git checkout -- config.yaml'"
+        )
+    document = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    section = document.get("basic_services")
+    if not isinstance(section, dict):
         pytest.skip("basic_services section not configured in config.yaml")
+    return BasicServicesConfig.model_validate(section)
 
 
 @pytest.fixture(scope="session")
@@ -214,7 +216,6 @@ def _ssh_session(config: SshConfig, unconfigured_reason: str) -> Iterator[SSHExe
         port=port,
         username=config.username or None,
         password=config.password or None,
-        key_filename=os.path.expanduser(config.key_filename) if config.key_filename else None,
         timeout=config.timeout,
     )
 
