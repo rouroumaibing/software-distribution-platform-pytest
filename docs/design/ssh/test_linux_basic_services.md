@@ -78,7 +78,7 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 用例 | 安装 | 断言（按权威分层） |
 |---|---|---|
 | `test_yum_server_converges` | `--service yum`（ISO 前置探测，缺失 SKIP） | 协议：httpd active、`repodata/repomd.xml` HTTP 200；实测：`Base.repo` baseurl host ∈ 节点存活 IPv4 |
-| `test_nfs_server_converges` | `--service nfs` | 协议：rpcbind/nfs active、`exportfs -v` 含导出项、`showmount -e localhost` 列出；实测：data_path 为节点真实目录 |
+| `test_nfs_server_converges` | `--service nfs` | 协议：rpcbind/nfs active、`exportfs -v` 含导出项、`showmount -e localhost` 列出；实测：data_path 为节点真实目录；导出客户端面由 `nfs.allow_net` 收紧（空 = 任意主机；云上制品盘消费方 = CCE 集群网段） |
 | `test_ntp_server_converges` | `--service ntp` | 协议：ntpd active、`ntpdate -q <node_ip>` 90s 轮询硬断言（安装器自检仅告警，此处强化；stratum 10 启动初期可能短时不可用） |
 | `test_dns_server_converges` | `--service dns` | 规格：domain ⊂ web_base_url host 后缀；实测：map_ip ∈ sdp-gateway status 地址集（kubectl 经部署节点，缺 gateway SKIP）；fidelity：domain 与完整入口 host 均应答 map_ip（python3 原生 UDP 查询，rcode=0，不依赖 dig） |
 
@@ -98,10 +98,14 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 
 | 用例环节 | 真源 |
 |---|---|
-| 安装动作/自检语义 | 本仓 `scripts/linux-basic-services/install_services.py`（env 仓 md5 同源：`948578552f7b145964724de5b95156a0`） |
+| 安装动作/自检语义 | 本仓 `scripts/linux-basic-services/install_services.py`（env 仓 md5 同源：`e8d64d1f1e2a4fe969f54cbd2bac4846`） |
 | 环境事实与断言期望值 | 测试 config.yaml 顶层 `basic_services` 段（`BasicServicesConfig`，唯一权威） |
 | 安装器 config | 用例运行时渲染上传（仓内 `config.yaml.example` 仅供人单跑安装器参考，不被用例消费） |
 | 平台入口域名 | `web_base_url`（既有单一真源，dns 规格权威断言的消费方） |
+
+`nfs.allow_net`：安装器导出行的客户端面（空 = `*` 任意主机，安装器原版行为）。
+测试机 NFS 同时是云上部署 `artifact-nfs` 组合的制品存储服务端（见
+test_deploy_sdp.md），导出默认收紧到 CCE 集群网段。
 
 ## 变更历史
 
@@ -115,3 +119,4 @@ fixtures: basic_services_config（顶层段加载）、basic_services_executor�
 | 2026-12-04 | dns 实测现实断言改挂平台入口：map_ip 从「节点存活 IPv4」改为「集群侧 sdp-gateway status 地址集」（部署节点 kubectl 独立测量，与 config 输入路径分离；gateway 无 IPAddress SKIP）——云上语义下入口是 ELB 地址而非测试机自身地址 | 用户指出 map_ip 应为部署 SDP 的 gateway 访问地址 |
 | 2026-12-04 | dns domain/map_ip 允许不配置：预检查从平台权威派生（domain=web_base_url host 规格权威，map_ip=集群实测入口地址，测量不可得渲染关闭 dns → SKIP）；显式登记值承担全部断言，config 零参数即可安装并测试 | 用户裁定两参数非必须、config 不配置 |
 | 2026-12-04 | 安装器校验面与影响面对齐（env 仓 + 本仓 md5 同源双改）：`--service X` 路径只校验 X（`_validate` 增 keys 集合，main 先算执行范围再校验），全量安装仍校验整份；yum iso_path 与 dns 空参数连坐其余服务为同一根因（整份校验否决单服务执行）的两症状，用例侧预检查连带分支随之收缩为纯 dns 派生；用例 `--validate` 命令同步带 `--service`；另修 ntp 收敛窗口（undisciplined local clock 需 3~4 个 64s 轮询，90s→420s 实测收敛）、dns fidelity 探测 DNS 应答解析偏移（type/class/TTL/rdl 字段错位致 A 记录恒不进 answers）与 `_node_ip` 取 `$NF` 被 route get 尾部 `uid 0` 破坏（改显式取 src 后继字段） | 用户第一性原理追问定位根因 + 授权双仓修改（env 仓单独 commit） |
+| 2026-12-04 | nfs 导出客户端面参数化：安装器 nfs 段新增 `allow_net`（空 = `*` 任意主机原版行为），exports 行改 `<allow_net|*>(rw,no_root_squash,sync,no_subtree_check)`；env 真源 + 本仓 md5 同源双改，两仓 config 登记 CCE 集群网段 192.168.0.0/24；真源表 md5 同步 | 测试机 NFS 兼任云上制品存储服务端（artifact-nfs 组合），全开放导出不再可接受 |

@@ -24,7 +24,7 @@
 | 版本身份 | `<version>`（形如 `YY.MM.PATCH`），标识一次大版本发布；三组件同车同号 | 来自 docs 仓 `shared/VERSIONING.md`；实际值取 `version_registry` 顶层键 |
 | 制品身份 | 完整包名 `{组件}_{<version>}_{amd64\|arm64}_{北京时间秒级时间戳}.tar.gz`，标识一次具体构建 | 同一版本身份可对应多个制品身份（同版本多次构建） |
 | 包候选集 | 跳板机工作目录中匹配 `version_registry` glob 的远端路径集合 | 由制品身份构成；glob 按版本+架构收敛，仍可能多候选 |
-| 组合（combo） | `db_mode` × `registry_mode` 的一个取值对；token 形如 `database-local_registry-remote`，local=随平台部署的自建实例、remote=外部托管实例 | token 即具名用例函数名后缀（四个函数=全矩阵排定，不经配置开关），ASCII 单一真源（中文对照仅存于常量注释） |
+| 组合（combo） | `db_mode` × `registry_mode` 的一个取值对；token 形如 `database-local_registry-remote`，local=随平台部署的自建实例、remote=外部托管实例 | token 即具名用例函数名后缀（四函数=全矩阵排定，不经配置开关），ASCII 单一真源（中文对照仅存于常量注释）；另有正交的存储对接后缀 `_artifact-nfs`（见 §2.6） |
 | bootstrap 仓库 | harbor 组合安装 harbor 之前用于拉取 chart 镜像的外部仓库（common 层 `registry_addr`/`registry_project`） | 不能按 `registry_mode` 解析：local 模式解析结果就是 harbor 自身，拿安装目标当 bootstrap 是鸡生蛋 |
 | 安装前清理 | 卸载三组件 release → 删 5 个 TLS/CA secret → 删非保护 PVC 的收敛动作 | 真源 env 仓 `clean-without-harbor.sh`；postgres 数据卷（`postgres-data`、`data-postgres-*`）在保护名单 |
 | 原子命令 | 经 `SSHExecutor.execute()` 单条下发、产出 `SSHResult` 的远端命令 | 单条命令是失败归因与 evidence 的最小单位 |
@@ -113,6 +113,34 @@ stateDiagram-v2
 
 用例与任何部署脚本**无调用关系**：两者共享的是包结构与命令语义。节点初始化、镜像备货与清理等运维动作真源在 hub 仓 `scripts/sdp-node-ops.sh`；大版本聚合包由 hub 仓 `scripts/release.sh` 产出。
 
+### 2.6 存储对接场景（artifact-nfs 组合）
+
+hub 制品 PVC 挂**外部 NFS 静态 PV**（形态 A，设计真源=docs 仓 `shared/features/object-storage-switch.md` §6：客户已有 RWX 存储 → 制品 PVC 直接挂载，零新组件）。与 db×registry 维度正交：具名用例 `test_deploy_sdp_database_local_registry_remote_artifact_nfs`（token 带 `_artifact-nfs` 后缀），内部复用 `_run_deploy_combo(artifact_nfs=True)`。
+
+```mermaid
+sequenceDiagram
+    participant T as _run_deploy_combo(artifact_nfs=True)
+    participant C as config.yaml common.artifact_nfs
+    participant N as NFS 服务端（测试机）
+    participant K as K8s
+
+    T->>C: server/path/storage/pv_name
+    T->>N: A-nfs 前置：部署节点 → 2049 TCP 探测（部署节点与集群同 VPC，节点侧可达是集群侧挂载必要前提）
+    T->>K: clean_sdp（删 PVC；静态 PV 为 Delete 策略，随 PVC 删除回收）
+    T->>K: apply_artifact_nfs_pv（幂等重建 Available 态 PV，vers=4.1 只走 2049）
+    T->>K: helm --set artifact.storageClassName= / accessModes={ReadWriteMany} / pvcEnabled=true（同键覆盖环境级 extras）
+    T->>K: wait_converged（挂载失败 → hub 副本起不来，A6 兜底）
+    T->>K: get_artifacts_pvc：Bound + volumeName==pv_name + 含 ReadWriteMany（A-nfs）
+```
+
+设计约束与取舍：
+
+1. **PV 由用例内嵌模板渲染 apply（SSOT 不下沉）**：server/path/storage/pv_name 全部来自 `common.artifact_nfs` 配置，仓内不存第二份 manifest——与 Gateway 本体同一约定（manifest/values 类可变输入由用例渲染上传）。
+2. **reclaimPolicy=Delete 而非 Retain**：组合独立全量重跑（clean 删 PVC）时 PV 对象随之回收，下次 apply 重建即重绑；制品数据真身在 NFS 服务端目录（basic-services 安装器 `data_path` 下的 `path` 子目录），PV 对象删除不触及数据。Retain 会让重跑卡在 Released 态无法重绑。
+3. **挂载面只走 2049**：mountOptions `vers=4.1`，不依赖 rpcbind/mountd 端口面；服务端导出客户端面由安装器 `nfs.allow_net` 收紧到集群网段。
+4. **helm 三键同键覆盖**：追加在环境级 `helm_extra_sets`（云上默认 `pvcEnabled=false` 关制品面）之后，仅 hub 计划注入——storageClassName 置空脱离动态供给、RWX 满足多副本 filesystem 的 chart 护栏、开 PVC 挂载。
+5. **绑定锚定**：A-nfs 断言 PVC `volumeName == pv_name`——证明绑的是 NFS 那块盘而非任意可用卷；配合 A6（挂载失败副本起不来）构成"供给正确 × 消费可用"双面闭环。
+
 ## 3. 核心数据结构
 
 | 结构 | 关键成员 | 用途 |
@@ -170,8 +198,8 @@ classDiagram
 ```python
 # ---- 组合解析：把 combo token 收敛为生效连接信息 ----
 
-def combo_token(db_mode: str, registry_mode: str) -> str:
-    """拼 ASCII combo token（database-<mode>_registry-<mode>），token 即用例 id。"""
+def combo_token(db_mode: str, registry_mode: str, artifact_nfs: bool = False) -> str:
+    """拼 ASCII combo token（database-<mode>_registry-<mode>[_artifact-nfs]），token 即用例 id。"""
 
 def resolve_db_config(common_config, db_mode: str) -> DbConfig:
     """按 db_mode 取生效 DB 连接信息（remote=外部托管 PG，RDS 语义）。"""
@@ -342,6 +370,22 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
     """平台入口网关探针（A-gateway 验证侧；部署侧见 ensure_platform_gateway）：
     HTTPRoute 在位（chart 自带 hub/console 路由）+ 入口域名 HTTP 可达
     （api_base_url 取自配置，200/401/404 均判链路存活；留空则只查 HTTPRoute）。"""
+
+
+# ---- 存储对接场景（artifact-nfs 组合） ----
+
+def check_artifact_nfs_reachable(executor, server: str, timeout) -> tuple[bool, str]:
+    """只读探测：部署节点 → NFS 服务端 2049 TCP 可达（节点与集群同 VPC，
+    节点侧可达是集群侧挂载必要前提；不通为确定性错误，早失败）。"""
+
+def apply_artifact_nfs_pv(executor, nfs: ArtifactNfsConfig, timeout) -> SSHResult:
+    """幂等 apply 制品静态 PV（server/path/storage/pv_name 由 config 渲染，
+    SSOT 不下沉）；reclaimPolicy=Delete——组合重跑时 PV 随 PVC 删除回收重建，
+    制品数据真身在 NFS 服务端目录不受影响；mountOptions vers=4.1 只走 2049。"""
+
+def get_artifacts_pvc(executor, namespace, timeout) -> dict:
+    """读制品 PVC 绑定态（kubectl get pvc -o json，按 *-artifacts 后缀唯一匹配）：
+    {bound, volume_name, access_modes, detail}，产出 A-nfs 断言与 evidence。"""
 ```
 
 **执行链协作总结**（`test_deploy_sdp` 主体的阶段顺序）：
@@ -383,7 +427,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 
 | 维度 | 检查项 | 结论 |
 | --- | --- | --- |
-| 概念一致性 | 版本身份与制品身份全文分离；combo token 全文单一词形（`database-*_registry-*`）；amd/arm 与包名 amd64/arm64 的映射只在 `resolve_arch` 与 `PackageCandidate` 出现 | 闭环 |
+| 概念一致性 | 版本身份与制品身份全文分离；combo token 全文单一词形（`database-*_registry-*[_artifact-nfs]`）；amd/arm 与包名 amd64/arm64 的映射只在 `resolve_arch` 与 `PackageCandidate` 出现 | 闭环 |
 | 状态完备性 | 状态机每个驻留态有后继；SKIP 分支覆盖 combo 未激活/harbor 文件缺失/前置缺失/resume 命中；清理残留、提交失败、DB 探针不通、收敛超时均 FAIL 不假绿 | 闭环 |
 | 接口完备性 | 执行链协作总结中的每个阶段都有对应函数；guard 与安装共享 `render_harbor_values`，无「核验对象 ≠ 安装对象」错位 | 闭环 |
 | 层次一致性 | 用例承担部署组合编排（含平台入口网关、集群内 PG/自建 harbor 的部署函数）与状态验证；combo 选择属运行期语义；DNS/ELB/CCE 插件等集群共享基础设施属环境前置；release 回滚不在本层 | 闭环 |
@@ -406,6 +450,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 | A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | env 仓 postgres.yaml | 已实测（local 两组合） |
 | A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | env 仓 deploy-local.sh harbor 段 | 已实测（local 两组合） |
 | A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | 云上部署前置预检 | 已实测（配置未指定时不触发） |
+| A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
 | A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |
 
 当前验证状态：A0-A6、A-pg、A-harbor 已在四组合真跑中全部实测通过；`--resume` 的跳过（journal 命中）与全量重跑（journal 删除/包指纹变化）两条路径均已实测。
@@ -421,6 +466,7 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-04 | 新增存储对接场景（artifact-nfs 组合，§2.6）：具名用例 `…_artifact_nfs` + `_run_deploy_combo(artifact_nfs=)` 正交轴；新增 `check_artifact_nfs_reachable` / `apply_artifact_nfs_pv` / `get_artifacts_pvc` 三 helper 与 A-nfs 断言（PV 幂等 apply + helm 三键同键覆盖 + PVC volumeName/RWX 锚定）；config 增 `common.artifact_nfs`（server/path/storage/pv_name，server 空 = 组合 SKIP）；PV 用例内嵌渲染（SSOT 不下沉），reclaimPolicy=Delete 支撑组合独立重跑 | 用户裁定 hub 制品盘对接部署节点侧 NFS 服务（形态 A；postgres 留 EVS、制品功能从 pvcEnabled=false 关闭态转 NFS 承接）；探针证实 2049 集群侧已可达 |
 | 2026-12-04 | config 字段裁撤（用户逐条拍板）：删 `db_host/db_port/db_user`（自建 PG 按 chart 默认 value 对接，探针地址派生 `postgres.<ns>.svc`）、`create_cert_secrets`（恒执行）、`active_combos`（parametrize 改四个具名用例函数，组合排定不经配置）、gateway 四键（是否安装由 GatewayClass 探测决定；class/ELB 文件路径为代码常量，EG 版本从仓内资产文件名派生）、registry_harbor 五键（chart 路径在节点 remote_work find 查找、证书目录并入 CERT_DIR 常量、bootstrap 仓库恒用 registry_addr/project、envoy 镜像常量定版 v1.36.3）、`ssh.key_filename`（测试环境密码认证） | 用户拍板（配置只留环境事实；安装形态决策归代码与脚本） |
 | 2026-12-04 | SSH 认证改为客户端语义：删除代码内私钥路径约定，凭据二态收敛——配置密码走密码认证，免密环境由 SSH 客户端默认发现（agent / `~/.ssh/id_*`）完成认证；testkit executor 按凭据在场派生 `allow_agent`/`look_for_keys` | 用户指出私钥路径不应落代码（换环境即失效；有密码或已免密即无需该字段） |
 | 2026-11-30 | 首版：三段式设计（前置条件 / 操作 / 断言），登记四项用户裁定与 G1-G7 缺口 | 用户要求先生成设计文档 |

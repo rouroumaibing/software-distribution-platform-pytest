@@ -33,6 +33,20 @@ class RegistryHarborConfig(BaseModel):
     project: str = "sdp"
 
 
+class ArtifactNfsConfig(BaseModel):
+    """外部 NFS 制品盘（``default.common.artifact_nfs``，形态 A：已有 NFS → 静态 PV）。
+
+    server 为空 = artifact-nfs 组合 SKIP；server/path/storage/pv_name 渲染静态
+    PV manifest。NFS 服务端即 basic-services 安装器导出的测试机（建议同
+    ``basic_services.node_ip``），导出网段由安装器 nfs.allow_net 收紧。
+    """
+
+    server: str = ""  # NFS 服务端地址（VPC 私网 IP；空 = 组合 SKIP）
+    path: str = "/data/nfs/sdp-artifacts"  # PV 路径（导出根 data_path 下预建子目录）
+    storage: str = "30Gi"  # PV 声明容量（NFS 不强制，仅 PVC 展示面）
+    pv_name: str = "sdp-artifacts-nfs"  # 静态 PV 名（组合断言 PVC volumeName 锚定它）
+
+
 class CommonConfig(BaseModel):
     """Cross-layer settings (``default.common``): timeouts, logging, images, registry."""
 
@@ -53,6 +67,7 @@ class CommonConfig(BaseModel):
     registry_mode: str = "remote"  # remote=外部 OCI 仓库（registry_addr/project）| local=部署集群内 harbor
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
     registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
+    artifact_nfs: ArtifactNfsConfig = ArtifactNfsConfig()  # artifact-nfs 组合：外部 NFS → 静态 PV → RWX 制品 PVC
 
 
 class ApiConfig(BaseModel):
@@ -116,6 +131,7 @@ class NfsServiceConfig(BaseModel):
 
     enable: bool = True
     data_path: str = "/data/nfs"  # nfs 导出目录
+    allow_net: str = ""  # 允许挂载的网段（空 = 任意主机 *）
 
 
 class NtpServiceConfig(BaseModel):

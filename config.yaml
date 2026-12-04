@@ -34,6 +34,11 @@ default:
     registry_harbor:                # registry_mode=local 时的仓库与部署输入
       addr: "harbor.sdpworkflow.com"
       project: "sdp"
+    artifact_nfs:                   # hub 制品 NFS 共享盘（artifact-nfs 组合：外部 NFS → 静态 PV → RWX 制品 PVC）
+      server: "192.168.0.96"        # NFS 服务端（空 = 组合 SKIP；同 basic_services.node_ip 测试机）
+      path: /data/nfs/sdp-artifacts # PV 路径（导出根 data_path 下预建子目录）
+      storage: 30Gi
+      pv_name: sdp-artifacts-nfs
 
   api:                              # hub API 与浏览器访问
     api_base_url: "https://www.sdpworkflow.com/api/v1"
@@ -90,6 +95,7 @@ basic_services:                   # linux 基础服务测试（test_linux_basic_
   nfs:
     enable: true
     data_path: /data/nfs          # nfs 导出目录
+    allow_net: 192.168.0.0/24     # 允许挂载的网段（空 = 任意主机；CCE 集群网段）
   ntp:
     enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
   dns:

@@ -667,12 +667,15 @@ def create_certs(executor: SSHExecutor, namespace: str, timeout: float) -> CertE
 # registry-remote=外部仓库 registry-local=自建Harbor。
 DB_TOKENS = {"local": "database-local", "remote": "database-remote"}
 REGISTRY_TOKENS = {"remote": "registry-remote", "local": "registry-local"}
-def combo_token(db_mode: str, registry_mode: str) -> str:
+def combo_token(db_mode: str, registry_mode: str, artifact_nfs: bool = False) -> str:
     """Stable combo token used in ``default.common.active_combos``.
 
-    Shape: ``<database-local|database-remote>_<registry-local|registry-remote>``.
+    Shape: ``<database-local|database-remote>_<registry-local|registry-remote>
+    [_artifact-nfs]``。``_artifact-nfs`` 后缀 = 制品 PVC 挂外部 NFS 静态 PV
+    （存储对接场景，与 db×registry 正交，仅按需具名组合）。
     """
-    return f"{DB_TOKENS[db_mode]}_{REGISTRY_TOKENS[registry_mode]}"
+    token = f"{DB_TOKENS[db_mode]}_{REGISTRY_TOKENS[registry_mode]}"
+    return f"{token}_artifact-nfs" if artifact_nfs else token
 
 
 def resolve_db_config(common_config: Any, db_mode: str, namespace: str) -> Any:
@@ -703,6 +706,94 @@ def resolve_registry_targets(
     if not harbor.addr or not harbor.project:
         pytest.skip("registry_harbor.addr/project not configured in default.common")
     return harbor.addr, harbor.project
+
+
+# ---- NFS 制品盘组合（artifact_nfs=True）：外部 NFS → 静态 PV → RWX 制品 PVC ----
+
+
+def check_artifact_nfs_reachable(
+    executor: SSHExecutor, server: str, timeout: float
+) -> tuple[bool, str]:
+    """只读探测：部署节点 → NFS 服务端 2049 TCP 可达（组合前置，缺连通确定性失败）。
+
+    部署节点与集群同 VPC：节点侧可达是集群侧挂载的必要前提；2049 单端口探测
+    配合 PV mountOptions vers=4.1（只走 2049，不依赖 rpcbind/mountd 端口面）。
+    """
+    probe = executor.execute(
+        f"timeout 5 bash -c 'exec 3<>/dev/tcp/{shlex.quote(server)}/2049' "
+        "&& echo OPEN || echo CLOSED",
+        timeout=timeout,
+    )
+    ok = "OPEN" in probe.stdout and "CLOSED" not in probe.stdout
+    return ok, probe.stdout.strip()
+
+
+def apply_artifact_nfs_pv(executor: SSHExecutor, nfs: Any, timeout: float) -> SSHResult:
+    """幂等 apply 制品静态 PV manifest（server/path/storage/pv_name 由 config 渲染，
+    SSOT 不下沉——不落仓内 manifest 文件）。
+
+    reclaimPolicy=Delete 是刻意的：组合独立全量重跑（clean 删 PVC）时 PV 对象
+    随 PVC 删除而回收，下次 apply 重建即可重绑；制品数据真身在 NFS 服务端目录，
+    PV 对象删除不触及数据。
+    """
+    manifest = (
+        "apiVersion: v1\n"
+        "kind: PersistentVolume\n"
+        "metadata:\n"
+        f"  name: {nfs.pv_name}\n"
+        "spec:\n"
+        "  capacity:\n"
+        f"    storage: {nfs.storage}\n"
+        "  accessModes:\n"
+        "    - ReadWriteMany\n"
+        "  persistentVolumeReclaimPolicy: Delete\n"
+        '  storageClassName: ""\n'
+        "  mountOptions:\n"
+        "    - vers=4.1\n"
+        "    - hard\n"
+        "    - timeo=600\n"
+        "    - retrans=2\n"
+        "  nfs:\n"
+        f"    server: {nfs.server.strip()}\n"
+        f"    path: {nfs.path.strip()}\n"
+    )
+    cmd = f"kubectl apply -f - <<'PVYAML'\n{manifest}PVYAML"
+    return executor.execute(cmd, timeout=timeout)
+
+
+def get_artifacts_pvc(
+    executor: SSHExecutor, namespace: str, timeout: float
+) -> dict[str, Any]:
+    """读制品 PVC 绑定态：bound / volumeName / accessModes（kubectl -o json）。
+
+    名字按 ``*-artifacts`` 后缀匹配（chart 制品 PVC 命名 = ``<component>-artifacts``），
+    namespace 内有且仅有一个；查不到即不绑定态。
+    """
+    q = executor.execute(
+        f"kubectl get pvc -n {shlex.quote(namespace)} -o json", timeout=timeout
+    )
+    if not q.ok:
+        return {"bound": False, "volume_name": "", "access_modes": [], "detail": q.stderr.strip()}
+    items = [
+        item
+        for item in json.loads(q.stdout).get("items", [])
+        if item.get("metadata", {}).get("name", "").endswith("-artifacts")
+    ]
+    if len(items) != 1:
+        return {
+            "bound": False,
+            "volume_name": "",
+            "access_modes": [],
+            "detail": f"expected exactly 1 *-artifacts PVC, found {len(items)}",
+        }
+    data = items[0]
+    status = data.get("status", {})
+    return {
+        "bound": status.get("phase") == "Bound",
+        "volume_name": data.get("spec", {}).get("volumeName", ""),
+        "access_modes": list(status.get("accessModes") or []),
+        "detail": "",
+    }
 
 
 def db_helm_sets(db: Any) -> list[str]:
@@ -2488,14 +2579,19 @@ def _run_deploy_combo(
     version_registry: VersionRegistry,
     wait_timing: Any,
     evidence_writer: Any,
+    artifact_nfs: bool = False,
 ) -> None:
     """Deploy SDP for one db×registry combo and prove the cluster reached a ready state.
 
     Every combo runs the full clean→deploy→converge cycle on its own (state
     isolation, combos never depend on each other); the 2×2 matrix is four
     named test functions below（组合与参数排定，不经配置开关）.
+
+    ``artifact_nfs=True`` = 存储对接场景：制品 PVC 改挂外部 NFS 静态 PV
+    （部署前幂等 apply PV + helm --set 覆盖 + 收敛后 PVC 绑定断言），与
+    db×registry 维度正交。
     """
-    combo = combo_token(db_mode, registry_mode)
+    combo = combo_token(db_mode, registry_mode, artifact_nfs)
     namespace = api_config.namespace
     db = resolve_db_config(common_config, db_mode, namespace)
     registry_addr, registry_project = resolve_registry_targets(
@@ -2548,6 +2644,19 @@ def _run_deploy_combo(
             "deployment would fail at volume provisioning"
         )
 
+    # NFS 制品盘组合（A-nfs 前置）：配置缺失 = SKIP；服务端不可达 = 确定性早失败
+    nfs_cfg = common_config.artifact_nfs
+    if artifact_nfs and not nfs_cfg.server.strip():
+        pytest.skip("artifact_nfs.server not configured in default.common (edit config.yaml)")
+    if artifact_nfs:
+        nfs_ok, nfs_detail = check_artifact_nfs_reachable(
+            ssh_executor, nfs_cfg.server.strip(), ssh_config.wait_command_timeout
+        )
+        assert nfs_ok, (
+            f"A-nfs: NFS server {nfs_cfg.server.strip()}:2049 unreachable from "
+            f"the deploy node (probe: {nfs_detail!r}); static PV would never bind"
+        )
+
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
     if request.config.getoption("--resume", default=False) and _combo_passed_before(
         evidence_writer, combo, packages
@@ -2575,6 +2684,17 @@ def _run_deploy_combo(
         assert not clean_evidence.leftover_pvcs, (
             f"A0: unprotected PVCs still present after clean: "
             f"{clean_evidence.leftover_pvcs}"
+        )
+
+    # NFS 制品 PV（artifact_nfs 组合）：clean 删 PVC 后旧 PV（Delete 策略）已被
+    # 回收，此处重建全新 Available 态，helm install 的制品 PVC 才能即时绑定
+    if artifact_nfs:
+        pv_apply = apply_artifact_nfs_pv(
+            ssh_executor, nfs_cfg, ssh_config.wait_command_timeout
+        )
+        assert pv_apply.ok, (
+            f"A-nfs: static PV {nfs_cfg.pv_name!r} apply failed: "
+            f"{pv_apply.stderr.strip()}"
         )
 
     cert_evidence: CertEvidence | None = None
@@ -2726,6 +2846,17 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
             )
+        if artifact_nfs and component == "hub":
+            # NFS 制品盘组合：制品 PVC 改挂静态 PV——置空 storageClassName（脱离
+            # 动态供给）、开 RWX（多副本 filesystem 的 chart 护栏要求）、开 PVC 挂载。
+            # 同键覆盖环境级 helm_extra_sets（追加在后，后者生效）
+            plan.helm_sets.extend(
+                (
+                    ("--set", "artifact.storageClassName="),
+                    ("--set", "artifact.accessModes={ReadWriteMany}"),
+                    ("--set", "artifact.pvcEnabled=true"),
+                )
+            )
         plans.append(plan)
 
     steps: list[SSHResult] = []
@@ -2754,6 +2885,26 @@ def _run_deploy_combo(
             f"(expected {expected_ref!r}, got {state.image_refs.get(component)!r})"
         )
         assert state.ready.get(component) is True, f"A6: {component} pods are not ready"
+
+    # NFS 制品盘绑定断言（A-nfs）：制品 PVC 必须绑定到静态 PV 且带 RWX
+    # （挂载失败会让 hub 副本起不来，A6 已兜底；此处锚定"绑的是 NFS 那块盘"）
+    artifacts_pvc: dict[str, Any] | None = None
+    if artifact_nfs:
+        artifacts_pvc = get_artifacts_pvc(
+            ssh_executor, namespace, ssh_config.wait_command_timeout
+        )
+        assert artifacts_pvc["bound"], (
+            f"A-nfs: artifacts PVC is not Bound (detail={artifacts_pvc['detail']!r}); "
+            f"static PV {nfs_cfg.pv_name!r} missing or not Available"
+        )
+        assert artifacts_pvc["volume_name"] == nfs_cfg.pv_name, (
+            "A-nfs: artifacts PVC bound to unexpected volume "
+            f"{artifacts_pvc['volume_name']!r} (expected static PV {nfs_cfg.pv_name!r})"
+        )
+        assert "ReadWriteMany" in artifacts_pvc["access_modes"], (
+            f"A-nfs: artifacts PVC accessModes lack ReadWriteMany: "
+            f"{artifacts_pvc['access_modes']}"
+        )
 
     # 平台入口网关探针（A-gateway）：HTTPRoute 在位 + 入口域名可达
     # （api_base_url 取自配置 api 段，留空则只查 HTTPRoute 在位）
@@ -2794,6 +2945,16 @@ def _run_deploy_combo(
             "platform_gateway": gateway_evidence,
             "stock": [asdict(step) for step in stock_steps],
             "gateway": gateway,
+            "artifact_nfs": (
+                {
+                    "server": nfs_cfg.server.strip(),
+                    "path": nfs_cfg.path.strip(),
+                    "pv": nfs_cfg.pv_name,
+                    "pvc": artifacts_pvc,
+                }
+                if artifact_nfs
+                else None
+            ),
             "steps": [asdict(step) for step in steps],
             "converge": asdict(state),
         },
@@ -2804,8 +2965,8 @@ def _run_deploy_combo(
 
 # ---------------------------------------------------------------------------
 
-# 2×2 组合矩阵的四个具名用例（参数排定，不经配置开关）；-k 按函数名过滤，
-# 函数名即 combo token（database-local_registry-remote 等）。
+# 2×2 组合矩阵的四个具名用例 + 存储对接场景（artifact-nfs 后缀）；-k 按函数名
+# 过滤，函数名即 combo token（database-local_registry-remote 等）。
 
 
 def test_deploy_sdp_database_local_registry_remote(
@@ -2877,4 +3038,24 @@ def test_deploy_sdp_database_remote_registry_local(
     _run_deploy_combo(
         request, "remote", "local", ssh_executor, ssh_config, node_config, common_config,
         api_config, version_registry, wait_timing, evidence_writer,
+    )
+
+
+def test_deploy_sdp_database_local_registry_remote_artifact_nfs(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """自建 PG × 外部仓库 × NFS 制品盘：外部 NFS 静态 PV 承接 hub RWX 制品 PVC
+    （存储对接场景，设计=object-storage-switch.md §6 形态 A）。"""
+    _run_deploy_combo(
+        request, "local", "remote", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+        artifact_nfs=True,
     )
