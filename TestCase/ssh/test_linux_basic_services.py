@@ -80,7 +80,6 @@ def _render_installer_config(cfg: BasicServicesConfig) -> str:
         "nfs:\n"
         f"  enable: {str(cfg.nfs.enable).lower()}\n"
         f"  data_path: {cfg.nfs.data_path}\n"
-        f"  allow_net: {cfg.nfs.allow_net}\n"
         "ntp:\n"
         f"  enable: {str(cfg.ntp.enable).lower()}\n"
         "dns:\n"

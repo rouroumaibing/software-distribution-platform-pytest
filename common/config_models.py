@@ -38,7 +38,7 @@ class ArtifactNfsConfig(BaseModel):
 
     server 为空 = artifact-nfs 组合 SKIP；server/path/storage/pv_name 渲染静态
     PV manifest。NFS 服务端即 basic-services 安装器导出的测试机（建议同
-    ``basic_services.node_ip``），导出网段由安装器 nfs.allow_net 收紧。
+    ``basic_services.node_ip``）。
     """
 
     server: str = ""  # NFS 服务端地址（VPC 私网 IP；空 = 组合 SKIP）
@@ -131,7 +131,6 @@ class NfsServiceConfig(BaseModel):
 
     enable: bool = True
     data_path: str = "/data/nfs"  # nfs 导出目录
-    allow_net: str = ""  # 允许挂载的网段（空 = 任意主机 *）
 
 
 class NtpServiceConfig(BaseModel):

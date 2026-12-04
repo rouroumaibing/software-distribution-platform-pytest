@@ -94,8 +94,7 @@ basic_services:                   # linux 基础服务测试（test_linux_basic_
     repo_dir: /var/www/html/yum-repo   # yum 对外仓库持久目录（httpd Alias /repo/）
   nfs:
     enable: true
-    data_path: /data/nfs          # nfs 导出目录
-    allow_net: 192.168.0.0/24     # 允许挂载的网段（空 = 任意主机；CCE 集群网段）
+    data_path: /data/nfs          # nfs 导出目录（允许任意主机挂载）
   ntp:
     enable: true                  # 本地时钟授时（127.127.1.0 stratum 10）
   dns:

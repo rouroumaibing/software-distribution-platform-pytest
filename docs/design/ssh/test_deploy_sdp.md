@@ -137,7 +137,7 @@ sequenceDiagram
 
 1. **PV 由用例内嵌模板渲染 apply（SSOT 不下沉）**：server/path/storage/pv_name 全部来自 `common.artifact_nfs` 配置，仓内不存第二份 manifest——与 Gateway 本体同一约定（manifest/values 类可变输入由用例渲染上传）。
 2. **reclaimPolicy=Delete 而非 Retain**：组合独立全量重跑（clean 删 PVC）时 PV 对象随之回收，下次 apply 重建即重绑；制品数据真身在 NFS 服务端目录（basic-services 安装器 `data_path` 下的 `path` 子目录），PV 对象删除不触及数据。Retain 会让重跑卡在 Released 态无法重绑。
-3. **挂载面只走 2049**：mountOptions `vers=4.1`，不依赖 rpcbind/mountd 端口面；服务端导出客户端面由安装器 `nfs.allow_net` 收紧到集群网段。
+3. **挂载面只走 2049**：mountOptions `vers=4.1`，不依赖 rpcbind/mountd 端口面；NFS 导出面为任意主机可挂载。
 4. **helm 三键同键覆盖**：追加在环境级 `helm_extra_sets`（云上默认 `pvcEnabled=false` 关制品面）之后，仅 hub 计划注入——storageClassName 置空脱离动态供给、RWX 满足多副本 filesystem 的 chart 护栏、开 PVC 挂载。
 5. **绑定锚定**：A-nfs 断言 PVC `volumeName == pv_name`——证明绑的是 NFS 那块盘而非任意可用卷；配合 A6（挂载失败副本起不来）构成"供给正确 × 消费可用"双面闭环。
 
