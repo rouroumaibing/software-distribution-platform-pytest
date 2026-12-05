@@ -4,7 +4,7 @@ name: ci
 # 触发: push main + 任意 PR；文档/设计类改动不排队。
 # 命令: ruff 格式/规则检查 -> pytest 用例收集（conftest/fixture 导入链 + 标记
 #       契约即验证对象；testpaths=TestCase，当前用例陆续生成，空仓不失败）
-#       -> 配置加载冒烟（入库 config.yaml + .env 注入 + envs overlay 链路）。
+#       -> 配置加载冒烟（config.yaml 四段注册 + version_registry + node_pool.yaml 环境覆盖深合并）。
 # 自包含：单 checkout 本仓即可；testkit 依赖来自公开 GitHub 仓
 #   github.com/rouroumaibing/Pytest（固定 commit pin），无私有凭据需求。
 
