@@ -38,7 +38,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install \
-            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@234c8e769ed38e08b610227ce0d2c03786d39c72" \
+            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@9afaae8b518c63c22f8cb36ffab8c661d91667c2" \
             "pytest>=7.4" "pytest-playwright>=0.5" "requests>=2.28" \
             "PyYAML>=6.0" "pydantic>=2.0" "Pillow>=10.0" "hypothesis>=6.100"
           pip install "ruff>=0.4"
@@ -62,31 +62,62 @@ jobs:
           exit "$code"
 
       - name: Config loading smoke
-        # 配置链路冒烟：入库 config.yaml（密码走 ${VAR:-} 占位） -> 三段模型校验
-        #   -> envs overlay；改动写入临时副本，不弄脏工作区
+        # 配置链路冒烟，与 conftest 真实加载一一对应：
+        #   ① config.yaml（入库，密码走 ${VAR:-} 占位）：不设 envs 段（环境登记表
+        #      真源=node_pool.yaml），default 四段经 ConfigRegistry 注册 + 模型校验；
+        #   ② version_registry 顶层段直读校验（conftest 对缺段直接报错）；
+        #   ③ node_pool.yaml：.env 注入 + 占位替换 + NodePoolConfig 校验；
+        #   ④ 环境稀疏 ssh 覆盖深合并（镜像 conftest._merge_ssh_overlay）。
+        # 改动写入临时副本，不弄脏工作区
         run: |
           python - <<'EOF'
-          import yaml, pathlib, tempfile
-          doc = yaml.safe_load(pathlib.Path('config.yaml').read_text())
-          doc['envs']['cloud']['ssh']['public_host'] = '203.0.113.10'
-          doc['default']['ssh']['public_host'] = '198.51.100.10'
+          import os, pathlib, tempfile, yaml
+          from testkit import ConfigRegistry
+          from testkit.config.loader import load_env_file, substitute_placeholders
+          from common.config_models import (
+              ApiConfig, CommonConfig, NodeConfig, NodePoolConfig,
+              SshConfig, VersionRegistry,
+          )
+          root = pathlib.Path('.')
+
+          doc = yaml.safe_load((root / 'config.yaml').read_text())
+          assert 'envs' not in doc, \
+              "config.yaml must not carry top-level 'envs'; registry source is node_pool.yaml"
           tmp = pathlib.Path(tempfile.mkdtemp()) / 'config.yaml'
           tmp.write_text(yaml.safe_dump(doc))
-          from testkit import ConfigRegistry
-          # 与 conftest 的真实注册一一对应：common->CommonConfig, api->ApiConfig
-          from common.config_models import CommonConfig, ApiConfig, NodeConfig, SshConfig
-          def load(env):
-              r = ConfigRegistry(tmp, env=env)
-              r.register(['common'], CommonConfig, 'common_config')
-              r.register(['api'], ApiConfig, 'sdp_config')
-              r.register(['ssh'], SshConfig, 'ssh_config')
-              r.register(['node'], NodeConfig, 'node_config')
-              return r.get('common_config'), r.get('sdp_config'), r.get('ssh_config'), r.get('node_config')
-          c_def, _, _, _ = load('default')
-          assert c_def.web_base_url, c_def.web_base_url
-          _, _, s_env, _ = load('cloud')
-          _, _, s_def, _ = load('default')
-          assert s_env.public_host == '203.0.113.10', s_env.public_host
-          assert s_def.public_host == '198.51.100.10', s_def.public_host
-          print('config smoke OK: common/api/ssh/node 四段注册与 envs overlay 解析正常')
+          registry = ConfigRegistry(tmp, env='default')
+          registry.register(['common'], CommonConfig, fixture_name='common_config')
+          registry.register(['api'], ApiConfig, fixture_name='api_config')
+          registry.register(['ssh'], SshConfig, fixture_name='ssh_config')
+          registry.register(['node'], NodeConfig, fixture_name='node_config')
+          common = registry.get('common_config')
+          assert common.web_base_url, common.web_base_url
+          ssh_default = registry.get('ssh_config')
+
+          section = doc.get('version_registry')
+          assert isinstance(section, dict), \
+              "config.yaml top-level 'version_registry' must be a mapping"
+          VersionRegistry.model_validate(section)
+
+          load_env_file(root / '.env')  # CI 无 .env：返回空 dict，属预期路径
+          pool_doc = yaml.safe_load((root / 'node_pool.yaml').read_text())
+          pool_doc['environments']['cloud']['ssh']['public_host'] = '203.0.113.10'
+          pool = NodePoolConfig.model_validate(substitute_placeholders(pool_doc, os.environ))
+          assert pool.environments, 'node_pool.yaml environments registry is empty'
+
+          def merge_ssh_overlay(base, overlay):
+              merged = dict(base.model_dump())
+              for key, value in overlay.items():
+                  current = merged.get(key)
+                  if isinstance(current, dict) and isinstance(value, dict):
+                      merged[key] = {**current, **value}
+                  else:
+                      merged[key] = value
+              return SshConfig.model_validate(merged)
+
+          merged = merge_ssh_overlay(
+              ssh_default, pool.environments['cloud'].ssh
+          )
+          assert merged.public_host == '203.0.113.10', merged.public_host
+          print('config smoke OK: default 四段注册/version_registry/node_pool 环境覆盖深合并均正常')
           EOF
