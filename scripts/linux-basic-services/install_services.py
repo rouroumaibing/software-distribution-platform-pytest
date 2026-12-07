@@ -608,7 +608,7 @@ def deploy_yum(cfg, ctx):
     else:
         _strip_lines(fstab, MARK)
     # 刷新本机 yum 元数据，使其回到网络源（Base.repo 指向本机 /repo/）。
-    # 失败不再用 2>/dev/null || true 静默吞噬：与 HTTP 源自检的错误处理对齐，
+    # 失败不用 2>/dev/null || true 静默吞噬：与 HTTP 源自检的错误处理对齐，
     # 失败至少告警暴露。此步为收尾刷新（Base.repo 已写好，下次 yum 会自动重建缓存），
     # 故告警而非 fail-fast；若网络源确实不可用，前面的 HTTP 自检已 fail-fast 中断。
     rc, out = ctx.run("yum makecache 2>&1", check=False)
