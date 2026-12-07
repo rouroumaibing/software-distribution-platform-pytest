@@ -34,17 +34,20 @@ class RegistryHarborConfig(BaseModel):
 
 
 class ArtifactNfsConfig(BaseModel):
-    """外部 NFS 制品盘（``default.common.artifact_nfs``，形态 A：已有 NFS → 静态 PV）。
+    """外部 NFS 制品盘（``default.common.artifact_nfs``，形态 A：已有 NFS → 预置静态卷）。
 
-    server 为空 = artifact-nfs 组合 SKIP；server/path/storage/pv_name 渲染静态
-    PV manifest。NFS 服务端即 basic-services 安装器导出的测试机（建议同
-    ``basic_services.node_ip``）。
+    server 为空 = artifact-nfs 组合 SKIP。静态 PV/PVC 由 hub chart 渲染
+    （``artifact.source=nfs``），本配置经 helm --set 注入 server/path/storage
+    与 pvName（chart 里 PV 名默认 ``<component>-artifacts-nfs``，组合用
+    ``pv_name`` 覆盖并锚定 PVC volumeName 断言）。部署前预检：2049 可达 +
+    部署节点 nfs-utils + 真实 mount（PV 同款 mountOptions）。NFS 服务端即
+    basic-services 安装器导出的测试机（建议同 ``basic_services.node_ip``）。
     """
 
     server: str = ""  # NFS 服务端地址（VPC 私网 IP；空 = 组合 SKIP）
-    path: str = "/data/nfs/sdp-artifacts"  # PV 路径（导出根 data_path 下预建子目录）
+    path: str = "/data/nfs/sdp-artifacts"  # 导出路径（导出根 data_path 下预建子目录）
     storage: str = "30Gi"  # PV 声明容量（NFS 不强制，仅 PVC 展示面）
-    pv_name: str = "sdp-artifacts-nfs"  # 静态 PV 名（组合断言 PVC volumeName 锚定它）
+    pv_name: str = "sdp-artifacts-nfs"  # chart 静态 PV 名（组合断言 PVC volumeName 锚定它）
 
 
 class CommonConfig(BaseModel):

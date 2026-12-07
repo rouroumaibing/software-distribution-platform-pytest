@@ -11,6 +11,7 @@ import fnmatch
 import json
 import re
 import shlex
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -728,45 +729,76 @@ def check_artifact_nfs_reachable(
     return ok, probe.stdout.strip()
 
 
-def apply_artifact_nfs_pv(executor: SSHExecutor, nfs: Any, timeout: float) -> SSHResult:
-    """重建制品静态 PV（server/path/storage/pv_name 由 config 渲染，SSOT 不下沉）。
+NFS_MOUNT_OPTIONS = "vers=4.1,hard,timeo=600,retrans=2"
 
-    NFS 没有 deleter 插件：reclaimPolicy=Delete 会在 PVC 删除时把 PV 打成 Failed
-    （no deletable volume plugin matched），同名 re-apply 因 spec 未变不会清状态。
-    用 Retain，并在 apply 前主动删同名旧 PV（清 Released/Failed 状态与旧 claimRef），
-    保证组合每次重跑得到全新 Available PV。制品数据真身在 NFS 服务端目录，PV
-    对象删除不触及数据。
+
+def ensure_nfs_utils(executor: SSHExecutor, timeout: float) -> None:
+    """部署链硬依赖 nfs-utils（mount.nfs）预检查与自举安装。
+
+    部署节点的真实 mount 预检与集群节点的 kubelet NFS 挂载都依赖它：
+    部署节点缺失则按 ensure_node_tools 同款纪律自举安装（yum/apt 按发行版
+    探测），仍缺失即 ``pytest.fail``——NFS 组合缺 mount.nfs 的部署必然卡在
+    ContainerCreating，早失败省掉整轮半程部署。集群节点侧的覆盖不在此处
+    （部署链无节点 SSH 面），由收敛断言的 FailedMount 信息兜底。
     """
-    deleted = executor.execute(
-        f"kubectl delete pv {shlex.quote(nfs.pv_name)} "
-        "--ignore-not-found --force --grace-period=0",
+    probe = executor.execute(
+        "command -v mount.nfs >/dev/null 2>&1"
+        " || ls /sbin/mount.nfs* /usr/sbin/mount.nfs* >/dev/null 2>&1"
+        " && echo PRESENT || echo MISSING",
         timeout=timeout,
     )
-    if not deleted.ok:
-        return deleted
-    manifest = (
-        "apiVersion: v1\n"
-        "kind: PersistentVolume\n"
-        "metadata:\n"
-        f"  name: {nfs.pv_name}\n"
-        "spec:\n"
-        "  capacity:\n"
-        f"    storage: {nfs.storage}\n"
-        "  accessModes:\n"
-        "    - ReadWriteMany\n"
-        "  persistentVolumeReclaimPolicy: Retain\n"
-        '  storageClassName: ""\n'
-        "  mountOptions:\n"
-        "    - vers=4.1\n"
-        "    - hard\n"
-        "    - timeo=600\n"
-        "    - retrans=2\n"
-        "  nfs:\n"
-        f"    server: {nfs.server.strip()}\n"
-        f"    path: {nfs.path.strip()}\n"
+    if "PRESENT" in probe.stdout:
+        return
+    install = executor.execute(
+        "command -v yum >/dev/null 2>&1 && yum install -y nfs-utils"
+        " || command -v dnf >/dev/null 2>&1 && dnf install -y nfs-utils"
+        " || command -v apt-get >/dev/null 2>&1 && apt-get install -y nfs-common",
+        timeout=timeout,
     )
-    cmd = f"kubectl apply -f - <<'PVYAML'\n{manifest}PVYAML"
-    return executor.execute(cmd, timeout=timeout)
+    verify = executor.execute(
+        "command -v mount.nfs >/dev/null 2>&1"
+        " || ls /sbin/mount.nfs* /usr/sbin/mount.nfs* >/dev/null 2>&1"
+        " && echo PRESENT || echo MISSING",
+        timeout=timeout,
+    )
+    if "PRESENT" not in verify.stdout:
+        pytest.fail(
+            "nfs-utils (mount.nfs) missing on the deploy node and bootstrap "
+            f"install failed (exit={install.exit_code}): "
+            f"{(install.stderr or install.stdout).strip()}; "
+            "install nfs-utils manually or drop the artifact-nfs combo"
+        )
+
+
+def check_artifact_nfs_real_mount(
+    executor: SSHExecutor, server: str, path: str, timeout: float
+) -> None:
+    """真实 mount 预检：部署节点按 PV 同款 mountOptions 实挂 NFS export。
+
+    TCP 2049 探测只证明端口可达；export 权限、NFS 版本协商、mountOptions
+    合法性、客户端 nfs-utils 这些只有真挂一次才知道。失败信息按确定性错误
+    给出行动指引（nfs-utils / 导出权限 / vers 不匹配 / 防火墙）。
+    """
+    mnt = f"/tmp/sdp-nfs-probe-{int(time.time())}"
+    probe = executor.execute(
+        f"mkdir -p {shlex.quote(mnt)}"
+        f" && mount -t nfs -o {shlex.quote(NFS_MOUNT_OPTIONS)}"
+        f" {shlex.quote(server)}:{shlex.quote(path)} {shlex.quote(mnt)}"
+        f" && touch {shlex.quote(mnt)}/.sdp-deploy-probe"
+        f" && umount {shlex.quote(mnt)}"
+        f" && rmdir {shlex.quote(mnt)}"
+        " && echo MOUNT-OK || echo MOUNT-FAIL",
+        timeout=timeout,
+    )
+    if "MOUNT-OK" not in probe.stdout:
+        detail = (probe.stderr or probe.stdout).strip()
+        pytest.fail(
+            f"A-nfs: real-mount probe failed for {server}:{path} "
+            f"(mount -t nfs -o {NFS_MOUNT_OPTIONS}): {detail!r}. "
+            "Check: nfs-utils present on the node; export allows this host "
+            "and the cluster nodes; server supports NFSv4.1 (vers=4.1); "
+            "no firewall between node and server on port 2049"
+        )
 
 
 def get_artifacts_pvc(
@@ -2662,7 +2694,9 @@ def _run_deploy_combo(
             "deployment would fail at volume provisioning"
         )
 
-    # NFS 制品盘组合（A-nfs 前置）：配置缺失 = SKIP；服务端不可达 = 确定性早失败
+    # NFS 制品盘组合（A-nfs 前置）：配置缺失 = SKIP；服务端不可达 / 部署节点
+    # 缺 nfs-utils / 真实 mount 失败 = 确定性早失败。静态 PV 由 chart 渲染
+    # （artifact.source=nfs），本用例只做连通与挂载能力预检；PV 由 chart 交付。
     nfs_cfg = common_config.artifact_nfs
     if artifact_nfs and not nfs_cfg.server.strip():
         pytest.skip("artifact_nfs.server not configured in default.common (edit config.yaml)")
@@ -2673,6 +2707,13 @@ def _run_deploy_combo(
         assert nfs_ok, (
             f"A-nfs: NFS server {nfs_cfg.server.strip()}:2049 unreachable from "
             f"the deploy node (probe: {nfs_detail!r}); static PV would never bind"
+        )
+        ensure_nfs_utils(ssh_executor, ssh_config.wait_command_timeout)
+        check_artifact_nfs_real_mount(
+            ssh_executor,
+            nfs_cfg.server.strip(),
+            nfs_cfg.path.strip(),
+            ssh_config.wait_command_timeout,
         )
 
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
@@ -2702,17 +2743,6 @@ def _run_deploy_combo(
         assert not clean_evidence.leftover_pvcs, (
             f"A0: unprotected PVCs still present after clean: "
             f"{clean_evidence.leftover_pvcs}"
-        )
-
-    # NFS 制品 PV（artifact_nfs 组合）：clean 删 PVC 后先清旧 PV 再建全新 Available
-    # 态，helm install 的制品 PVC 才能即时绑定
-    if artifact_nfs:
-        pv_apply = apply_artifact_nfs_pv(
-            ssh_executor, nfs_cfg, ssh_config.wait_command_timeout
-        )
-        assert pv_apply.ok, (
-            f"A-nfs: static PV {nfs_cfg.pv_name!r} apply failed: "
-            f"{pv_apply.stderr.strip()}"
         )
 
     cert_evidence: CertEvidence | None = None
@@ -2785,7 +2815,7 @@ def _run_deploy_combo(
     )
 
     # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热）。keycloak
-    # 直接用 hub 包内已备货的 tar，不再依赖 quay 可达；PG 走节点 tar 兜底。
+    # 直接用 hub 包内已备货的 tar（不依赖 quay 可达）；PG 走节点 tar 兜底。
     stock_steps: list[SSHResult] = []
     pg_stock = {
         "kind": "load",
@@ -2865,13 +2895,17 @@ def _run_deploy_combo(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
             )
         if artifact_nfs and component == "hub":
-            # NFS 制品盘组合：制品 PVC 改挂静态 PV——置空 storageClassName（脱离
-            # 动态供给）、开 RWX（多副本 filesystem 的 chart 护栏要求）、开 PVC 挂载。
-            # 同键覆盖环境级 helm_extra_sets（追加在后，后者生效）
+            # NFS 制品盘组合：静态 PV/PVC 由 chart 渲染——artifact.source=nfs
+            # （server/path/pvName 对齐 config.artifact_nfs，volumeName 绑定断言
+            # 锚定同名 PV；storage 控制申请量展示面）。同键覆盖环境级
+            # helm_extra_sets（追加在后，后者生效）
             plan.helm_sets.extend(
                 (
-                    "--set", "artifact.storageClassName=",
-                    "--set", "artifact.accessModes={ReadWriteMany}",
+                    "--set", "artifact.source=nfs",
+                    "--set", f"artifact.nfs.server={nfs_cfg.server.strip()}",
+                    "--set", f"artifact.nfs.path={nfs_cfg.path.strip()}",
+                    "--set", f"artifact.nfs.storage={nfs_cfg.storage}",
+                    "--set", f"artifact.nfs.pvName={nfs_cfg.pv_name}",
                     "--set", "artifact.pvcEnabled=true",
                 )
             )
