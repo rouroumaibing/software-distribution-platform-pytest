@@ -2543,7 +2543,7 @@ def check_prerequisites(
                 "run docker/nerdctl login on the jump host or configure a credential helper"
             )
 
-    return version, arch, runtime, packages
+    return Prereqs(version=version, arch=arch, runtime=runtime, packages=packages)
 
 
 # keycloak tag 不在此固化：备货经 ensure_bundle_images 从包内 tar 文件名解析
