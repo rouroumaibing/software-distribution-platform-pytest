@@ -61,24 +61,24 @@ version_registry:
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/hub_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/hub_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/hub_26.12.0*_amd64*.tar.*
+          arm: /root/sdp/hub_26.12.0*_arm64*.tar.*
     console:
       type: base
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/console_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/console_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/console_26.12.0*_amd64*.tar.*
+          arm: /root/sdp/console_26.12.0*_arm64*.tar.*
     runner:
       type: base
       version: "26.12.0"
       packages:
         main:
-          amd: /root/sdp/runner_26.12.0*_amd64*.tar.gz
-          arm: /root/sdp/runner_26.12.0*_arm64*.tar.gz
+          amd: /root/sdp/runner_26.12.0*_amd64*.tar.*
+          arm: /root/sdp/runner_26.12.0*_arm64*.tar.*
 basic_services:                   # linux 基础服务测试（test_linux_basic_services.py 专用）：目标机经 default.ssh 跳板执行；安装器会改系统（repo 迁移、关防火墙），必须用独立测试机
-  node_ip: "192.168.0.96"                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
+  node_ip: "192.168.0.49"                     # 目标测试机 IP（跳板机可达，RedHat 系：systemd + yum，root 可登；空 = 全部用例 SKIP）
   yum:                            # ↓ 以下四段 = 安装器 config.yaml 原版字段（env 仓 linux-basic-services），用例运行时渲染上传
     enable: true
     iso_path: ""                  # 发行版 ISO 的节点路径（yum 用例前置探测，空则 SKIP）
