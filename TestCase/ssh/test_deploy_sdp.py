@@ -1362,7 +1362,7 @@ def check_storage_class(
 GATEWAY_CLASS_NAME = "envoy-gateway"
 
 # gateway 安装脚本资产（安装分支真源）：本地目录=pytest/scripts/gateway，
-# 上传到节点该目录执行（install/wire/preload 三脚本 + chart tgz）。
+# 上传到节点该目录执行（install/wire 两脚本 + chart tgz）。
 GATEWAY_SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "gateway"
 GATEWAY_REMOTE_DIR = "/root/sdp/gateway-scripts"
 
@@ -1537,7 +1537,6 @@ def ensure_platform_gateway(
             f"gateway-helm-{helm_version}.tgz",
             f"gateway-crds-helm-{helm_version}.tgz",
             "install-gateway.sh",
-            "preload-gateway-images.sh",
             "wire-gateway-elb.sh",
         ):
             local_path = GATEWAY_SCRIPTS_DIR / name
@@ -1546,16 +1545,6 @@ def ensure_platform_gateway(
             executor.scp_via_jump(str(local_path), f"{remote_dir}/{name}")
         chart_remote = f"{remote_dir}/gateway-helm-{helm_version}.tgz"
 
-        preload = executor.execute(
-            f"bash {remote_dir}/preload-gateway-images.sh --timeout {int(poll_timeout)}",
-            timeout=poll_timeout,
-        )
-        evidence["steps"].append(asdict(preload))
-        if not preload.ok:
-            raise RuntimeError(
-                "gateway: image preload failed: "
-                f"{preload.stderr.strip() or preload.stdout.strip()}"
-            )
         install = executor.execute(
             f"bash {remote_dir}/install-gateway.sh --chart {shlex.quote(chart_remote)} "
             f"--crds-chart {shlex.quote(remote_dir)}/gateway-crds-helm-{helm_version}.tgz "

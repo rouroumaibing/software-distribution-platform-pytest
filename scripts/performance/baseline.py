@@ -77,14 +77,22 @@ class HubSession:
         self.verify = verify_tls
         self.http = requests.Session()
         self.http.verify = verify_tls
+        # hub 契约（AUTH-ARCHITECTURE §2）：POST /api/v1/auth/login 发 sdp_sess
+        # 会话 cookie，不是 Bearer token。auth 关闭的部署（Keycloak 未挂）没有
+        # /auth 路由——404 视为无认证形态，直连继续，退化只影响鉴权不影响度量。
         resp = self.http.post(
-            f"{self.base}/login",
+            f"{self.base}/auth/login",
             json={"username": user, "password": password},
             timeout=30,
         )
-        resp.raise_for_status()
-        token = resp.json()["data"]["token"]
-        self.http.headers["Authorization"] = f"Bearer {token}"
+        if resp.status_code == 404:
+            print("auth disabled (no /auth route); proceeding unauthenticated", file=sys.stderr)
+        else:
+            resp.raise_for_status()
+            sess = resp.cookies.get("sdp_sess")
+            if not sess:
+                raise RuntimeError("hub login succeeded but no sdp_sess cookie")
+            self.http.cookies.set("sdp_sess", sess)
 
     def trigger(self, pipeline_id: str, target_ids: list[str]) -> list[dict[str, Any]]:
         resp = self.http.post(
@@ -117,21 +125,30 @@ class HubSession:
             return None
         return None
 
+    def tasks(self, run_id: str) -> list[dict[str, Any]]:
+        resp = self.http.get(f"{self.base}/runs/{run_id}/tasks", timeout=30)
+        resp.raise_for_status()
+        return resp.json()["data"] or []
+
     def wait_run_started(self, run_id: str, timeout_s: float, interval_s: float) -> float | None:
-        """轮询 run 直到任意 task 有 startTime；返回 trigger 已由调用方计时。"""
+        """轮询 run 直到任意 task 有 startTime；返回 trigger 已由调用方计时。
+
+        任务明细走 /runs/{id}/tasks：/runs/{id} 摘要不回 tasks 数组，用它是
+        一直采不到 startTime 的根因。"""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             try:
-                run = self.run(run_id)
+                tasks = self.tasks(run_id)
             except requests.RequestException:
                 time.sleep(interval_s)
                 continue
-            tasks = run.get("tasks") or []
             started = [t.get("startTime") for t in tasks if t.get("startTime")]
             if started:
                 return time.monotonic()
-            if (run.get("phase") or "") in ("Failed", "Cancelled"):
-                return None
+            if tasks:
+                phases = [t.get("phase") or "" for t in tasks]
+                if all(p in ("Failed", "Cancelled") for p in phases):
+                    return None
             time.sleep(interval_s)
         return None
 
@@ -202,7 +219,6 @@ def main() -> int:
 
     config = load_config(PROJECT_ROOT)["default"]
     api = config["api"]
-    common = config["common"]
     hub = HubSession(
         api["api_base_url"], api["user"], api["password"], api.get("verify_tls", False)
     )
@@ -212,7 +228,7 @@ def main() -> int:
         args.pipeline_id,
         targets,
         args.runs,
-        common.get("wait_timeout", 30.0) and args.wait_timeout,
+        args.wait_timeout,
         args.interval,
     )
 
