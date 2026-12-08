@@ -32,14 +32,9 @@ COMPONENTS = ("hub", "console", "runner")
 
 _PACKAGE_NAME = re.compile(
     r"^(?P<component>hub|console|runner)_(?P<version>\d{2}\.\d{2}\.\d+)_"
-    r"(?P<arch>amd64|arm64)_(?P<stamp>\d{14})\.tar\.(?:gz|zst)$"
+    r"(?P<arch>amd64|arm64)_(?P<stamp>\d{14})\.tar\.gz$"
 )
 _ARCH_MAP = {"x86_64": "amd", "aarch64": "arm"}
-
-
-def _tar_decompress_flag(path: str) -> str:
-    """按包后缀选 tar 解压旗标：.tar.gz -> -z，.tar.zst -> --zstd（GNU/bsd 通用）。"""
-    return "--zstd" if path.endswith(".tar.zst") else "-z"
 
 
 # ---------- 续跑日志（--resume 断点续跑的完成判据载体） ----------
@@ -2092,10 +2087,9 @@ def list_package_candidates(
 def verify_package(
     executor: SSHExecutor, pkg: PackageCandidate, longname: str, version: str
 ) -> SSHResult:
-    """Return the raw ``tar -t`` result; the caller asserts the required entries."""
+    """Return the raw ``tar -tzf`` result; the caller asserts the required entries."""
     del longname, version  # 断言在用例层，避免证据与判定分散在两处
-    flag = _tar_decompress_flag(pkg.path)
-    return executor.execute(f"tar {flag} -tf {shlex.quote(pkg.path)}")
+    return executor.execute(f"tar -tzf {shlex.quote(pkg.path)}")
 
 
 def build_deploy_plan(
@@ -2157,8 +2151,7 @@ def commit_deployment(
 
         _run_step(
             executor,
-            f"tar {_tar_decompress_flag(plan.package.path)} -xf "
-            f"{shlex.quote(plan.package.path)} -C {shlex.quote(workdir)}",
+            f"tar -zxf {shlex.quote(plan.package.path)} -C {shlex.quote(workdir)}",
             evidence,
             timeout,
         )
@@ -2661,8 +2654,7 @@ def ensure_bundle_images(
     源可达。load 输出解析实际引用（build.sh 按上游完整引用 save）。
     """
     listing = executor.execute(
-        f"tar {_tar_decompress_flag(hub_package)} -tf {shlex.quote(hub_package)} "
-        f"| grep -E '^images/[^/]+[.]tar$'",
+        f"tar -tzf {shlex.quote(hub_package)} | grep -E '^images/[^/]+[.]tar$'",
         timeout=timeout,
     )
     if not listing.ok:
@@ -2709,8 +2701,8 @@ def ensure_bundle_images(
             if probe.ok:
                 continue
             _step(
-                f"tar {_tar_decompress_flag(hub_package)} -xf {shlex.quote(hub_package)} "
-                f"-C {shlex.quote(workdir)} {tar_name}"
+                f"tar -zxf {shlex.quote(hub_package)} -C {shlex.quote(workdir)} "
+                f"{tar_name}"
             )
             load = _step(f"{runtime} load -i {shlex.quote(workdir)}/{tar_name}")
             loaded = [

@@ -88,15 +88,13 @@ if [[ "${#FAILED[@]}" -gt 0 ]]; then
   exit 1
 fi
 
-# 搬运段：产物 cp 进包目录（部署用例的取包路径；.tar.zst 现行 / .tar.gz 存量均认）
+# 搬运段：产物 cp 进包目录（部署用例的取包路径）
 echo "[copy]  ${PACKAGE_DIR}/"
 for comp in "${COMPONENTS[@]}"; do
   outdir="${WORKROOT}/software-distribution-platform-${comp}/output"
-  latest=$(ls -t "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.zst "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.gz 2>/dev/null | head -1)
-  if [[ -z "${latest}" ]]; then
-    echo "产物缺失: ${outdir}/${comp}_${VERSION}_${ARCH}_*.tar.(zst|gz)" >&2; exit 1
-  fi
-  cp -f "${latest}" "${PACKAGE_DIR}/"
+  ls "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.gz >/dev/null 2>&1 || {
+    echo "产物缺失: ${outdir}/${comp}_${VERSION}_${ARCH}_*.tar.gz" >&2; exit 1; }
+  cp -f "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.gz "${PACKAGE_DIR}/"
 done
 
 echo "ALL-BUILDS-DONE components=${COMPONENTS[*]} version=${VERSION} arch=${ARCH}"
