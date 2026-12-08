@@ -18,6 +18,9 @@ dependencies = [
 dev = [
     "ruff>=0.4",
     "mypy>=1.8",
+    # 分片并行（PERFORMANCE-100X P-4）：api/ui 套件 -n 分片；ssh 部署套件强制串行
+    # （部署独占集群状态，并行互踩）。分片契约见 docs/PARALLEL-EXECUTION.md。
+    "pytest-xdist>=3.5",
 ]
 
 [build-system]
