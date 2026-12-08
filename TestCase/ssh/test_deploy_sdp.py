@@ -13,6 +13,7 @@ import re
 import shlex
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -2259,38 +2260,29 @@ def wait_converged(
                 if isinstance(item, dict) and item.get("name")
             }
 
-        state.image_refs = {}
-        for component in components:
-            values = executor.execute(
-                f"helm get values {shlex.quote(component)} -n {ns} -o json"
-            )
-            if values.ok:
-                payload = _parse_json(values.stdout)
-                image = payload.get("image")
-                if isinstance(image, dict) and image.get("imageAddr"):
-                    state.image_refs[component] = str(image["imageAddr"])
-
+        # P-10 部署提速（单快照收敛探测）：每轮 probe 只发 2 条命令
+        # （helm list + kubectl get pods 全量快照）；镜像 ref 在三组件全部
+        # ready 后一次性取回——原先每轮 2N+1 条命令、每条一次 SSH 往返。
+        pods_q = executor.execute(f"kubectl get pods -n {ns} -o json")
+        all_items = _parse_json(pods_q.stdout).get("items", []) if pods_q.ok else []
         state.ready = {}
         for component in components:
             # 标签候选链：自研 chart 用 app=<component>；子 chart（如 keycloakx）
             # 用 app.kubernetes.io/instance=<release>。两条都查，命中 pods 的
             # 全部要求就绪（hub 的 release 同时涵盖 hub deployment 与 keycloak）。
-            pods_by_selector = []
-            for selector in (
-                f"app.kubernetes.io/instance={shlex.quote(component)}",
-                f"app={shlex.quote(component)}",
-            ):
-                pods = executor.execute(
-                    f"kubectl get pods -n {ns} -l {selector} -o json"
+            pods_by_selector = [
+                item
+                for item in all_items
+                if isinstance(item, dict)
+                and (
+                    (item.get("metadata", {}).get("labels") or {}).get(
+                        "app.kubernetes.io/instance"
+                    )
+                    == component
+                    or (item.get("metadata", {}).get("labels") or {}).get("app")
+                    == component
                 )
-                payload = _parse_json(pods.stdout) if pods.ok else {}
-                items = [
-                    item
-                    for item in payload.get("items", [])
-                    if isinstance(item, dict)
-                ]
-                if items:
-                    pods_by_selector.append(items)
+            ]
             state.ready[component] = bool(pods_by_selector) and all(
                 item.get("status", {}).get("phase") == "Running"
                 and bool(item.get("status", {}).get("containerStatuses"))
@@ -2298,9 +2290,20 @@ def wait_converged(
                     bool(container.get("ready"))
                     for container in item.get("status", {}).get("containerStatuses", [])
                 )
-                for items in pods_by_selector
-                for item in items
+                for item in pods_by_selector
             )
+
+        if all(state.ready.get(component) for component in components):
+            state.image_refs = {}
+            for component in components:
+                values = executor.execute(
+                    f"helm get values {shlex.quote(component)} -n {ns} -o json"
+                )
+                if values.ok:
+                    payload = _parse_json(values.stdout)
+                    image = payload.get("image")
+                    if isinstance(image, dict) and image.get("imageAddr"):
+                        state.image_refs[component] = str(image["imageAddr"])
 
         return (
             all(component in state.releases for component in components)
@@ -2348,6 +2351,40 @@ def check_database_ready(
     if not probe.ok or "accepting connections" not in probe.stdout:
         detail = (probe.stderr or probe.stdout).strip() or f"exit={probe.exit_code}"
         pytest.skip(f"database not ready ({db_host}:{db_port}): {detail}")
+
+
+def reset_artifact_store_identity(
+    executor: SSHExecutor,
+    db: Any,
+    pg_image_ref: str,
+    namespace: str,
+    timeout: float,
+) -> None:
+    """外部 DB 全量重装时复位制品卷身份记录（platform_settings.artifact_fs_identity）。
+
+    hub §7 启动自检比对制品卷 ``.store-id`` 与 platform_settings 记录，不一致即
+    拒绝启动（防意外换盘静默丢制品）。全量 clean→deploy 是有意换盘：clean 删
+    PVC 换新盘后，持久外部库里的旧记录必须清掉让新盘重新登记——db_mode=local
+    随 PG 清库自然复位，仅外部 DB 组合需要显式清除。经一次性 psql pod 执行
+    （与 check_database_ready 同型：pod 网络位置即真实消费方位置）。
+    """
+    probe_pod = "sdp-id-reset-$(date +%s)"
+    sql = "DELETE FROM platform_settings WHERE key='artifact_fs_identity'"
+    result = executor.execute(
+        f"kubectl -n {shlex.quote(namespace)} run {probe_pod} --rm -i --restart=Never "
+        f"--image={shlex.quote(pg_image_ref)} "
+        f"--env=PGPASSWORD={shlex.quote(db.password)} "
+        f"--env=PGSSLMODE={shlex.quote(db.sslmode)} "
+        f"-- psql -h {shlex.quote(db.host)} -p {int(db.port)} -U {shlex.quote(db.user)} "
+        f"-d {shlex.quote(db.dbname)} -tAc {shlex.quote(sql)}",
+        timeout=timeout,
+    )
+    out = (result.stdout or "").strip()
+    if not result.ok or not out.startswith("DELETE"):
+        raise RuntimeError(
+            f"artifact store identity reset failed on external db {db.host}: "
+            f"out={out!r} stderr={(result.stderr or '').strip()!r}"
+        )
 
 
 NODE_TOOLS_DIR = Path(__file__).resolve().parents[2] / "scripts"
@@ -2831,10 +2868,11 @@ def _run_deploy_combo(
             f"{clean_evidence.leftover_pvcs}"
         )
 
-    # Retain 静态 PV 的 Released 残留产生于 clean（helm uninstall 删 PVC）之后，
-    # 复位必须放在 clean 后、helm install 前——放在前置检查段会在 Released
-    # 出现之前跑空，PVC 依然绑不上（实测第二次跑组合 hub 卡 Pending）。
-    if artifact_nfs:
+        # Retain 静态 PV 的 Released 残留产生于 clean（helm uninstall 删 PVC）之后，
+        # 复位必须放在 clean 后、helm install 前——放在前置检查段会在 Released
+        # 出现之前跑空，PVC 依然绑不上。残留 claimRef 会把任意名为 hub-artifacts
+        # 的新 PVC 吸到旧静态 PV 上（与 artifact.source 是否 nfs 无关），故所有
+        # combo 统一复位。
         reset_released_static_pv(
             ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
         )
@@ -2964,15 +3002,27 @@ def _run_deploy_combo(
             ssh_executor, namespace, "app=postgres", ssh_config.wait_command_timeout
         ), "A-pg: postgres deployment is not ready"
 
-    check_database_ready(
-        ssh_executor,
-        pg_image_ref,
-        namespace,
-        db.host,
-        db.port,
-        db.user,
-        ssh_config.wait_command_timeout,
-    )
+        check_database_ready(
+            ssh_executor,
+            pg_image_ref,
+            namespace,
+            db.host,
+            db.port,
+            db.user,
+            ssh_config.wait_command_timeout,
+        )
+
+        if db_mode == "remote":
+            # 外部 DB 跨 clean 持久：全量重装换盘后显式复位制品卷身份记录，
+            # 否则 hub 启动自检比对新盘 .store-id 与旧记录不一致拒绝启动
+            # （组件 helm install 在此之后，复位必须先落库）。
+            reset_artifact_store_identity(
+                ssh_executor,
+                db,
+                pg_image_ref,
+                namespace,
+                ssh_config.wait_command_timeout,
+            )
 
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
@@ -3018,14 +3068,24 @@ def _run_deploy_combo(
             )
         plans.append(plan)
 
-    steps: list[SSHResult] = []
+    # P-9 并行化：三个组件 release 互不依赖（各自 helm install），并发提交；
+    # 证据按组件归位，失败原样透出（A3 断言语义不变）。SSHExecutor 经
+    # paramiko 多通道并发执行，与 P-9 harbor 后台线程同源先例。
     commit_evidence: dict[str, DeployEvidence] = {}
-    for plan in plans:
-        result = commit_deployment(
-            ssh_executor, plan, prereqs.runtime, ssh_config.wait_command_timeout
-        )
-        commit_evidence[plan.component] = result
-        steps.extend(result.steps)
+    with ThreadPoolExecutor(max_workers=len(plans)) as pool:
+        futures = {
+            plan.component: pool.submit(
+                commit_deployment,
+                ssh_executor,
+                plan,
+                prereqs.runtime,
+                ssh_config.wait_command_timeout,
+            )
+            for plan in plans
+        }
+        for component, future in futures.items():
+            commit_evidence[component] = future.result()
+    steps = [step for result in commit_evidence.values() for step in result.steps]
     assert all(step.ok for step in steps), "A3: at least one deploy command failed"
 
     state = wait_converged(
