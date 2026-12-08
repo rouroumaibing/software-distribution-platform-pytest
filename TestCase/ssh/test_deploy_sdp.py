@@ -2801,9 +2801,6 @@ def _run_deploy_combo(
             nfs_cfg.path.strip(),
             ssh_config.wait_command_timeout,
         )
-        reset_released_static_pv(
-            ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
-        )
 
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
     if request.config.getoption("--resume", default=False) and _combo_passed_before(
@@ -2832,6 +2829,14 @@ def _run_deploy_combo(
         assert not clean_evidence.leftover_pvcs, (
             f"A0: unprotected PVCs still present after clean: "
             f"{clean_evidence.leftover_pvcs}"
+        )
+
+    # Retain 静态 PV 的 Released 残留产生于 clean（helm uninstall 删 PVC）之后，
+    # 复位必须放在 clean 后、helm install 前——放在前置检查段会在 Released
+    # 出现之前跑空，PVC 依然绑不上（实测第二次跑组合 hub 卡 Pending）。
+    if artifact_nfs:
+        reset_released_static_pv(
+            ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
         )
 
     # P-9 并行化（PERFORMANCE-100X）：local 模式的 harbor 部署与 certs/gateway
