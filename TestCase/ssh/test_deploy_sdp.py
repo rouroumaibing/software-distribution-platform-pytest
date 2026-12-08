@@ -11,6 +11,7 @@ import fnmatch
 import json
 import re
 import shlex
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
@@ -1654,6 +1655,60 @@ def probe_ingress_gateway(
     return evidence
 
 
+def _deploy_harbor_background(
+    ssh_config: Any,
+    runtime: str,
+    harbor_cfg: Any,
+    remote_work: str,
+    fallback_registry_base: str,
+    storage_class: str,
+    interval: float,
+) -> tuple[threading.Thread, dict[str, Any]]:
+    """harbor 部署后台化（P-9 并行化，PERFORMANCE-100X）。
+
+    依赖分析：harbor 只依赖 clean（无证书/网关依赖），certs→gateway 只依赖
+    证书链——两段互不依赖，把 harbor（链上最长段之一：镜像拉取 + pods ready）
+    放到独立 SSH 会话的后台线程，与 certs/gateway 重叠执行，join 后断言语义
+    与串行版完全一致。SSHExecutor 是会话级单连接（非线程安全），后台线程
+    必须自建 executor，与主线程的会话互不共享。evidence 与异常经 holder 回
+    主线程：异常在 join 处按串行语义重新抛出，失败归因不变。
+    """
+    holder: dict[str, Any] = {"evidence": None, "error": None}
+
+    def _run() -> None:
+        host, port = ssh_config.target
+        executor = SSHExecutor(
+            host=host,
+            port=port,
+            username=ssh_config.username or None,
+            password=ssh_config.password or None,
+            timeout=ssh_config.timeout,
+        )
+        try:
+            executor.connect()
+            holder["evidence"] = deploy_harbor(
+                executor,
+                runtime,
+                harbor_cfg,
+                remote_work,
+                fallback_registry_base,
+                storage_class,
+                ssh_config.wait_command_timeout,
+                interval,
+                HARBOR_READY_POLL_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001 - 异常回主线程按串行语义断言
+            holder["error"] = exc
+        finally:
+            try:
+                executor.close()
+            except Exception:  # noqa: BLE001, S110 - 关连接失败不影响结果
+                pass
+
+    thread = threading.Thread(target=_run, name="deploy-harbor", daemon=True)
+    return thread, holder
+
+
 def deploy_harbor(
     executor: SSHExecutor,
     runtime: str,
@@ -2745,6 +2800,23 @@ def _run_deploy_combo(
             f"{clean_evidence.leftover_pvcs}"
         )
 
+    # P-9 并行化（PERFORMANCE-100X）：local 模式的 harbor 部署与 certs/gateway
+    # 无依赖关系——后台线程部署 harbor，主线程继续 certs→gateway；stock 前
+    # join（stock 的镜像推送依赖 harbor 就绪）。join 与断言见 harbor 原段落。
+    harbor_thread: threading.Thread | None = None
+    harbor_holder: dict[str, Any] | None = None
+    if registry_mode == "local":
+        harbor_thread, harbor_holder = _deploy_harbor_background(
+            ssh_config,
+            prereqs.runtime,
+            common_config.registry_harbor,
+            node_config.remote_work,
+            external_registry_base,
+            storage_class,
+            wait_timing.interval,
+        )
+        harbor_thread.start()
+
     cert_evidence: CertEvidence | None = None
     cert_evidence = create_certs(
         ssh_executor, namespace, ssh_config.wait_command_timeout
@@ -2786,17 +2858,13 @@ def _run_deploy_combo(
 
     harbor_evidence: dict[str, Any] | None = None
     if registry_mode == "local":
-        harbor_evidence = deploy_harbor(
-            ssh_executor,
-            prereqs.runtime,
-            common_config.registry_harbor,
-            node_config.remote_work,
-            external_registry_base,
-            storage_class,
-            ssh_config.wait_command_timeout,
-            wait_timing.interval,
-            HARBOR_READY_POLL_TIMEOUT,
-        )
+        # P-9 并行化：harbor 线程在 certs/gateway 执行期间已并发推进，此处只
+        # join 收结果；异常按串行语义重新抛出，断言与 evidence 形状不变。
+        assert harbor_thread is not None and harbor_holder is not None
+        harbor_thread.join()
+        if harbor_holder["error"] is not None:
+            raise harbor_holder["error"]
+        harbor_evidence = harbor_holder["evidence"]
         assert harbor_evidence.get("pods_ready"), (
             "A-harbor: harbor pods not ready (see evidence.harbor.steps)"
         )
