@@ -37,6 +37,13 @@ segment() {  # $1=锚点开始 $2=锚点结束 → 秒（日志无时间戳时�
 
 echo "== cold run（清 SDP 共享缓存）=="
 rm -rf "${HOME}/.cache/sdp-build/go-build" "${HOME}/.cache/sdp-build/go-mod"
+if [ "${comp}" = "console" ]; then
+    # console 冷跑 = 无 node_modules + 空 pnpm store（依赖经 npmmirror 重拉）；
+    # 不清则冷/热跑等价，缓存收益对比失真。
+    store_dir="${SDP_PNPM_STORE_DIR:-${HOME}/.cache/sdp-build/pnpm-store}"
+    rm -rf "${repo}/node_modules" "${store_dir}"
+    export SDP_PNPM_STORE_DIR="${store_dir}"
+fi
 cold=$(run_build cold)
 
 echo "== warm run（缓存命中）=="
