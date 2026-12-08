@@ -802,6 +802,37 @@ def check_artifact_nfs_real_mount(
         )
 
 
+def reset_released_static_pv(
+    executor: SSHExecutor, pv_name: str, timeout: float
+) -> None:
+    """Retain 静态 PV 跨 combo 复用卫生：释放上一轮残留的 claimRef。
+
+    每个 combo 都跑全量 clean→deploy：helm uninstall 删 PVC 后，Retain 静态 PV
+    进入 Released 且 claimRef 仍指旧 PVC，chart 重新 apply 的 PVC 永不绑定
+    （组合第二次跑必挂）。Released → 移除 claimRef 复位为 Available；首次部署
+    （PV 不存在）与 Available/Bound 之外的状态不动、原样透出。
+    """
+    probe = executor.execute(
+        f"phase=$(kubectl get pv {shlex.quote(pv_name)} -o jsonpath='{{.status.phase}}' 2>/dev/null); "
+        'case "$phase" in '
+        "Released) "
+        f"kubectl patch pv {shlex.quote(pv_name)} --type json "
+        "-p '[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]' >/dev/null "
+        '&& echo CLAIMREF-CLEARED;; '
+        '""|null) echo PV-ABSENT;; '
+        '*) echo "PV-PHASE:$phase";; '
+        "esac",
+        timeout=timeout,
+    )
+    out = probe.stdout.strip()
+    if not probe.ok or ("CLAIMREF-CLEARED" not in out and "PV-ABSENT" not in out and "PV-PHASE:Available" not in out and "PV-PHASE:Bound" not in out):
+        raise RuntimeError(
+            f"A-nfs: static PV {pv_name} not reusable (phase probe: {out!r}, "
+            f"stderr: {probe.stderr.strip()!r}); Retain PV stuck in Released "
+            "blocks chart PVC binding"
+        )
+
+
 def get_artifacts_pvc(
     executor: SSHExecutor, namespace: str, timeout: float
 ) -> dict[str, Any]:
@@ -2769,6 +2800,9 @@ def _run_deploy_combo(
             nfs_cfg.server.strip(),
             nfs_cfg.path.strip(),
             ssh_config.wait_command_timeout,
+        )
+        reset_released_static_pv(
+            ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
         )
 
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
