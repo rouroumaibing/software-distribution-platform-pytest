@@ -15,6 +15,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -2729,6 +2730,48 @@ def ensure_bundle_images(
     return steps
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+class _PhaseClock:
+    """Per-phase wall-clock recorder; each phase lands in evidence JSON "phases".
+
+    SSHResult.duration 只覆盖单条远端命令；轮询 sleep、本地构造与 P-9 并行
+    overlap 不落在任何命令里。阶段墙钟补齐这部分，作为部署耗时分析的分段
+    报表数据源。start/stop 配对记录；异常路径不落 stop（仅成功运行写证据，
+    phases 缺项即失败运行，不影响归因）。
+    """
+
+    def __init__(self) -> None:
+        self.phases: dict[str, dict[str, Any]] = {}
+        self._pending: dict[str, tuple[float, str]] = {}
+        self._total_started = time.monotonic()
+        self._total_started_iso = _utc_now_iso()
+
+    def start(self, name: str) -> None:
+        self._pending[name] = (time.monotonic(), _utc_now_iso())
+
+    def stop(self, name: str) -> None:
+        if name not in self._pending:
+            return
+        started, started_iso = self._pending.pop(name)
+        self.phases[name] = {
+            "started": started_iso,
+            "finished": _utc_now_iso(),
+            "wall_seconds": round(time.monotonic() - started, 3),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        phases = dict(self.phases)
+        phases["total"] = {
+            "started": self._total_started_iso,
+            "finished": _utc_now_iso(),
+            "wall_seconds": round(time.monotonic() - self._total_started, 3),
+        }
+        return phases
+
+
 def _run_deploy_combo(
     request: pytest.FixtureRequest,
     db_mode: str,
@@ -2768,6 +2811,8 @@ def _run_deploy_combo(
         f"{common_config.registry_project.strip().strip('/')}"
     )
 
+    clock = _PhaseClock()
+    clock.start("prerequisites")
     if registry_mode == "local":
         check_selfhosted_harbor_prerequisites(
             ssh_executor,
@@ -2828,6 +2873,8 @@ def _run_deploy_combo(
             ssh_config.wait_command_timeout,
         )
 
+    clock.stop("prerequisites")
+
     # --resume：仅跳过已 PASS 且包指纹未变的组合（清理永远全做，失败组合全量重跑）
     if request.config.getoption("--resume", default=False) and _combo_passed_before(
         evidence_writer, combo, prereqs.packages
@@ -2837,6 +2884,7 @@ def _run_deploy_combo(
             f"{_packages_stamp(prereqs.packages)!r}"
         )
 
+    clock.start("clean")
     clean_evidence: CleanEvidence | None = None
     if common_config.clean_before_install:
         clean_evidence = clean_sdp(
@@ -2865,6 +2913,7 @@ def _run_deploy_combo(
         reset_released_static_pv(
             ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
         )
+    clock.stop("clean")
 
     # P-9 并行化（PERFORMANCE-100X）：local 模式的 harbor 部署与 certs/gateway
     # 无依赖关系——后台线程部署 harbor，主线程继续 certs→gateway；stock 前
@@ -2881,16 +2930,20 @@ def _run_deploy_combo(
             storage_class,
             wait_timing.interval,
         )
+        clock.start("harbor")
         harbor_thread.start()
 
+    clock.start("certs")
     cert_evidence: CertEvidence | None = None
     cert_evidence = create_certs(
         ssh_executor, namespace, ssh_config.wait_command_timeout
     )
+    clock.stop("certs")
 
     # 平台入口网关（A-gateway 部署侧）：控制器探测/安装 + Gateway 幂等 apply +
     # envoy 数据面资源收敛 + 节点 hosts 固化。console-ingress-tls 依赖 certs 先行，
     # 三组件 HTTPRoute parentRef 到它，故必须先于组件 helm install。
+    clock.start("gateway_setup")
     gateway_hostname = urlparse(common_config.web_base_url).hostname or ""
     gateway_evidence = ensure_platform_gateway(
         ssh_executor,
@@ -2911,6 +2964,7 @@ def _run_deploy_combo(
         "A-gateway: node /etc/hosts entry write failed "
         f"for {gateway_hostname} -> {gateway_evidence['address']}"
     )
+    clock.stop("gateway_setup")
 
     registry_base = "/".join(
         part
@@ -2928,6 +2982,7 @@ def _run_deploy_combo(
         # join 收结果；异常按串行语义重新抛出，断言与 evidence 形状不变。
         assert harbor_thread is not None and harbor_holder is not None
         harbor_thread.join()
+        clock.stop("harbor")
         if harbor_holder["error"] is not None:
             raise harbor_holder["error"]
         harbor_evidence = harbor_holder["evidence"]
@@ -2944,12 +2999,15 @@ def _run_deploy_combo(
         )
 
         # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
+    clock.start("pull_secret")
     pull_secret = ensure_pull_secret(
         ssh_executor, namespace, registry_addr, ssh_config.wait_command_timeout
     )
+    clock.stop("pull_secret")
 
     # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热）。keycloak
     # 直接用 hub 包内已备货的 tar（不依赖 quay 可达）；PG 走节点 tar 兜底。
+    clock.start("stock")
     stock_steps: list[SSHResult] = []
     pg_stock = {
         "kind": "load",
@@ -2976,6 +3034,9 @@ def _run_deploy_combo(
         )
     )
 
+    clock.stop("stock")
+
+    clock.start("postgres")
     pg_evidence: DeployEvidence | None = None
     if db_mode == "local":
         pg_evidence = deploy_postgresql(
@@ -3013,6 +3074,9 @@ def _run_deploy_combo(
                 ssh_config.wait_command_timeout,
             )
 
+    clock.stop("postgres")
+
+    clock.start("package_verify")
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
     for component in COMPONENTS:
@@ -3063,7 +3127,9 @@ def _run_deploy_combo(
                 )
             )
         plans.append(plan)
+    clock.stop("package_verify")
 
+    clock.start("components_commit")
     # P-9 并行化：三个组件 release 互不依赖（各自 helm install），并发提交；
     # 证据按组件归位，失败原样透出（A3 断言语义不变）。SSHExecutor 经
     # paramiko 多通道并发执行，与 P-9 harbor 后台线程同源先例。
@@ -3083,6 +3149,9 @@ def _run_deploy_combo(
             commit_evidence[component] = future.result()
     steps = [step for result in commit_evidence.values() for step in result.steps]
     assert all(step.ok for step in steps), "A3: at least one deploy command failed"
+    clock.stop("components_commit")
+
+    clock.start("converge")
 
     state = wait_converged(
         ssh_executor,
@@ -3092,6 +3161,9 @@ def _run_deploy_combo(
         wait_timing.interval,
     )
 
+    clock.stop("converge")
+
+    clock.start("post_verify")
     for component in COMPONENTS:
         assert component in state.releases, f"A4: helm release {component} not found"
         expected_ref = commit_evidence[component].image_ref
@@ -3140,6 +3212,8 @@ def _run_deploy_combo(
             f"{gateway['entry_http_code']!r} (gateway data plane or hub unhealthy)"
         )
 
+    clock.stop("post_verify")
+
     evidence_writer.write_json(
         f"deploy-sdp-{combo}.json",  # 组合维度进文件名，四次运行互不覆盖
         {
@@ -3172,6 +3246,7 @@ def _run_deploy_combo(
             ),
             "steps": [asdict(step) for step in steps],
             "converge": asdict(state),
+            "phases": clock.summary(),
         },
     )
     # 收敛断言全过后记 journal，--resume 据此跳过该组合（包指纹变了记录即失效）

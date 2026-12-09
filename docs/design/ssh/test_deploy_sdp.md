@@ -155,6 +155,7 @@ sequenceDiagram
 | `CleanEvidence` | `steps`、`leftover_releases`、`leftover_secrets`、`leftover_pvcs` | 清理阶段证据与收敛探针结果，直接产出 A0 断言 |
 | `CertEvidence` | `steps` | 5 个 secret 重建的命令证据 |
 | `ConvergeState` | `releases`、`image_refs`、`ready`（均 `dict[str, …]`） | 收敛阶段观测快照；与期望值比对产出 A4-A6 |
+| `_PhaseClock`（非 dataclass） | `start`/`stop`/`summary`；每阶段 `{started, finished, wall_seconds}` | 阶段级墙钟：`SSHResult.duration` 只覆盖单条命令，phases 补齐轮询等待、本地构造与并行 overlap；证据 JSON 顶层 `phases` 段（含 `total`） |
 | 续跑日志（JSON） | `{passed: bool, stamp: str}` | `.journal-<combo>.json`；非 dataclass，读写即校验，损坏按未记录处理 |
 
 ```mermaid
@@ -416,7 +417,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 14. 逐组件 `commit_deployment`（A3）。
 15. `wait_converged` → 逐组件 A4（release 存在）/ A5（running 镜像 == 包内 chart 声明）/ A6（Pods Ready）。
 16. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
-17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖）→ 记续跑 journal。
+17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖，含 `phases` 分段墙钟）→ 记续跑 journal。
 
 **函数 → env 仓真源映射**：
 
@@ -431,7 +432,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | `ensure_registry_image` / `stock_registry_images` | hub 仓 `scripts/sdp-node-ops.sh` stock |
 | `ensure_certs` | 生成真源=本仓 `scripts/cert-build/`（self-signed-ca-cert.sh 单组件补签；cert-create.sh 四组件一次性编排，节点手工初始化用）；env 仓 cert-build 为上游同源 |
 
-**内部约定**：远端临时目录用 `mktemp -d` 创建、命令链以绝对路径引用其内文件；`SSHResult.exit_code` 是提交阶段的唯一成功判据，`helm template` 预检失败视为确定性错误立即中止。证据经 `evidence_writer` 落 evidence，字段为 command/stdout/stderr/exit_code/duration。
+**内部约定**：远端临时目录用 `mktemp -d` 创建、命令链以绝对路径引用其内文件；`SSHResult.exit_code` 是提交阶段的唯一成功判据，`helm template` 预检失败视为确定性错误立即中止。证据经 `evidence_writer` 落 evidence，字段为 command/stdout/stderr/exit_code/duration；顶层另含 `phases` 分段墙钟（prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total，各段 started/finished 为 UTC ISO、wall_seconds 为墙钟秒；harbor 段跨 P-9 后台线程区间）。
 
 ## 5. 一致性校验
 
@@ -476,6 +477,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | 证据 JSON 新增顶层 `phases` 分段墙钟（`_PhaseClock`：prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total；started/finished=UTC ISO、wall_seconds=墙钟秒），harbor（P-9 后台线程）跨非连续区间显式 start/stop 打点 | 部署耗时分析需要分段报表：`SSHResult.duration` 只覆盖单条命令，轮询 sleep、本地构造与并行 overlap 不落任何命令；分段计时是验收其它部署优化项的前置数据源 |
 | 2026-12-04 | 修正制品静态 PV 重跑策略：`reclaimPolicy` 由 Delete 改 Retain，apply 前主动 force delete 同名旧 PV（清 Released/Failed 与旧 claimRef）再建全新 Available 态；`helm_sets` 三键覆盖改为扁平字符串序列 | 组合全量首跑暴露：NFS 无 deleter 插件，Delete 在 clean 删 PVC 时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态 → PVC 永久 Pending、hub 副本 Pending；另 artifact-nfs 的 `--set` 被写成嵌套 tuple，`shlex.quote` 报 TypeError |
 | 2026-12-04 | 全量执行顺序按 marker 分层固化：周边服务（mutating）→ SDP 部署（destructive）→ 其余验收层，层内保留收集顺序，两种门控模式下均生效 | 用户要求周边依赖服务先跑、SDP 部署后跑 |
 | 2026-12-04 | registry 登录态维持环境预配置：用例只读检查 `~/.docker/config.json` 的 host 条目存在性，不读取节点凭据文件、不代做登录；曾新增 `ensure_registry_login` 消费 `/root/dockerlogin.txt` 的方案已整体撤销 | 用户裁定登录步骤就要配置好，用例不接管登录 |
