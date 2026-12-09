@@ -664,6 +664,36 @@ def create_certs(executor: SSHExecutor, namespace: str, timeout: float) -> CertE
     return evidence
 
 
+def assert_certs_present(
+    executor: SSHExecutor, namespace: str, timeout: float
+) -> CertEvidence:
+    """增量模式证书在位断言：五个 TLS/CA secret 存在即过（A-inc）。
+
+    只锚定「在位」不校验内容——内容漂移由 post_verify 的 A-gateway 入口探针
+    与 e2e TLS 路径兜底；缺失即 FAIL 带清单，改回 full 重跑即自愈。
+    """
+    evidence = CertEvidence()
+    ns = shlex.quote(namespace)
+    secrets = sorted({name for name, _, _ in CERT_SECRET_PLAN})
+    probe = executor.execute(
+        f"for s in {' '.join(shlex.quote(n) for n in secrets)}; do "
+        f'kubectl get secret $s -n {ns} >/dev/null 2>&1 || echo "missing: $s"; done',
+        timeout=timeout,
+    )
+    evidence.steps.append(probe)
+    missing = [
+        line.removeprefix("missing: ")
+        for line in probe.stdout.splitlines()
+        if line.startswith("missing: ")
+    ]
+    if missing or not probe.ok:
+        raise RuntimeError(
+            f"A-inc: deploy_mode=incremental requires existing cert secrets, "
+            f"missing={missing} (run a full deploy first)"
+        )
+    return evidence
+
+
 # ---------- 部署组合矩阵（2×2 = db_mode × registry_mode；用例独立 = 每例完整 clean→部署→收敛） ----------
 # combo token 既是 active_combos 配置键也是 parametrize id（单一真源；ASCII 保证 -k 过滤、
 # 终端与报告兼容）。维度语义：local=随平台部署的自建实例、remote=外部托管实例。
@@ -1491,6 +1521,43 @@ def _gateway_helm_version() -> str:
     if not charts:
         raise RuntimeError(f"gateway chart asset missing under {GATEWAY_SCRIPTS_DIR}")
     return charts[-1].name.removeprefix("gateway-helm-").removesuffix(".tgz")
+
+
+def assert_gateway_present(
+    executor: SSHExecutor, namespace: str, hostname: str, timeout: float
+) -> dict[str, Any]:
+    """增量模式网关在位断言（A-inc）：Gateway 有 status address + 节点 hosts 固化在位。
+
+    返回与 ensure_platform_gateway 兼容的字段形态（gateway_applied/address/
+    hosts_fixed/steps），A-gateway 三断言原样复用；不满足即 FAIL——前提 =
+    同环境全量成功跑过一次，入口面漂移改回 full 重跑即自愈。
+    """
+    evidence: dict[str, Any] = {"steps": [], "incremental": True}
+    addr = executor.execute(
+        f"kubectl get gateway sdp-gateway -n {shlex.quote(namespace)} "
+        f"-o jsonpath='{{.status.addresses[0].value}}'",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(addr))
+    address = addr.stdout.strip()
+    evidence["address"] = address if addr.ok and address else None
+    evidence["gateway_applied"] = bool(addr.ok and address)
+    hosts = executor.execute(
+        f"grep -Eq '(^|[[:space:]]){shlex.quote(hostname)}([[:space:]]|$)' /etc/hosts",
+        timeout=timeout,
+    )
+    evidence["steps"].append(asdict(hosts))
+    evidence["hosts_fixed"] = hosts.ok
+    if not evidence["gateway_applied"]:
+        raise RuntimeError(
+            "A-inc: gateway sdp-gateway has no status address in incremental mode "
+            "(run a full deploy first)"
+        )
+    if not hosts.ok:
+        raise RuntimeError(
+            f"A-inc: node /etc/hosts entry missing for {hostname} in incremental mode"
+        )
+    return evidence
 
 
 def ensure_platform_gateway(
@@ -2762,6 +2829,15 @@ class _PhaseClock:
             "wall_seconds": round(time.monotonic() - started, 3),
         }
 
+    def skip(self, name: str) -> None:
+        """Record a skipped phase; the phase report distinguishes 跳过 from completion."""
+        self.phases[name] = {
+            "started": None,
+            "finished": None,
+            "skipped": True,
+            "wall_seconds": 0.0,
+        }
+
     def summary(self) -> dict[str, Any]:
         phases = dict(self.phases)
         phases["total"] = {
@@ -2798,6 +2874,8 @@ def _run_deploy_combo(
     """
     combo = combo_token(db_mode, registry_mode, artifact_nfs)
     namespace = api_config.namespace
+    # 迭代增量模式：跳过环境准备段，前提 = 同环境全量成功跑过一次
+    incremental = common_config.deploy_mode == "incremental"
     db = resolve_db_config(common_config, db_mode, namespace)
     registry_addr, registry_project = resolve_registry_targets(
         common_config, registry_mode
@@ -2886,7 +2964,7 @@ def _run_deploy_combo(
 
     clock.start("clean")
     clean_evidence: CleanEvidence | None = None
-    if common_config.clean_before_install:
+    if common_config.clean_before_install and not incremental:
         clean_evidence = clean_sdp(
             ssh_executor,
             namespace,
@@ -2914,6 +2992,9 @@ def _run_deploy_combo(
             ssh_executor, nfs_cfg.pv_name.strip(), ssh_config.wait_command_timeout
         )
     clock.stop("clean")
+    if incremental:
+        # 覆盖秒级空跑计时为显式 skipped 标记（分段报表区分「跳过」与「完成」）
+        clock.skip("clean")
 
     # P-9 并行化（PERFORMANCE-100X）：local 模式的 harbor 部署与 certs/gateway
     # 无依赖关系——后台线程部署 harbor，主线程继续 certs→gateway；stock 前
@@ -2935,9 +3016,14 @@ def _run_deploy_combo(
 
     clock.start("certs")
     cert_evidence: CertEvidence | None = None
-    cert_evidence = create_certs(
-        ssh_executor, namespace, ssh_config.wait_command_timeout
-    )
+    if incremental:
+        cert_evidence = assert_certs_present(
+            ssh_executor, namespace, ssh_config.wait_command_timeout
+        )
+    else:
+        cert_evidence = create_certs(
+            ssh_executor, namespace, ssh_config.wait_command_timeout
+        )
     clock.stop("certs")
 
     # 平台入口网关（A-gateway 部署侧）：控制器探测/安装 + Gateway 幂等 apply +
@@ -2945,14 +3031,19 @@ def _run_deploy_combo(
     # 三组件 HTTPRoute parentRef 到它，故必须先于组件 helm install。
     clock.start("gateway_setup")
     gateway_hostname = urlparse(common_config.web_base_url).hostname or ""
-    gateway_evidence = ensure_platform_gateway(
-        ssh_executor,
-        namespace,
-        gateway_hostname,
-        ssh_config.wait_command_timeout,
-        ssh_config.wait_resources_timeout,
-        wait_timing.interval,
-    )
+    if incremental:
+        gateway_evidence = assert_gateway_present(
+            ssh_executor, namespace, gateway_hostname, ssh_config.wait_command_timeout
+        )
+    else:
+        gateway_evidence = ensure_platform_gateway(
+            ssh_executor,
+            namespace,
+            gateway_hostname,
+            ssh_config.wait_command_timeout,
+            ssh_config.wait_resources_timeout,
+            wait_timing.interval,
+        )
     assert gateway_evidence["gateway_applied"], (
         "A-gateway: platform Gateway apply failed (see evidence.gateway.steps)"
     )
@@ -3009,45 +3100,49 @@ def _run_deploy_combo(
     # 直接用 hub 包内已备货的 tar（不依赖 quay 可达）；PG 走节点 tar 兜底。
     clock.start("stock")
     stock_steps: list[SSHResult] = []
-    pg_stock = {
-        "kind": "load",
-        "source": PG_IMAGE_TAR,
-        "source_ref": f"postgres:{PG_IMAGE_TAG}",
-    }
-    stock_steps.extend(
-        ensure_bundle_images(
-            ssh_executor,
-            prereqs.runtime,
-            prereqs.packages["hub"].path,
-            registry_base,
-            ssh_config.wait_command_timeout,
+    if not incremental:
+        pg_stock = {
+            "kind": "load",
+            "source": PG_IMAGE_TAR,
+            "source_ref": f"postgres:{PG_IMAGE_TAG}",
+        }
+        stock_steps.extend(
+            ensure_bundle_images(
+                ssh_executor,
+                prereqs.runtime,
+                prereqs.packages["hub"].path,
+                registry_base,
+                ssh_config.wait_command_timeout,
+            )
         )
-    )
-    stock_steps.extend(
-        ensure_registry_image(
-            ssh_executor,
-            prereqs.runtime,
-            pg_image_ref,
-            registry_base,
-            pg_stock,
-            ssh_config.wait_command_timeout,
+        stock_steps.extend(
+            ensure_registry_image(
+                ssh_executor,
+                prereqs.runtime,
+                pg_image_ref,
+                registry_base,
+                pg_stock,
+                ssh_config.wait_command_timeout,
+            )
         )
-    )
-
     clock.stop("stock")
+    if incremental:
+        # 覆盖秒级空跑计时为显式 skipped 标记（分段报表区分「跳过」与「完成」）
+        clock.skip("stock")
 
     clock.start("postgres")
     pg_evidence: DeployEvidence | None = None
     if db_mode == "local":
-        pg_evidence = deploy_postgresql(
-            ssh_executor,
-            namespace,
-            pg_image_ref,
-            PULL_SECRET_NAME,
-            storage_class,
-            ssh_config.wait_command_timeout,
-            ssh_config.wait_resources_timeout,
-        )
+        if not incremental:
+            pg_evidence = deploy_postgresql(
+                ssh_executor,
+                namespace,
+                pg_image_ref,
+                PULL_SECRET_NAME,
+                storage_class,
+                ssh_config.wait_command_timeout,
+                ssh_config.wait_resources_timeout,
+            )
         assert _pods_ready(
             ssh_executor, namespace, "app=postgres", ssh_config.wait_command_timeout
         ), "A-pg: postgres deployment is not ready"
@@ -3225,6 +3320,7 @@ def _run_deploy_combo(
             "runtime": prereqs.runtime,
             "namespace": namespace,
             "registry": {"addr": registry_addr, "project": registry_project},
+            "deploy_mode": common_config.deploy_mode,
             "pull_secret": pull_secret,
             "selected_packages": selected,
             "clean": asdict(clean_evidence) if clean_evidence is not None else None,

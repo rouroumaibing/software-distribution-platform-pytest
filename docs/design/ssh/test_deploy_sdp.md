@@ -419,6 +419,11 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 16. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
 17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖，含 `phases` 分段墙钟）→ 记续跑 journal。
 
+**deploy_mode 运行期语义**（`common.deploy_mode`，默认 full，evidence 顶层带 `deploy_mode`）：
+
+- `full` = 上述执行链全量。
+- `incremental`（迭代增量）：跳过 clean 与 stock（phases 报表记 `skipped`）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 full 重跑即自愈。
+
 **函数 → env 仓真源映射**：
 
 | 函数 | env 仓真源 |
@@ -464,6 +469,8 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
 | A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |
 
+| A-inc | 增量模式环境在位（仅 `deploy_mode=incremental`）：certs 五 secret 存在、Gateway `sdp-gateway` 有 status address、节点 hosts 固化、（db_mode=local）PG pods ready + database ready | 在位探针 exit 0 / jsonpath 非空 / `_pods_ready` True | `common.deploy_mode` + 前提「同环境全量成功跑过一次」 | 已实现【未运行验证】（下次增量部署真跑） |
+
 当前验证状态：A0-A6、A-pg、A-harbor 已在四组合真跑中全部实测通过；`--resume` 的跳过（journal 命中）与全量重跑（journal 删除/包指纹变化）两条路径均已实测。
 
 **实现裁定**：
@@ -477,6 +484,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | 新增 `deploy_mode` 运行期语义（QW-1）：`common.deploy_mode=incremental` 迭代增量——跳过 clean/stock（phases 记 `skipped`），certs/gateway/PG 改在位断言（A-inc：五 secret 在位 / Gateway status address / 节点 hosts / PG pods+database ready），prerequisites/pull_secret/harbor 早退/组件 helm/converge/post_verify 不变；config 与 config_models 增 `deploy_mode`（默认 full 不改现行为） | 用户拍板 QW-1（迭代部署省环境准备三段，收益最大）；kubectl 出包（QW-2①）探索发现与 G-7 已拍板设计冲突且 DefaultKubectlImage 不在部署链备货清单，转做 QW-1 |
 | 2026-12-09 | 证据 JSON 新增顶层 `phases` 分段墙钟（`_PhaseClock`：prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total；started/finished=UTC ISO、wall_seconds=墙钟秒），harbor（P-9 后台线程）跨非连续区间显式 start/stop 打点 | 部署耗时分析需要分段报表：`SSHResult.duration` 只覆盖单条命令，轮询 sleep、本地构造与并行 overlap 不落任何命令；分段计时是验收其它部署优化项的前置数据源 |
 | 2026-12-04 | 修正制品静态 PV 重跑策略：`reclaimPolicy` 由 Delete 改 Retain，apply 前主动 force delete 同名旧 PV（清 Released/Failed 与旧 claimRef）再建全新 Available 态；`helm_sets` 三键覆盖改为扁平字符串序列 | 组合全量首跑暴露：NFS 无 deleter 插件，Delete 在 clean 删 PVC 时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态 → PVC 永久 Pending、hub 副本 Pending；另 artifact-nfs 的 `--set` 被写成嵌套 tuple，`shlex.quote` 报 TypeError |
 | 2026-12-04 | 全量执行顺序按 marker 分层固化：周边服务（mutating）→ SDP 部署（destructive）→ 其余验收层，层内保留收集顺序，两种门控模式下均生效 | 用户要求周边依赖服务先跑、SDP 部署后跑 |
