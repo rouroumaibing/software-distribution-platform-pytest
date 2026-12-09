@@ -1,0 +1,232 @@
+"""Business S5: artifact bytes actually persisted in the hub filesystem store.
+
+Design truth: ``docs/design/ssh/test_ssh_business_artifact_state.md``;
+scenario truth: ``docs/automation/business-scenario-plan.md`` §3.7 / §2 S5.
+
+Contract truth (verified 2026-12-09):
+- Artifact store default driver is ``filesystem`` (hub config.go:374; the
+  platform ships no object store), root = ``ARTIFACT_STORE_LOCAL_ROOT``
+  (hub chart values.yaml ``localRoot: /data/artifacts``, mounted on a PVC).
+  Objects land at ``<localRoot>/<storageKey>`` (storage/local.go Put via
+  filepath.Join(l.root, key)).
+- Upload path: ``PUT /runs/:id/artifacts/:name`` (two-phase, same endpoint the
+  runner is supposed to call — see S1 design doc / gap N9: the runner does not
+  collect ``produces`` yet, so this case drives the upload endpoint directly).
+- Runner reflux runs on the deploy node; hub API is reached through the jump
+  host tunnel on a dedicated port (8445 — api suite owns 8443, rollout suite
+  8444, full regression runs both in one process).
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from testkit.ssh.executor import SSHExecutor
+from testkit.utils.wait import WaitHelper
+
+from common.clients import HubClient
+from common.config_models import ApiConfig, SshConfig
+
+pytestmark = [pytest.mark.ssh, pytest.mark.requires_cloud]
+
+SDP_NS = "sdp-workflow"  # 与 test_sdp_alert_rules.py 同真源
+HUB_TUNNEL_LISTEN_PORT = 8445
+ARTIFACT_LOCAL_ROOT = "/data/artifacts"  # hub chart values.yaml localRoot（真源）
+RUN_POLL_INTERVAL = 5.0
+RUN_TERMINAL_TIMEOUT = 150.0
+TERMINAL_PHASES = ("Succeeded", "Failed", "Cancelled")
+
+UPLOAD_BODY = b"s5-artifact-disk-payload-" + uuid.uuid4().hex.encode()
+UPLOAD_NAME = "s5-probe.bin"
+
+
+@pytest.fixture(scope="module")
+def artifact_hub_client(
+    api_config: ApiConfig, ssh_config: SshConfig
+) -> Iterator[HubClient]:
+    """跳板机隧道上的 HubClient（独立端口 8445；与 api/rollout 套件不冲突）。"""
+    from urllib.parse import urlparse
+
+    from common.api_tunnel import ApiTunnel
+
+    parsed = urlparse(api_config.api_base_url)
+    assert parsed.hostname, f"api_base_url has no hostname: {api_config.api_base_url}"
+    tunnel = ApiTunnel(
+        ssh_config,
+        remote_host=parsed.hostname,
+        listen_port=HUB_TUNNEL_LISTEN_PORT,
+        remote_port=443,
+    )
+    tunnel.start()
+    original = api_config.api_base_url
+    api_config.api_base_url = (
+        f"{parsed.scheme}://{parsed.hostname}:{HUB_TUNNEL_LISTEN_PORT}"
+        f"{parsed.path.rstrip('/')}"
+    )
+    try:
+        yield HubClient(api_config)
+    finally:
+        api_config.api_base_url = original
+        tunnel.stop()
+
+
+@pytest.fixture(scope="module")
+def artifact_run(
+    artifact_hub_client: HubClient,
+) -> Iterator[dict[str, Any]]:
+    """上传锚点 run：pipeline(kind=build)+task+trigger（不必终态，run 存在即可上传）。"""
+
+    hub = artifact_hub_client
+    comp_page = hub.get("/components", params={"page": 1, "pageSize": 1})
+    comps = comp_page.get("items") or []
+    if not comps:
+        pytest.skip("no component registered (GET /components empty): S5 needs one")
+    comp_id = comps[0]["id"]
+
+    pipe = hub.create(
+        "/pipelines",
+        {
+            "componentId": comp_id,
+            "name": f"E2E制品落盘流水线{uuid.uuid4().hex[:8]}",
+            "kind": "build",
+        },
+    )
+    assert pipe.get("id"), "S5 pipeline create returned no data.id"
+    stage = task = None
+    try:
+        stage = hub.create(
+            f"/pipelines/{pipe['id']}/stages",
+            {
+                "name": "artifact-stage",
+                "sortOrder": 1,
+            },
+        )
+        assert stage.get("id"), "S5 stage create returned no data.id"
+        task = hub.create(
+            f"/stages/{stage['id']}/tasks",
+            {
+                "name": "noop",
+                "type": "Build",
+                "image": "busybox",
+                "command": ["true"],
+                "displayOrder": 1,
+                "timeoutSeconds": 300,
+            },
+        )
+        assert task.get("id"), f"S5 task create returned no data.id: {task}"
+        page = hub.create(f"/pipelines/{pipe['id']}/runs", {})
+        runs = page if isinstance(page, list) else (page or [])
+        assert runs, "S5 trigger returned empty run list"
+        run_id = runs[0]["id"]
+
+        def _dispatched() -> bool:
+            phase = hub.get(f"/runs/{run_id}").get("phase")
+            return phase not in ("Pending",) or phase in TERMINAL_PHASES
+
+        try:
+            WaitHelper(
+                timeout=RUN_TERMINAL_TIMEOUT, interval=RUN_POLL_INTERVAL
+            ).until_true(_dispatched)
+        except Exception as exc:  # noqa: BLE001 - 派发不动属 runner 离线，见用例 SKIP
+            pytest.skip(f"S5 run not dispatched (runner offline?): {exc}")
+        yield {"id": run_id, "pipeline_id": pipe["id"]}
+    finally:
+        for path in (
+            f"/tasks/{task['id']}" if task else None,
+            f"/stages/{stage['id']}" if stage else None,
+        ):
+            if path:
+                try:
+                    hub.delete(path)
+                except RuntimeError as exc:
+                    print(f"[cleanup] {path} delete tolerated failure: {exc}")
+        try:
+            hub.delete(f"/pipelines/{pipe['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 pipeline delete tolerated failure: {exc}")
+
+
+def _hub_pod_name(ex: SSHExecutor) -> str:
+    out = ex.execute(
+        f"kubectl get pods -n {SDP_NS} --no-headers "
+        f"-o custom-columns=':metadata.name,:status.phase'",
+        timeout=30,
+    )
+    for line in (out.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].startswith("hub") and parts[1] == "Running":
+            return parts[0]
+    raise AssertionError(
+        f"no Running hub pod in ns {SDP_NS} (got: {out.stdout!r} stderr: {out.stderr!r})"
+    )
+
+
+@pytest.mark.mutating
+def test_uploaded_artifact_bytes_persist_in_hub_filesystem_store(
+    deploy_ssh_executor: SSHExecutor,
+    artifact_hub_client: HubClient,
+    artifact_run: dict[str, Any],
+) -> None:
+    """制品落盘：上传字节 → hub 行登记 → PVC 上 <localRoot>/<storageKey> 存在且
+    字节数与登记行一致（S1 验 API 闭环，本用例验磁盘真身——闭环的最后一格）。
+    """
+    hub = artifact_hub_client
+    run_id = artifact_run["id"]
+
+    uploaded = hub.request(
+        "PUT",
+        f"/runs/{run_id}/artifacts/{UPLOAD_NAME}",
+        data=UPLOAD_BODY,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert uploaded.status_code == 200, (
+        f"S5 artifact upload failed: HTTP {uploaded.status_code} "
+        f"(body: {uploaded.text[:200]})"
+    )
+    row = uploaded.json().get("data") or {}
+    artifact_id = row.get("id")
+    storage_key = row.get("storageKey")
+    size_bytes = row.get("sizeBytes")
+    try:
+        assert artifact_id and storage_key, f"upload row missing id/storageKey: {row}"
+        assert size_bytes == len(UPLOAD_BODY), (
+            f"registered sizeBytes={size_bytes!r} != uploaded {len(UPLOAD_BODY)}"
+        )
+
+        pod = _hub_pod_name(deploy_ssh_executor)
+        stat = deploy_ssh_executor.execute(
+            f"kubectl exec -n {SDP_NS} {pod} -- wc -c "
+            f"'{ARTIFACT_LOCAL_ROOT}/{storage_key}'",
+            timeout=30,
+        )
+        assert stat.exit_code == 0, (
+            f"artifact file missing on hub PVC: "
+            f"{ARTIFACT_LOCAL_ROOT}/{storage_key} (stderr: {stat.stderr[:200]})"
+        )
+        disk_bytes = int((stat.stdout or "0 0").split()[0])
+        assert disk_bytes == len(UPLOAD_BODY), (
+            f"disk bytes {disk_bytes} != uploaded {len(UPLOAD_BODY)} "
+            f"(storageKey={storage_key})"
+        )
+
+        hub.delete(f"/artifacts/{artifact_id}")
+        artifact_id = None  # 已删，finally 不重复
+        gone = deploy_ssh_executor.execute(
+            f"kubectl exec -n {SDP_NS} {pod} -- ls "
+            f"'{ARTIFACT_LOCAL_ROOT}/{storage_key}'",
+            timeout=30,
+        )
+        assert gone.exit_code != 0, (
+            f"artifact file survived delete on PVC: {storage_key}"
+        )
+    finally:
+        if artifact_id:
+            try:
+                hub.delete(f"/artifacts/{artifact_id}")
+            except RuntimeError as exc:
+                print(
+                    f"[cleanup] artifact {artifact_id} delete tolerated failure: {exc}"
+                )

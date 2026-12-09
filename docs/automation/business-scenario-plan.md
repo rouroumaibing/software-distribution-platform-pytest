@@ -104,8 +104,8 @@
 | --- | --- | --- | --- |
 | 资源树四级下钻、11 个 Tab、阶段/子任务编排、shell 命令配置、配置版本历史、产物下载 | 完整可操作路径 | 已覆盖 | `router/index.ts`、`TaskFormDrawer.vue`、`ConfigTab.vue`、`ArtifactsTab.vue` |
 | 构建/发布固定阶段模板 | 无预设模板，kind 仅分类标签，阶段/任务自由组合 | 部分覆盖（N3，按实际编排建模） | `PipelinesTab.vue` 第 73–74、248 行 |
-| 审批人审批 | 运行监控可决策 + 审批中心三视图；审批策略 API 无 UI 调用 | 部分覆盖（N4） | `RunMonitorTab.vue`、`api/approval.ts` |
-| 一次扇出多环境 | `targetIds` 后端/API 支持，`TriggerRunDialog` 只发单 `targetId` | 部分覆盖（N1，产品待落地） | `api/run.ts` 第 71/83 行、`TriggerRunDialog.vue` 第 123–127 行 |
+| 审批人审批 | 运行监控可决策 + 审批中心三视图 + 审批策略 Tab（N4 落地） | **已覆盖** | `RunMonitorTab.vue`、`ApprovalPoliciesTab.vue`、`api/approval.ts` |
+| 一次扇出多环境 | `TriggerRunDialog` checkbox 多选统一走 `targetIds` | **已覆盖（N1 落地）** | `TriggerRunDialog.vue`（selectedTargets/targetIds 扇出）+ pipeline-editor-smoke 扇出断言 |
 | 阶段跳过 | DAG 失败传播产生 `Skipped`，前端展示状态并允许重跑 | **已覆盖（原 N2 误判撤回）** | `ui-04-task-flows.md` §6.0/§6.2、`utils/run.ts` |
 | 组件权限与用户绑定 | 组件 Tab 绑/解绑 role-bindings；用户目录在平台管理；角色 CRUD 在 `AdminRolesView.vue` | 已覆盖 | `PermissionsTab.vue`、`AdminDirectoryView.vue`、`AdminRolesView.vue` |
 | 制品→发布联动 | 触发弹窗版本 picker 填 `VERSION` 参数（B-20 最小版） | 部分覆盖 | `TriggerRunDialog.vue` 第 99–106 行 |
@@ -127,22 +127,23 @@
 
 | 编号 | 缺口 | 类型 | 处置 |
 | --- | --- | --- | --- |
-| N1 | 多目标扇出无 UI | 产品待落地（用户已裁定要扇出） | console `TriggerRunDialog` 增加多目标勾选走 `targetIds`；pytest 先用 API 层验证扇出契约 |
+| N1 | 多目标扇出无 UI | **已落地**（console 交付） | `TriggerRunDialog.vue` 目标改 checkbox 多选，触发统一走 `targetIds`（单选=长度 1 的扇出，同一请求路径）；smoke 新增扇出断言（pipeline-editor-smoke 72 断言）；pytest S2 扇出用例与 UI-F05 随之可真验 |
 | N2 | ~~阶段跳过无入口~~ | 误判已撤回 | 真源确认是 DAG 自动传播，前端展示正确；改为补失败传播用例 |
 | N3 | 构建/发布无阶段模板 | 语义偏差 | 用例按实际编排显式建阶段任务；模板若需要另立产品需求 |
-| N4 | 审批策略 API 无 UI | 前端功能缺口 | 加策略编辑入口；当前只能配任务级 `allowedApprovers` |
+| N4 | 审批策略 API 无 UI | **已落地**（console 交付） | 组件详情新增「审批策略」Tab（`ApprovalPoliciesTab.vue`，component:manage 收敛）：组件默认档+环境覆盖档列表/编辑（mode any/all/n + minApprovals 校验 + assignees 逗号转 JSON + 编辑禁改范围）；contract-sync 三方契约同步（Tab 12 个）；smoke 新增 3 断言（platform-perm-smoke 29 断言） |
 | N5 | ~~组件内新建权限~~ | 已消解 | 用户明确为「组件访问权限 + 用户绑定」，role-bindings 已覆盖，补自动化用例 |
-| N6 | `TestCase/ui/` 空目录 | pytest 缺口 | 优先落 UI-F 六条，判据哈希绑定已有基础设施 |
+| N6 | `TestCase/ui/` 空目录 | **已落地** | `test_ui_business_flows.py` 六场景（每场景独立 test 函数，落地形态按实现校正）；playwright 可选驱动 + 三级 SKIP 降级；UI-F05 随 N1 落地可真验；设计文档 `docs/design/ui/test_ui_business_flows.md` 同步修订 |
 | N7 | ~~viewer/normal 账号未提供~~ | 已消解 | 测试用例经 hub 代理动态创建（3.5），不再依赖手工配置 |
 | N8 | ~~hub 目录代理缺 `DELETE /keycloak/users/:id` 路由别名；生产级联装配未接通~~ **已收口** | 已修复 | hub #37 落地：两条 DELETE 路由（用户复用 `DeleteOrgUser`、组新增独立 handler）+ `main.go` `.WithCascade(...)` 级联装配，本地 gate 全绿并已推送；pytest 夹具清理改硬删除（404 幂等）。残余【未运行验证】：云上真实 KC 删除与 token 失效窗口，随下次部署窗口验证（docs 仓 `plans/DELETE-KEYCLOAK-USER-2026-12-09.md`） |
+| N9 | runner 侧无制品收集/上传实现（`produces` 只透传 runnerproto，runner 仓 grep artifact 零命中） | 产品缺口（2026-12-09 S1 落地期审计新立） | 归档因果链「produces 声明 → runner 收集 → 上传 → 制品行落库」整条腿待产品落地；hub 侧两阶段上传端点 `PUT /runs/:id/artifacts/:name` 在位（S1/S5 用例直接驱动验证 API+磁盘闭环）；N9 落地后补「Succeeded run + produces → GET /artifacts 命中」因果用例 |
 
 ## 7. 分期建议
 
 | 期 | 范围 | 理由 |
 | --- | --- | --- |
 | P0 | S0 + S3 环境/配置 + 3.5 账号夹具 | **代码已落地**（`test_api_business_tree_cascade.py` + `test_api_business_component_admin.py` 3 用例 + 共享 fixture 链上移 api conftest；本地 gate 全绿，线上实际响应【未运行验证】随首次云上跑）；账号夹具是 P2 权限用例前置 |
-| P1 | S1 + UI-F01/F02/F03 | 覆盖核心构建链路；制品闭环先做探针 |
-| P2 | S2 + UI-F04/F05/F06 + S5 + 权限/自审用例 | 依赖 N1 产品落地与失败传播探针（N8 清理已收口） |
+| P1 | S1 + UI-F01/F02/F03 | **代码已落地**：S1 三用例（`test_api_business_build_archive.py`——shell 日志 / hub 两阶段上传闭环 / 版本 diff+rollback；produces 归档因果改由 N9 承载）；UI-F 六场景全部落地（`test_ui_business_flows.py`）；本地 gate 全绿，云上真跑【未运行验证】 |
+| P2 | S2 + UI-F04/F05/F06 + S5 + 权限/自审用例 | **代码已落地**：S2 四用例（`test_api_business_release_gate.py`——审批等待/拒绝/扇出/失败传播）+ S3 权限三用例（capabilities 反查 / 未绑定拒绝 / 审批门+自审放行§4.4）+ S5 制品落盘 SSH 用例 + rollout 三动作两条（ssh rollout 套件）；自审语义已按 §4.4 拍板反转（旧「自审被拒」命题作废）；runner 在线/双 target/example workload 环境前提缺失时 SKIP；云上真跑【未运行验证】 |
 
 ## 8. 已裁定项与默认假设
 
@@ -166,3 +167,4 @@
 | --- | --- | --- |
 | 2026-12-09 | 初版：业务场景用例分组 + 前端覆盖核对 + 缺口 N1–N7 | 用户业务流程描述；console 源码静态核对 |
 | 2026-12-09 | 修订：四项答复裁定；撤回 N2 误判；新增测试账号夹具、跨领域最优解；N7 消解并新增 N8；同日 N8 收口（hub #37 删除路由 + 级联装配落地，夹具清理改硬删除 404 幂等） | 用户首轮答复；`ui-04-task-flows.md` §6.0/§6.2；hub keycloak directory / auth handler；跨领域调研；hub 仓提交 7defeca |
+| 2026-12-09 | 全量缺口落地：N1 扇出 UI + N4 审批策略 Tab（console，12 smoke 全绿）；N6 UI 六场景；S1/S2/S3/S5 用例与 rollout 三动作；自审语义按 §4.4 反转（PermissionsTab 文案同步校正）；新立 N9（runner 制品收集上传缺口）；hub 级联 repo 抽窄接口正解 + 级联真单测；swagger 重生成 | 用户「全部缺口落地」指令；hub bootstrap.go/decision 路由/artifact.go/version.go 真源；plans/INITIATED-BY-ME-2026-12-09.md §4.4 |

@@ -203,9 +203,7 @@ def sample_dual_traffic(
 
 def rollout_state(ex: SSHExecutor, crname: str) -> tuple[int, str] | None:
     """(currentWeight, phase)；该 task-run 的 rollout 不存在返回 None。"""
-    doc = _kubectl_json(
-        ex, f"get rollouts -l sdp.io/task-run={crname}", timeout=60
-    )
+    doc = _kubectl_json(ex, f"get rollouts -l sdp.io/task-run={crname}", timeout=60)
     items = doc.get("items") or []
     if not items:
         return None
@@ -235,8 +233,7 @@ def get_cr_name(hub: HubClient, run_id: str, attempts: int = 30) -> str:
         time.sleep(1)
     phase = hub.get(f"/runs/{run_id}").get("phase", "?")
     raise AssertionError(
-        f"crName not surfaced on /runs/{run_id}/tasks after polling "
-        f"(run phase={phase})"
+        f"crName not surfaced on /runs/{run_id}/tasks after polling (run phase={phase})"
     )
 
 
@@ -259,7 +256,11 @@ def _build_release_tree(
     tree_id = hub.get(f"/orgs/{org['id']}/service-tree")["id"]
     svc = hub.create(
         "/services",
-        {"serviceTreeId": tree_id, "key": f"{prefix}-svc-{ts}", "name": f"{cn_name}服务"},
+        {
+            "serviceTreeId": tree_id,
+            "key": f"{prefix}-svc-{ts}",
+            "name": f"{cn_name}服务",
+        },
     )
     comp = hub.create(
         "/components",
@@ -336,8 +337,7 @@ def rollout_hub_client(api_config: ApiConfig, ssh_config: SshConfig) -> HubClien
     tunnel.start()
     original = api_config.api_base_url
     api_config.api_base_url = (
-        f"{parsed.scheme}://{parsed.hostname}:8444"
-        f"{parsed.path.rstrip('/')}"
+        f"{parsed.scheme}://{parsed.hostname}:8444{parsed.path.rstrip('/')}"
     )
     client = HubClient(api_config)
     client.login()
@@ -404,7 +404,9 @@ def test_canary_rollout_dual_version_traffic_at_50_window_and_full_occupancy_at_
     run_id = runs[0]["id"]
     crname = get_cr_name(hub, run_id)
     prewarmed = prewarm_sample_pod(ex)
-    print(f"[canary] run={run_id} crName={crname} prewarm={'ok' if prewarmed else 'miss'}")
+    print(
+        f"[canary] run={run_id} crName={crname} prewarm={'ok' if prewarmed else 'miss'}"
+    )
 
     weight50_seen = False
     sampled = (0, 0)
@@ -499,4 +501,131 @@ def test_example_release_rollout_fills_canary_and_drains_stable_at_weight_100(
     )
     assert stable_end and stable_end[0] == 0, (
         f"stable not drained (weight=100 semantics): stable={stable_end}"
+    )
+
+
+def wait_rollout_weight(
+    ex: SSHExecutor, crname: str, want_weight: int, iters: int = ROLLOUT_POLL_ITERS
+) -> tuple[int, str] | None:
+    """轮询 rollout CR 直到 currentWeight 达到期望值；返回最后观测态。"""
+    state = None
+    for _ in range(iters):
+        state = rollout_state(ex, crname)
+        if state and state[0] == want_weight:
+            return state
+        if state and state[1] == "Failed":
+            break
+        time.sleep(RUN_POLL_INTERVAL)
+    return state
+
+
+def trigger_canary_run(hub: HubClient, canary_tree: dict) -> tuple[str, str]:
+    """触发 canary run 并取 (run_id, crName)。"""
+    triggered = hub.create(f"/pipelines/{canary_tree['pipeline']}/runs", {})
+    runs = triggered if isinstance(triggered, list) else (triggered or [])
+    assert runs, "trigger returned empty run list (contract: data is array)"
+    run_id = runs[0]["id"]
+    return run_id, get_cr_name(hub, run_id)
+
+
+def test_rollout_pause_promote_advances_weight(
+    rollout_hub_client: HubClient,
+    deploy_ssh_executor: SSHExecutor,
+    workload_baseline,
+    canary_tree: dict,
+) -> None:
+    """pause/promote 三动作之二（API 层 POST /runs/:id/tasks/:name/rollout）：
+    setWeight 50 后人工 pause → rollout CR 停在 Paused 不再自动推进 →
+    promote 显式推进到 100 → run 终态 Succeeded。
+
+    期望值来源：console runApi.rollout（action: pause|promote|rollback）+
+    rollout CR status.phase / currentWeight（runner 消费动作后落盘的真实状态）。
+    pause 必须落在 30s pause 窗口内（steps：setWeight 50 → pause 30s → setWeight 100）。
+    """
+    workload_baseline(WORKLOAD)
+    ex = deploy_ssh_executor
+    hub = rollout_hub_client
+    run_id, crname = trigger_canary_run(hub, canary_tree)
+    prewarm_sample_pod(ex)
+
+    state = wait_rollout_weight(ex, crname, 50)
+    assert state and state[0] == 50, (
+        f"rollout never reached weight 50 (last state={state})"
+    )
+
+    paused = hub.request(
+        "POST",
+        f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
+        json={"action": "pause", "reason": "e2e manual pause"},
+    )
+    assert paused.status_code == 200, (
+        f"pause action failed: HTTP {paused.status_code} (body: {paused.text[:200]})"
+    )
+
+    # Paused 态稳定：连续两个轮询间隔后权重仍是 50（不再自动推进）
+    time.sleep(RUN_POLL_INTERVAL * 2)
+    frozen = rollout_state(ex, crname)
+    assert frozen and frozen[0] == 50, (
+        f"rollout not frozen after pause (state={frozen})"
+    )
+
+    promoted = hub.request(
+        "POST",
+        f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
+        json={"action": "promote", "reason": "e2e manual promote"},
+    )
+    assert promoted.status_code == 200, (
+        f"promote action failed: HTTP {promoted.status_code} (body: {promoted.text[:200]})"
+    )
+
+    final = wait_rollout_weight(ex, crname, 100)
+    assert final and final[0] == 100, (
+        f"promote did not advance weight to 100 (last state={final})"
+    )
+    phase = wait_run_terminal(hub, run_id, ROLLOUT_POLL_ITERS * RUN_POLL_INTERVAL)
+    assert phase == "Succeeded", f"run terminal phase={phase} after promote"
+
+
+def test_rollout_rollback_returns_weight_to_zero(
+    rollout_hub_client: HubClient,
+    deploy_ssh_executor: SSHExecutor,
+    workload_baseline,
+    canary_tree: dict,
+) -> None:
+    """rollback 动作：canary 推进到 50% 窗口后回滚 → currentWeight 回 0、
+    canary 副本清零（回滚到 0% 语义），run 走向终态。
+
+    期望值来源：console runApi.rollout 注释（rollback=回滚到 0%）+
+    rollout CR currentWeight / canary deployment 副本（真实状态）。
+    """
+    workload_baseline(WORKLOAD)
+    ex = deploy_ssh_executor
+    hub = rollout_hub_client
+    run_id, crname = trigger_canary_run(hub, canary_tree)
+
+    state = wait_rollout_weight(ex, crname, 50)
+    assert state and state[0] == 50, (
+        f"rollout never reached weight 50 before rollback (last state={state})"
+    )
+
+    rolled = hub.request(
+        "POST",
+        f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
+        json={
+            "action": "rollback",
+            "reason": "e2e manual rollback",
+            "ticket": "E2E-RB-1",
+        },
+    )
+    assert rolled.status_code == 200, (
+        f"rollback action failed: HTTP {rolled.status_code} (body: {rolled.text[:200]})"
+    )
+
+    zero = wait_rollout_weight(ex, crname, 0)
+    assert zero and zero[0] == 0, (
+        f"rollback did not return weight to 0 (last state={zero})"
+    )
+    canary = _deploy_state(ex, f"{WORKLOAD}-canary")
+    assert canary is None or canary[0] == 0, (
+        f"canary replicas not drained after rollback: {canary}"
     )

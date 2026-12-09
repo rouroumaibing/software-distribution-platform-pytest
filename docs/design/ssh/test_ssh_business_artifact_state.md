@@ -12,11 +12,16 @@ api 层 S1 只证 hub 制品行非空（可能被上传中断/对象存储回退
 
 ## 2. 设计逻辑
 
-- **独立通道判定**：hub 侧读 `GET /artifacts/:id` 取 `sizeBytes`/`key`【未运行验证：字段名以实测为准】；
-  集群侧经部署节点 SSH 执行 `kubectl`/对象存储客户端查实际对象字节数，两者比对。不把 hub 自身记录当集群事实。
-- **依赖 S1 归档闭环**：本用例以前置条件要求存在「已归档 run 的制品」，通过配置或 fixture 参数拿到 componentId + artifact key；
-  no artifact 时 SKIP（环境前置缺失，不 setup error），符合 CASE-DESIGN「前置不满足明确 SKIP 不假绿」。
-- **破坏性标记**：本用例只读集群状态，不写不删；marker 用 `ssh` + `requires_cloud`，不挂 `destructive`（不需 `--allow-mutate`）。
+- **独立通道判定**：hub 侧读上传返回行取 `sizeBytes`/`storageKey`；集群侧经部署节点 SSH
+  `kubectl exec` 进 hub Pod 查 PVC 实际对象字节数（`wc -c`），两者比对。不把 hub 自身记录当集群事实。
+  **落地校正**：存储后端真源已核——默认 driver=filesystem（hub config.go:374，平台不带对象存储），
+  root=hub chart values.yaml `localRoot: /data/artifacts`（PVC 挂载），对象路径 `<localRoot>/<storageKey>`
+  （storage/local.go `filepath.Join(l.root, key)`）——设计期「PVC 或对象存储二选一需探针」的不确定性收口为确定契约。
+- **上传锚点自造**（不依赖 S1 产物）：用例自身经 `PUT /runs/:id/artifacts/:name` 上传唯一字节体（两阶段端点，
+  即 runner 本应调用的端点——runner 收集上传是缺口 N9），再走独立 SSH 通道核对磁盘真身。run 不必终态
+  （`runs.ComponentOfRun` 无 phase 前置）；runner 未派发 → SKIP（环境前提缺失）。
+- **破坏性标记**：上传/删除制品是 hub 数据写（自造自清理，finally 兜底删除 + 磁盘 `ls` 复核删净）；
+  集群侧其余操作只读。marker `ssh` + `requires_cloud` + `mutating`。
 - **与 canary/example 分层**：现有 SSH 六文件已覆盖发布流程真实状态（镜像、权重、PVC），本模块只加「制品落盘字节一致」一题，
   避免与既有 canary 断言重叠。
 
@@ -24,7 +29,7 @@ api 层 S1 只证 hub 制品行非空（可能被上传中断/对象存储回退
 
 | 用例 | 前置条件 | 操作 | 断言（期望值来源） |
 | --- | --- | --- | --- |
-| `test_archived_artifact_bytes_match_hub_record_in_cluster` | `deploy_ssh_executor`（恒绑部署节点）；`hub_client`；存在归档 run 的制品（componentId + artifact key 由配置或 S1 用例产物提供）；节点有 kubectl【未运行验证：制品存储位置——PVC 挂载点或对象存储桶——需实测确认】 | hub 侧 `GET /artifacts/:id` 读 `sizeBytes`/`key`；SSH 侧在部署节点执行只读命令查集群对象实际字节数（PVC 用 `kubectl exec`+`stat`，对象存储用对应客户端 stat/head） | 集群侧对象存在；实际字节数 == hub.sizeBytes；key 一致。**来源**：用户「产物管理：版本包查看/下载」+ 三层边界 ssh 层职责；hub 侧字节数来自 hub 记录，集群字节数是独立通道事实；【未运行验证：存储后端与命令形态首次跑需探针确认】 |
+| `test_uploaded_artifact_bytes_persist_in_hub_filesystem_store` | `deploy_ssh_executor`；`artifact_hub_client`（独立隧道端口 8445，与 api 8443/rollout 8444 不冲突）；`artifact_run` 夹具（组件/pipeline/task/run，runner 未派发 SKIP）| `PUT /runs/:id/artifacts/s5-probe.bin`（唯一字节体）→ 行断言 → `kubectl exec` hub Pod `wc -c /data/artifacts/<storageKey>` → `DELETE /artifacts/:id` → 磁盘 `ls` 复核删净 | 上传行 `pipelineRunId`==run、`version` 非空、`sizeBytes`==len(body)；PVC 文件存在且字节数一致；删除后磁盘无该 key。**来源**：hub chart values.yaml localRoot + storage/local.go 路径拼接 + Artifact 行字段；【未运行验证：云上真跑】 |
 
 ## 4. 一致性校验
 

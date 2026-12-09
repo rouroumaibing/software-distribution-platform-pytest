@@ -1,6 +1,6 @@
 # test_ui_business_flows — UI 六条业务场景（S4 / P1-P2）
 
-> 用例：`TestCase/ui/test_ui_business_flows.py`（当前 `TestCase/ui/` 仅 `.gitkeep`，判据已就位、用例缺位——缺口 N6）；
+> 用例：`TestCase/ui/test_ui_business_flows.py`（**已落地**，缺口 N6 收口；playwright 为可选驱动，不可用整模块 SKIP）；
 > 场景真源：`docs/automation/business-scenario-plan.md` §3.6 / §2 S4；
 > 判据唯一来源：`common/criteria.py` UI-F01–F06（`SUITES` UI-F=6，`spec` 指向 `console-ui-verification-testcases.md` §六）；
 > 三段判据与 S/A/B 分类：`docs/conventions/CASE-DESIGN.md`、`common/op_harness.py`；
@@ -14,8 +14,13 @@
 
 ## 2. 设计逻辑
 
-- **一组 parametrize，ids 用 ASCII**：`component_env` / `daily_pipeline` / `version_archive` / `version_transfer` / `prod_gate` / `failure_branch`；
-  中文对照写注释不进 id（CASE-DESIGN 命名约定，`-k` 过滤与报告工具兼容）。
+- **落地形态 = 每场景一个 test 函数**（设计期计划 parametrize，实现时改为独立函数：六条操作链差异过大，
+  parametrize 会把全部分支塞进单个 observe，可读性反降；ids 语义由函数名承载，`ui_suite` 夹具统一持 ContractSuite）。
+  `FLOW_IDS` 常量仍以 ASCII token 固化六条与判据的映射（`-k` 过滤/报告工具兼容不受影响）。
+- **驱动降级策略**：playwright 是可选依赖——未安装 → 模块级 SKIP（`pytest.skip`，环境缺失 skip 而非 setup error，
+  九对账第 6 项）；console 不可达 → 同样 SKIP；凭据未配 → SKIP。全部运行期断言【未运行验证】直至首次云上浏览器真跑。
+- **N1 已落地使 UI-F05 可真验**：console TriggerRunDialog 已改多目标 checkbox 勾选走 `targetIds`（本次 console 交付），
+  `prod_gate` 场景在 UI 层即可勾选两个目标并观察「已扇出触发 2 条运行」——不再如设计期标注的「多目标勾选 UI 缺失」。
 - **观测与判定分离**：测试代码只产出 `text/url/apiCalls/flags/counts/meta` 观测事实；
   观测里出现 `ok/spec/target/positive/forbidden/reason` 字段直接被 `contract_runner.py` 拒绝（判定污染防护）；
   断言由判据的 `positive` 逐条比对（`EVIDENCE_KEYS`：`flag` 读 `flags[name] is True`、`api` 读捕获请求、
@@ -37,7 +42,7 @@
 | `daily_pipeline`（UI-F02） | 组件+target 就绪；knownGap 已登记 | 流水线 Tab 编排 build 阶段 → 触发 → 监控页看阶段卡 → 日志 Tab | `stageGreen` + `deployed` + `logVisible`；B 类若 broker-only 只断请求 2xx 无 JS 异常。**来源**：UI-F02 + `spec` §六 UI-F02；knownGap 状态照记不作 PASS |
 | `version_archive`（UI-F03） | 构建制品闭环已探针（依赖 S1 归档用例） | 建归档流水线 → 跑出版本包 → 制品库 Tab 查看 | `versionBranch` + `archived` + `artifactAvailable`；三段含制品库行可见。**来源**：UI-F03 + `spec` §六 UI-F03；制品闭环【未运行验证】 |
 | `version_transfer`（UI-F04） | 制品库已有版本包 | 转测流水线触发弹窗版本 picker 选包 → 发布到转测环境 | `versionConsumed` + `releasedToTest`。**来源**：UI-F04 + `spec` §六 UI-F04；仅 B-20 最小版（VERSION 参数 picker），无制品→发布语义联动（规划 §3.6） |
-| `prod_gate`（UI-F05） | 生产流水线含 Approval 任务；≥2 环境 target | 触发生产流水线 → 审批中心待办决策 → 观察多环境发布 | `approvalGate` + `multiEnvReleased`。**来源**：UI-F05 + `spec` §六 UI-F05；多目标勾选 UI 缺失（N1）→ 多环境在 UI 层无法一键勾选，API 层 S2 扇出用例先证契约 |
+| `prod_gate`（UI-F05） | 生产流水线含 Approval 任务；≥2 环境 target | 触发弹窗勾选两个目标 checkbox（N1 已落地）→ 触发 → 观察扇出 toast/审批门禁 | `approvalGate` + `multiEnvReleased`。**来源**：UI-F05 + `spec` §六 UI-F05；N1 多目标勾选已随本轮 console 交付落地（`TriggerRunDialog.vue` checkbox → `targetIds`），UI 层即可验证 |
 | `failure_branch`（UI-F06） | 可注入失败的任务编排 + 可灰度流水线 | 红跑：令任务失败 → 观察下游 Skipped/重试入口 → 重投恢复；绿跑对照；另跑灰度 rollback | `failureInjected` + `retried` + `rolledBack`；Skipped 为传播状态非人工按钮（N2 撤回）；三段按 S/A/B 分类记 evidence。**来源**：UI-F06 + `spec` §六 UI-F06 / ui-04 §6.2；rerun 对 Skipped 下游行为【未运行验证】 |
 
 ## 4. 一致性校验
@@ -64,3 +69,4 @@
 | 日期 | 变更 | 依据 |
 | --- | --- | --- |
 | 2026-12-09 | 初版：UI-F01–F06 六场景走查设计，判据哈希绑定与 S/A/B 三段判据 | 用户业务流程描述；business-scenario-plan.md §3.6；criteria.py UI-F 六条；CASE-DESIGN 三段约定 |
+| 2026-12-09 | 代码落地修订：六场景独立 test 函数落地（设计期 parametrize 形态按实现校正并留痕）；playwright 可选驱动 + 三级 SKIP 降级；UI-F05 随 N1 落地可真验；gate 全绿（ruff/format/collect 6），浏览器真跑【未运行验证】 | 落地实现；CASE-DESIGN 命名约定；九对账第 6 项（环境缺失 skip） |
