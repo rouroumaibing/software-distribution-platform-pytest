@@ -84,7 +84,7 @@ def _require_repo(path: Path, label: str) -> None:
 # ---------------------------------------------------------------- 本地对账
 
 
-def test_ops_script_copies_in_sync() -> None:
+def test_ops_packaged_assets_identical_across_hub_pytest_env_repos() -> None:
     """三仓副本逐字节一致（真源=hub scripts/；env=执行现场；pytest=测试副本）。"""
     _require_repo(HUB_ROOT, "hub")
     _require_repo(ENV_ROOT, "env")
@@ -116,7 +116,7 @@ def test_ops_script_copies_in_sync() -> None:
 @pytest.mark.parametrize(
     "script", [CERT_RENEW_SCRIPT, CERT_REPLACE_SCRIPT, BACKUP_SCRIPT]
 )
-def test_ops_script_bash_syntax(script: Path) -> None:
+def test_ops_scripts_pass_bash_syntax_check(script: Path) -> None:
     """bash -n 语法门：迁移/同步后的脚本在任何执行点都不该死于语法。"""
     if not script.is_file():
         raise RuntimeError(f"local asset missing: {script}")
@@ -138,7 +138,7 @@ def ops_remote_dir(deploy_ssh_executor: SSHExecutor) -> str:
     return REMOTE_DIR
 
 
-def test_backup_dry_run(
+def test_backup_dry_run_prints_all_phase_markers_without_disk_writes(
     deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
 ) -> None:
     """--dry-run：不写盘走完全流程，begin/dry-run/finish 标记齐全（行为真源=脚本头注）。"""
@@ -159,7 +159,7 @@ def test_backup_dry_run(
 
 
 @pytest.mark.mutating
-def test_backup_secrets_real_run(
+def test_backup_secrets_real_run_writes_staging_manifest_and_self_cleans(
     deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
 ) -> None:
     """--type secrets 真跑：staging/manifest/secret 导出/整包四件齐全，跑后自清理。
@@ -207,7 +207,7 @@ def test_backup_secrets_real_run(
 # ---------------------------------------------------------------- alerting
 
 
-def test_alerting_promtool(
+def test_alerting_rules_pass_promtool_check_and_test_validation(
     deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
 ) -> None:
     """promtool check rules + test rules（官方校验器；docker 镜像缺失 SKIP）。
@@ -252,7 +252,7 @@ def test_alerting_promtool(
 # ---------------------------------------------------------------- cert
 
 
-def test_cert_renew_check_only(
+def test_cert_renew_check_only_reports_every_secret_verdict_and_ca_key_presence(
     deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
 ) -> None:
     """--check-only：逐 secret 判定行 + CA key 在位行齐全；退出码不强制 0。

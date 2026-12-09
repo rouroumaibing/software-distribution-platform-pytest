@@ -15,12 +15,12 @@
 
 | 用例 | 层 | 断言 | 前置/SKIP |
 | --- | --- | --- | --- |
-| `test_ops_script_copies_in_sync` | 本地 | 7 资产三仓 sha256 一致 | 兄弟仓不在则 SKIP |
-| `test_ops_script_bash_syntax[3]` | 本地 | bash -n 语法门 | 无 |
-| `test_backup_dry_run` | ssh | 退出码 0 + 备份开始/DRY-RUN/备份完成三段标记 | 部署节点不可达 SKIP |
-| `test_backup_secrets_real_run`(mutating) | ssh | staging+manifest+≥4 secret yaml+整包 tar.gz；跑后自清理本 stamp | 同上 |
-| `test_alerting_promtool` | ssh | promtool check rules + test rules 退出码 0 | docker 或 prom/prometheus 镜像缺失 SKIP（备货即启用） |
-| `test_cert_renew_check_only` | ssh | 4 secret 判定行齐全 + CA key 行；退出码不强制（cron 告警语义） | 同上 |
+| `test_ops_packaged_assets_identical_across_hub_pytest_env_repos` | 本地 | 7 资产三仓 sha256 一致 | 兄弟仓不在则 SKIP |
+| `test_ops_scripts_pass_bash_syntax_check[3]` | 本地 | bash -n 语法门 | 无 |
+| `test_backup_dry_run_prints_all_phase_markers_without_disk_writes` | ssh | 退出码 0 + 备份开始/DRY-RUN/备份完成三段标记 | 部署节点不可达 SKIP |
+| `test_backup_secrets_real_run_writes_staging_manifest_and_self_cleans`(mutating) | ssh | staging+manifest+≥4 secret yaml+整包 tar.gz；跑后自清理本 stamp | 同上 |
+| `test_alerting_rules_pass_promtool_check_and_test_validation` | ssh | promtool check rules + test rules 退出码 0 | docker 或 prom/prometheus 镜像缺失 SKIP（备货即启用） |
+| `test_cert_renew_check_only_reports_every_secret_verdict_and_ca_key_presence` | ssh | 4 secret 判定行齐全 + CA key 行；退出码不强制（cron 告警语义） | 同上 |
 
 ## 4. 核心数据结构 / 接口
 

@@ -31,6 +31,9 @@ class HubClient:
         self.timeout = timeout
         self.cookie_value: str | None = None
         self._session = requests.Session()
+        # 系统代理不参与 hub API 访问（e2e-smoke 内置 no_proxy 同语义）：代理
+        # 对域名隧道/直连形态都会劫持并 502；代理可达性属环境问题，不属契约。
+        self._session.trust_env = False
         self._session.verify = config.verify_tls
         self.http = self._build_http(None)
 
