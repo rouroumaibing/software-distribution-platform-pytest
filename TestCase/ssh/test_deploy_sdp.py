@@ -688,7 +688,8 @@ def assert_certs_present(
     ]
     if missing or not probe.ok:
         raise RuntimeError(
-            f"A-inc: deploy_mode=incremental requires existing cert secrets, "
+            f"A-inc: incremental deploy (clean_before_install=false) requires "
+            f"existing cert secrets, "
             f"missing={missing} (run a full deploy first)"
         )
     return evidence
@@ -2874,8 +2875,10 @@ def _run_deploy_combo(
     """
     combo = combo_token(db_mode, registry_mode, artifact_nfs)
     namespace = api_config.namespace
-    # 迭代增量模式：跳过环境准备段，前提 = 同环境全量成功跑过一次
-    incremental = common_config.deploy_mode == "incremental"
+    # 增量语义由既有开关派生（不设独立旋钮）：clean_before_install=false =
+    # 保留旧部署面（前提 = 同环境全量成功跑过一次）——跳过 clean/stock，
+    # certs/gateway/PG 改在位断言（A-inc）
+    incremental = not common_config.clean_before_install
     db = resolve_db_config(common_config, db_mode, namespace)
     registry_addr, registry_project = resolve_registry_targets(
         common_config, registry_mode
@@ -2964,7 +2967,7 @@ def _run_deploy_combo(
 
     clock.start("clean")
     clean_evidence: CleanEvidence | None = None
-    if common_config.clean_before_install and not incremental:
+    if common_config.clean_before_install:
         clean_evidence = clean_sdp(
             ssh_executor,
             namespace,
@@ -3332,7 +3335,7 @@ def _run_deploy_combo(
             "runtime": prereqs.runtime,
             "namespace": namespace,
             "registry": {"addr": registry_addr, "project": registry_project},
-            "deploy_mode": common_config.deploy_mode,
+            "incremental": incremental,
             "pull_secret": pull_secret,
             "selected_packages": selected,
             "clean": asdict(clean_evidence) if clean_evidence is not None else None,

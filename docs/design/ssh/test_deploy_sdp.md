@@ -419,10 +419,10 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 16. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
 17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖，含 `phases` 分段墙钟）→ 记续跑 journal。
 
-**deploy_mode 运行期语义**（`common.deploy_mode`，默认 full，evidence 顶层带 `deploy_mode`）：
+**增量部署语义**（由既有开关 `clean_before_install` 派生，不设独立旋钮；evidence 顶层带 `incremental` 布尔）：
 
-- `full` = 上述执行链全量。
-- `incremental`（迭代增量）：跳过 clean 与 stock（phases 报表记 `skipped`）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 full 重跑即自愈。
+- `clean_before_install=true` = 上述执行链全量。
+- `clean_before_install=false`（迭代增量）：跳过 clean 与 stock（phases 报表记 `skipped`）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 true 重跑即自愈。
 
 **函数 → env 仓真源映射**：
 
@@ -469,7 +469,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
 | A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |
 
-| A-inc | 增量模式环境在位（仅 `deploy_mode=incremental`）：certs 五 secret 存在、Gateway `sdp-gateway` 有 status address、节点 hosts 固化、（db_mode=local）PG pods ready + database ready | 在位探针 exit 0 / jsonpath 非空 / `_pods_ready` True | `common.deploy_mode` + 前提「同环境全量成功跑过一次」 | 已实现【未运行验证】（下次增量部署真跑） |
+| A-inc | 增量模式环境在位（仅 `clean_before_install=false`）：certs 五 secret 存在、Gateway `sdp-gateway` 有 status address、节点 hosts 固化、（db_mode=local）PG pods ready + database ready | 在位探针 exit 0 / jsonpath 非空 / `_pods_ready` True | `common.clean_before_install` + 前提「同环境全量成功跑过一次」 | 已实现【未运行验证】（下次增量部署真跑） |
 
 当前验证状态：A0-A6、A-pg、A-harbor 已在四组合真跑中全部实测通过；`--resume` 的跳过（journal 命中）与全量重跑（journal 删除/包指纹变化）两条路径均已实测。
 
@@ -484,6 +484,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | 撤销独立 `deploy_mode` 旋钮：增量语义改由既有 `clean_before_install` 派生（false=增量：跳过 clean/stock、certs/gateway/PG 改 A-inc 在位断言），evidence 顶层 `deploy_mode` 改 `incremental` 布尔 | 用户裁定：不引入新默认/新词汇——「是否保留旧部署面」本就是 clean_before_install 的意图分界，配置不携带环境已知状态的第二份拷贝 |
 | 2026-12-09 | postgres 阶段 remote 分支修复：`check_database_ready` 恢复为 local/remote 共享（d70bb8f 重排缩进时被吞进 local 分支，remote 组合一度失去部署前 DB 探针）；`reset_artifact_store_identity` 移出死分支，落在 `elif db_mode == "remote"` 且仅全量部署执行（增量跳过 clean 不换盘） | 第一性原理修复：postgres 阶段语义=local 部署+探针、remote 探针+换盘复位，代码与设计文档（第 12 步/时序图共享探针）漂移，以文档意图为准复位代码 |
 | 2026-12-09 | 新增 `deploy_mode` 运行期语义（QW-1）：`common.deploy_mode=incremental` 迭代增量——跳过 clean/stock（phases 记 `skipped`），certs/gateway/PG 改在位断言（A-inc：五 secret 在位 / Gateway status address / 节点 hosts / PG pods+database ready），prerequisites/pull_secret/harbor 早退/组件 helm/converge/post_verify 不变；config 与 config_models 增 `deploy_mode`（默认 full 不改现行为） | 用户拍板 QW-1（迭代部署省环境准备三段，收益最大）；kubectl 出包（QW-2①）探索发现与 G-7 已拍板设计冲突且 DefaultKubectlImage 不在部署链备货清单，转做 QW-1 |
 | 2026-12-09 | 证据 JSON 新增顶层 `phases` 分段墙钟（`_PhaseClock`：prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total；started/finished=UTC ISO、wall_seconds=墙钟秒），harbor（P-9 后台线程）跨非连续区间显式 start/stop 打点 | 部署耗时分析需要分段报表：`SSHResult.duration` 只覆盖单条命令，轮询 sleep、本地构造与并行 overlap 不落任何命令；分段计时是验收其它部署优化项的前置数据源 |
