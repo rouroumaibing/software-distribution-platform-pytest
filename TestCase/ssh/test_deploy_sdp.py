@@ -1104,10 +1104,11 @@ def align_realm_admin_password(
     用 master token 把 realm admin 重置回 adminPassword 真源值（master token 先试
     chart 值、再试 legacy 引导默认值，首装与存量库都可用），随后 hub login 闭环验证。
     """
-    base = api_base_url.rstrip("/")
+    root = api_base_url.rstrip("/")
+    root = root.removesuffix("/api/v1")
     script = (
         "set -e\n"
-        f"KC={base}/keycloak\n"
+        f"KC={root}/keycloak\n"
         "get_token() { curl -sk --max-time 10 -X POST "
         '"$KC/realms/master/protocol/openid-connect/token" '
         "-d grant_type=password -d client_id=admin-cli "
@@ -1131,7 +1132,7 @@ def align_realm_admin_password(
         "curl -sk --max-time 10 -o /dev/null -w 'verify-login: %{http_code}\\n' "
         "-H 'Content-Type: application/json' "
         f"-d '{{\"username\":\"admin\",\"password\":\"{admin_password}\"}}' "
-        f"{base}/api/v1/auth/login\n"
+        f"{root}/api/v1/auth/login\n"
     )
     return executor.execute(f"bash -s <<'REALMPW'\n{script}REALMPW\n", timeout=timeout)
 
