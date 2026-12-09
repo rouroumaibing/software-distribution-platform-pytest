@@ -3305,6 +3305,13 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"rollout.imagePullSecret={PULL_SECRET_NAME}")
             )
+            # rollout 流量面 <workload>-sdp 的 targetPort：controller 生成的
+            # canary/stable 容器不声明 ports，缺省推断取不到 → 兜底 8080；测试
+            # 镜像（nginx-canary/example）监听 80，不显式覆盖则健康探测与流量
+            # 采样全部拒连（2026-11-24 gate 即经 --rollout-target-port 传入）
+            plan.helm_sets.extend(
+                ("--set", "rollout.serviceTargetPort=80")
+            )
         if artifact_nfs and component == "hub":
             # NFS 制品盘组合：静态 PV/PVC 由 chart 渲染——artifact.source=nfs
             # （server/path/pvName 对齐 config.artifact_nfs，volumeName 绑定断言
