@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import yaml
 from testkit.config.loader import load_env_file, substitute_placeholders
 
-load_env_file(Path(".env"))
+ROOT = Path(__file__).resolve().parents[1]
+
+load_env_file(ROOT / ".env")
 from testkit.ssh.executor import SSHExecutor
 
 from common.config_models import SshConfig
@@ -40,7 +42,9 @@ VERIFY=$(curl -sk --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type:
 echo "verify-login: $VERIFY"
 """
 
-doc = yaml.safe_load(substitute_placeholders(Path("config.yaml").read_text(), os.environ))
+doc = yaml.safe_load(
+    substitute_placeholders((ROOT / "config.yaml").read_text(), os.environ)
+)
 cfg = SshConfig.model_validate(doc["default"]["ssh"])
 host, port = cfg.target
 ex = SSHExecutor(host=host, port=port, username=cfg.username or None,

@@ -1090,6 +1090,52 @@ def ensure_pull_secret(
     return PULL_SECRET_NAME if sa_patch.ok else f"{PULL_SECRET_NAME} (SA patch failed)"
 
 
+def align_realm_admin_password(
+    executor: SSHExecutor,
+    api_base_url: str,
+    admin_password: str,
+    timeout: float,
+) -> SSHResult:
+    """Align sdp-realm admin password to the deploy truth source after converge.
+
+    根因（2026-12-09 两次实证）：--import-realm 对已存在 realm skip，realm CM 里
+    渲染的 adminPassword 从不落地；KC 引导 master 管理员只在首次建库时生效，重启
+    不更新（存量库=legacy 引导口令）。二者叠加 = 每次重部署后 E2E login 401。本步
+    用 master token 把 realm admin 重置回 adminPassword 真源值（master token 先试
+    chart 值、再试 legacy 引导默认值，首装与存量库都可用），随后 hub login 闭环验证。
+    """
+    base = api_base_url.rstrip("/")
+    script = (
+        "set -e\n"
+        f"KC={base}/keycloak\n"
+        "get_token() { curl -sk --max-time 10 -X POST "
+        '"$KC/realms/master/protocol/openid-connect/token" '
+        "-d grant_type=password -d client_id=admin-cli "
+        '-d username=admin -d password="$1" | python3 -c '
+        '"import sys,json;print(json.load(sys.stdin).get(\'access_token\',\'\'))"; }\n'
+        f'TOKEN=$(get_token "{admin_password}")\n'
+        '[ -n "$TOKEN" ] || TOKEN=$(get_token "sdp@12345")\n'
+        '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
+        'UID_ADM=$(curl -sk -H "Authorization: Bearer $TOKEN" '
+        '"$KC/admin/realms/sdp/users?username=admin&exact=true" | python3 -c '
+        '"import sys,json;u=json.load(sys.stdin);'
+        'print(u[0][\'id\'] if u else \'\')")\n'
+        '[ -n "$UID_ADM" ] || { echo "ADMIN-USER-NOT-FOUND"; exit 1; }\n'
+        "curl -sk -o /dev/null -w 'reset: %{http_code}\\n' -X PUT "
+        '-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" '
+        f"-d '{{\"type\":\"password\",\"temporary\":false,\"value\":\"{admin_password}\"}}' "
+        '"$KC/admin/realms/sdp/users/$UID_ADM/reset-password"\n'
+        "curl -sk -o /dev/null -w 'clear-bruteforce: %{http_code}\\n' -X DELETE "
+        '-H "Authorization: Bearer $TOKEN" '
+        '"$KC/admin/realms/sdp/attack-detection/brute-force/users/$UID_ADM"\n'
+        "curl -sk --max-time 10 -o /dev/null -w 'verify-login: %{http_code}\\n' "
+        "-H 'Content-Type: application/json' "
+        f"-d '{{\"username\":\"admin\",\"password\":\"{admin_password}\"}}' "
+        f"{base}/api/v1/auth/login\n"
+    )
+    return executor.execute(f"bash -s <<'REALMPW'\n{script}REALMPW\n", timeout=timeout)
+
+
 def stock_registry_images(
     executor: SSHExecutor,
     runtime: str,
@@ -3357,6 +3403,21 @@ def _run_deploy_combo(
             "A-gateway: entry probe via "
             f"{api_config.api_base_url}/users returned "
             f"{gateway['entry_http_code']!r} (gateway data plane or hub unhealthy)"
+        )
+
+    # realm admin 密码对齐（A-realm-pw）：见 align_realm_admin_password docstring。
+    # 空口令 = 本地开发形态无 E2E 凭据真源，跳过（对齐动作只在配置了口令时执行）。
+    if api_config.password:
+        realm_pw = align_realm_admin_password(
+            ssh_executor,
+            api_config.api_base_url,
+            api_config.password,
+            ssh_config.wait_command_timeout,
+        )
+        assert "verify-login: 200" in realm_pw.stdout, (
+            f"A-realm-pw: realm admin password alignment failed "
+            f"(stdout={realm_pw.stdout.strip()!r}, "
+            f"stderr={realm_pw.stderr.strip()[:200]!r})"
         )
 
     clock.stop("post_verify")
