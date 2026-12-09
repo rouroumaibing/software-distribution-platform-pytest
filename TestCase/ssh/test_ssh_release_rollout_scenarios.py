@@ -38,6 +38,7 @@ from testkit.ssh.executor import SSHExecutor
 from common.api_tunnel import ApiTunnel
 from common.clients import HubClient
 from common.config_models import ApiConfig, SshConfig
+from common.control_retry import control_action_with_retry
 
 ROLLOUT_NS = "sdp-run"
 WORKLOAD = "nginx-canary"
@@ -553,7 +554,8 @@ def test_rollout_pause_promote_advances_weight(
         f"rollout never reached weight 50 (last state={state})"
     )
 
-    paused = hub.request(
+    paused = control_action_with_retry(
+        hub,
         "POST",
         f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
         json={"action": "pause", "reason": "e2e manual pause"},
@@ -569,7 +571,8 @@ def test_rollout_pause_promote_advances_weight(
         f"rollout not frozen after pause (state={frozen})"
     )
 
-    promoted = hub.request(
+    promoted = control_action_with_retry(
+        hub,
         "POST",
         f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
         json={"action": "promote", "reason": "e2e manual promote"},
@@ -608,7 +611,10 @@ def test_rollout_rollback_returns_weight_to_zero(
         f"rollout never reached weight 50 before rollback (last state={state})"
     )
 
-    rolled = hub.request(
+    # 多副本 hub：动作请求可能落在未持有 runner WS 的副本（ERR.09503003
+    # "retry shortly"）——按承诺重试验收（common.control_retry）。
+    rolled = control_action_with_retry(
+        hub,
         "POST",
         f"/runs/{run_id}/tasks/{canary_tree['task_name']}/rollout",
         json={

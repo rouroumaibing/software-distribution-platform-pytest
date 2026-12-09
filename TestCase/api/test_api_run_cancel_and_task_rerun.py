@@ -61,10 +61,13 @@ def _run_tasks(hub_client: HubClient, run_id: str) -> list[dict[str, Any]]:
 
 @pytest.fixture(scope="module")
 def cancel_org(hub_client: HubClient) -> Iterator[dict[str, Any]]:
-    org = hub_client.create("/orgs", {
-        "name": f"取消重跑{int(time.time())}",
-        "slug": _unique("e2e-cancel"),
-    })
+    org = hub_client.create(
+        "/orgs",
+        {
+            "name": f"取消重跑{int(time.time())}",
+            "slug": _unique("e2e-cancel"),
+        },
+    )
     assert org.get("id"), "org create returned no data.id"
     try:
         yield org
@@ -84,11 +87,14 @@ def cancel_tree(hub_client: HubClient, cancel_org: dict) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def cancel_service(hub_client: HubClient, cancel_tree: dict) -> Iterator[dict]:
-    svc = hub_client.create("/services", {
-        "serviceTreeId": cancel_tree["id"],
-        "key": "e2e-cancel-svc",
-        "name": "取消重跑契约服务",
-    })
+    svc = hub_client.create(
+        "/services",
+        {
+            "serviceTreeId": cancel_tree["id"],
+            "key": "e2e-cancel-svc",
+            "name": "取消重跑契约服务",
+        },
+    )
     assert svc.get("id"), "service create returned no data.id"
     try:
         yield svc
@@ -101,13 +107,16 @@ def cancel_service(hub_client: HubClient, cancel_tree: dict) -> Iterator[dict]:
 
 @pytest.fixture(scope="module")
 def cancel_component(hub_client: HubClient, cancel_service: dict) -> Iterator[dict]:
-    comp = hub_client.create("/components", {
-        "serviceId": cancel_service["id"],
-        "key": "e2e-cancel-comp",
-        "name": "取消重跑契约组件",
-        "repoUrl": "https://example.com/e2e-cancel.git",
-        "defaultBranch": "main",
-    })
+    comp = hub_client.create(
+        "/components",
+        {
+            "serviceId": cancel_service["id"],
+            "key": "e2e-cancel-comp",
+            "name": "取消重跑契约组件",
+            "repoUrl": "https://example.com/e2e-cancel.git",
+            "defaultBranch": "main",
+        },
+    )
     assert comp.get("id"), "component create returned no data.id"
     try:
         yield comp
@@ -131,14 +140,17 @@ def cancel_online_target_id(hub_client: HubClient) -> str:
 def cancel_environment(
     hub_client: HubClient, cancel_component: dict, cancel_online_target_id: str
 ) -> Iterator[dict]:
-    env = hub_client.create("/environments", {
-        "componentId": cancel_component["id"],
-        "key": "e2e-cancel-env",
-        "name": "取消重跑契约环境",
-        "envType": "dev",
-        "targetId": cancel_online_target_id,
-        "namespace": _unique("e2e-cancel"),
-    })
+    env = hub_client.create(
+        "/environments",
+        {
+            "componentId": cancel_component["id"],
+            "key": "e2e-cancel-env",
+            "name": "取消重跑契约环境",
+            "envType": "dev",
+            "targetId": cancel_online_target_id,
+            "namespace": _unique("e2e-cancel"),
+        },
+    )
     assert env.get("id"), "environment create returned no data.id"
     try:
         yield env
@@ -150,40 +162,70 @@ def cancel_environment(
 
 
 def _make_pipeline(
-    hub_client: HubClient, component_id: str, name: str, task_name: str,
-    command: list[str], args: list[str],
+    hub_client: HubClient,
+    component_id: str,
+    name: str,
+    task_name: str,
+    command: list[str],
+    args: list[str],
 ) -> dict[str, Any]:
     """shell mk_pipeline 同构：pipeline(kind=build) + stage + task；返回 id 集合。"""
-    pipe = hub_client.create("/pipelines", {
-        "componentId": component_id, "name": name, "kind": "build",
-    })
+    pipe = hub_client.create(
+        "/pipelines",
+        {
+            "componentId": component_id,
+            "name": name,
+            "kind": "build",
+        },
+    )
     assert pipe.get("id"), "pipeline create returned no data.id"
-    stage = hub_client.create(f"/pipelines/{pipe['id']}/stages", {
-        "name": "s1", "sequence": 1,
-    })
+    stage = hub_client.create(
+        f"/pipelines/{pipe['id']}/stages",
+        {
+            "name": "s1",
+            "sequence": 1,
+        },
+    )
     assert stage.get("id"), "stage create returned no data.id"
-    task = hub_client.create(f"/stages/{stage['id']}/tasks", {
-        "name": task_name, "type": "Build", "image": "busybox",
-        "command": command, "args": args, "displayOrder": 1,
-    })
+    task = hub_client.create(
+        f"/stages/{stage['id']}/tasks",
+        {
+            "name": task_name,
+            "type": "Build",
+            "image": "busybox",
+            "command": command,
+            "args": args,
+            "displayOrder": 1,
+        },
+    )
     assert task.get("id"), "task create returned no data.id"
-    return {"pipeline": pipe, "stage_id": stage["id"], "task": task,
-            "task_name": task_name}
+    return {
+        "pipeline": pipe,
+        "stage_id": stage["id"],
+        "task": task,
+        "task_name": task_name,
+    }
 
 
 @pytest.fixture(scope="module")
 def cancel_pipeline(hub_client: HubClient, cancel_component: dict) -> Iterator[dict]:
     """长任务流水线（sleep 600）：给取消留出 Running 窗口。"""
     built = _make_pipeline(
-        hub_client, cancel_component["id"], f"cancel-{int(time.time())}",
-        "long", ["sleep"], ["600"],
+        hub_client,
+        cancel_component["id"],
+        f"cancel-{int(time.time())}",
+        "long",
+        ["sleep"],
+        ["600"],
     )
     try:
         yield built
     finally:
-        for path in (f"/tasks/{built['task']['id']}",
-                     f"/stages/{built['stage_id']}",
-                     f"/pipelines/{built['pipeline']['id']}"):
+        for path in (
+            f"/tasks/{built['task']['id']}",
+            f"/stages/{built['stage_id']}",
+            f"/pipelines/{built['pipeline']['id']}",
+        ):
             try:
                 hub_client.delete(path)
             except RuntimeError as exc:
@@ -194,15 +236,21 @@ def cancel_pipeline(hub_client: HubClient, cancel_component: dict) -> Iterator[d
 def rerun_pipeline(hub_client: HubClient, cancel_component: dict) -> Iterator[dict]:
     """必败任务流水线（sleep 4 后 exit 1）：给重跑提供 Failed 态。"""
     built = _make_pipeline(
-        hub_client, cancel_component["id"], f"rerun-{int(time.time())}",
-        "flaky", ["sh", "-c"], ["sleep 4; exit 1"],
+        hub_client,
+        cancel_component["id"],
+        f"rerun-{int(time.time())}",
+        "flaky",
+        ["sh", "-c"],
+        ["sleep 4; exit 1"],
     )
     try:
         yield built
     finally:
-        for path in (f"/tasks/{built['task']['id']}",
-                     f"/stages/{built['stage_id']}",
-                     f"/pipelines/{built['pipeline']['id']}"):
+        for path in (
+            f"/tasks/{built['task']['id']}",
+            f"/stages/{built['stage_id']}",
+            f"/pipelines/{built['pipeline']['id']}",
+        ):
             try:
                 hub_client.delete(path)
             except RuntimeError as exc:
@@ -229,14 +277,19 @@ OFFLINE_RETRIES = 8  # 503 重试上限：轮询路由下命中持有 WS 的副�
 def _dispatch_control_command(
     hub_client: HubClient, method: str, path: str
 ) -> tuple[int, str]:
-    """发控制命令，503（ErrRunnerOffline 路由态）按退避重试至命中。
+    """发控制命令，多副本路由态按退避重试至命中。
 
-    返回 (最终 status_code, body)；503 重试耗尽时原样返回，由用例判失败。
+    503 = ErrRunnerOffline（runner 真离线）；500 ERR.09503003 = 连接在
+    别的 hub 副本。两者都承诺 "retry shortly"，重试直至命中持有副本。
+    返回 (最终 status_code, body)；重试耗尽时原样返回，由用例判失败。
     """
     last_code, last_body = 0, ""
     for i in range(OFFLINE_RETRIES):
         resp = hub_client.request(method, path)
-        if resp.status_code != 503:
+        retryable = resp.status_code == 503 or (
+            resp.status_code == 500 and "ERR.09503003" in (resp.text or "")
+        )
+        if not retryable:
             return resp.status_code, resp.text
         last_code, last_body = resp.status_code, resp.text
         time.sleep(min(2.0 * (i + 1), 6.0))
@@ -266,7 +319,9 @@ def test_running_run_cancels_to_cancelled_and_rejects_second_cancel_with_409(
 
         # request 返回 raw response 且不抛 4xx（clients 契约），状态码直接断言；
         # 503（ErrRunnerOffline）为多副本路由态，重试至命中持有 WS 的副本
-        code, body = _dispatch_control_command(hub_client, "POST", f"/runs/{run_id}/cancel")
+        code, body = _dispatch_control_command(
+            hub_client, "POST", f"/runs/{run_id}/cancel"
+        )
         assert code == 200, (
             f"POST /runs/:id/cancel -> {code} after {OFFLINE_RETRIES} attempts "
             f"(want 200; last body: {body[:200]})"
@@ -295,7 +350,13 @@ def test_cancelled_run_tasks_no_longer_report_running_phase(
     run_id = _trigger_run(hub_client, cancel_pipeline["pipeline"]["id"])
     try:
         _wait_phase(hub_client, run_id, ("Running",), RUN_RUNNING_TIMEOUT)
-        hub_client.request("POST", f"/runs/{run_id}/cancel")
+        # 多副本路由态（503 ErrRunnerOffline / 500 ERR.09503003）统一重试
+        code, body = _dispatch_control_command(
+            hub_client, "POST", f"/runs/{run_id}/cancel"
+        )
+        assert code == 200, (
+            f"POST /runs/:id/cancel -> {code} (want 200; last body: {body[:200]})"
+        )
         _wait_phase(hub_client, run_id, ("Cancelled",), CANCELLED_TIMEOUT)
         tasks = _run_tasks(hub_client, run_id)
         assert tasks, "run tasks list empty after cancel (expect >=1 entry)"
@@ -325,7 +386,8 @@ def test_failed_run_task_rerun_starts_new_attempt(
     before = _run_tasks(hub_client, run_id)[0].get("completionTime", "")
 
     code, body = _dispatch_control_command(
-        hub_client, "POST",
+        hub_client,
+        "POST",
         f"/runs/{run_id}/tasks/{rerun_pipeline['task_name']}/rerun",
     )
     assert code == 200, (
@@ -335,8 +397,11 @@ def test_failed_run_task_rerun_starts_new_attempt(
 
     def _new_attempt() -> bool:
         phase = _phase(hub_client, run_id)
-        after = (_run_tasks(hub_client, run_id)[0].get("completionTime", "")
-                 if _run_tasks(hub_client, run_id) else "")
+        after = (
+            _run_tasks(hub_client, run_id)[0].get("completionTime", "")
+            if _run_tasks(hub_client, run_id)
+            else ""
+        )
         return phase != "Failed" or after != before
 
     WaitHelper(timeout=RERUN_ATTEMPT_TIMEOUT, interval=POLL_INTERVAL).until_true(

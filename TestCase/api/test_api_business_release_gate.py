@@ -35,6 +35,7 @@ import pytest
 from testkit.utils.wait import WaitHelper
 
 from common.clients import HubClient
+from common.control_retry import control_action_with_retry
 
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
 
@@ -187,7 +188,8 @@ def test_release_pipeline_waits_for_approval_then_resumes(
     )
     assert hit.get("status") == "Pending", f"center row status not Pending: {hit}"
 
-    allowed = hub_client.request(
+    allowed = control_action_with_retry(
+        hub_client,
         "POST",
         f"/pipelines/{pipe['id']}/runs/{run_id}/tasks/{pipe['task_name']}/decision",
         json={"approved": True, "reason": "e2e gate resume"},
@@ -220,7 +222,8 @@ def test_release_pipeline_rejected_approval_blocks_downstream(
     if phase in TERMINAL_PHASES:
         pytest.skip(f"run reached terminal {phase} without parking at WaitingApproval")
 
-    rejected = hub_client.request(
+    rejected = control_action_with_retry(
+        hub_client,
         "POST",
         f"/pipelines/{pipe['id']}/runs/{run_id}/tasks/{pipe['task_name']}/decision",
         json={"approved": False, "reason": "e2e gate reject"},
@@ -363,23 +366,40 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
             f"broken): {phases}"
         )
 
-        # 人工恢复：rerun Skipped 下游任务 → 离开 Skipped 并执行
-        rerun = hub_client.request("POST", f"/runs/{run_id}/tasks/after/rerun")
-        assert rerun.status_code == 200, (
-            f"rerun of Skipped downstream task failed: HTTP {rerun.status_code} "
-            f"(body: {rerun.text[:200]})"
+        # 人工恢复（真实运维语义）：PipelineRun CR 固化派发 spec，rerun 无法
+        # 改变必然失败的 command（boom 固定 exit 1，rerun 它只会再失败一次；
+        # Skipped 任务从未创建 TaskRun，rerun handler 对其 no-op）——恢复必须
+        # 修复任务定义后触发新 run，spec 从模板重新生成。
+        fixed = hub_client.request(
+            "PUT",
+            f"/tasks/{t1['id']}",
+            json={
+                "name": "boom",
+                "type": "Build",
+                "image": "busybox",
+                "command": ["true"],
+                "displayOrder": 1,
+                "timeoutSeconds": 300,
+            },
         )
-
-        def _after_done() -> bool:
-            phases_now = _task_phases(hub_client, run_id)
-            return phases_now.get("after") in ("Succeeded", "Failed")
-
-        WaitHelper(timeout=RUN_TERMINAL_TIMEOUT, interval=RUN_POLL_INTERVAL).until_true(
-            _after_done
+        assert fixed.status_code == 200, (
+            f"task template fix failed: HTTP {fixed.status_code} "
+            f"(body: {fixed.text[:200]})"
         )
-        phases_after = _task_phases(hub_client, run_id)
-        assert phases_after.get("after") == "Succeeded", (
-            f"rerun did not let downstream task execute to Succeeded: {phases_after}"
+        page2 = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+        runs2 = page2 if isinstance(page2, list) else (page2 or [])
+        assert runs2, "recovery trigger returned empty run list"
+        run2_id = runs2[0]["id"]
+        final2 = _wait_terminal(hub_client, run2_id)
+        assert final2 == "Succeeded", (
+            f"recovery run after template fix ended {final2!r}, want Succeeded"
+        )
+        phases2 = _task_phases(hub_client, run2_id)
+        assert phases2.get("boom") == "Succeeded", (
+            f"fixed upstream task not Succeeded: {phases2}"
+        )
+        assert phases2.get("after") == "Succeeded", (
+            f"downstream task did not execute after upstream fix: {phases2}"
         )
     finally:
         for path in (

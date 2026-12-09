@@ -66,8 +66,12 @@ def artifact_hub_client(
         f"{parsed.scheme}://{parsed.hostname}:{HUB_TUNNEL_LISTEN_PORT}"
         f"{parsed.path.rstrip('/')}"
     )
+    # 隧道后必须显式 login（api_base_url 已换 8445，与 rollout 套件同型；
+    # 不 login 则 HubClient 无 token，任何请求 401）。
+    client = HubClient(api_config)
+    client.login()
     try:
-        yield HubClient(api_config)
+        yield client
     finally:
         api_config.api_base_url = original
         tunnel.stop()
@@ -80,11 +84,40 @@ def artifact_run(
     """上传锚点 run：pipeline(kind=build)+task+trigger（不必终态，run 存在即可上传）。"""
 
     hub = artifact_hub_client
-    comp_page = hub.get("/components", params={"page": 1, "pageSize": 1})
-    comps = comp_page.get("items") or []
-    if not comps:
-        pytest.skip("no component registered (GET /components empty): S5 needs one")
-    comp_id = comps[0]["id"]
+    # GET /components 全局列表不存在（真源：console 也走 /services/:id/components）；
+    # GET /orgs 是 L1 管理端点（普通身份 401）。组件锚点全链自建（与 rollout
+    # 套件 _build_release_tree 同型）：org → service-tree → service → component。
+    org = hub.create(
+        "/orgs",
+        {
+            "name": f"E2E制品落盘{uuid.uuid4().hex[:8]}",
+            "slug": f"e2e-s5-{uuid.uuid4().hex[:8]}",
+        },
+    )
+    assert org.get("id"), f"S5 org create returned no data.id: {org}"
+    tree = hub.get(f"/orgs/{org['id']}/service-tree")
+    assert tree.get("id"), f"S5 org service-tree returned no data.id: {tree}"
+    svc = hub.create(
+        "/services",
+        {
+            "serviceTreeId": tree["id"],
+            "key": f"e2e-s5-svc-{uuid.uuid4().hex[:8]}",
+            "name": "E2E制品落盘服务",
+        },
+    )
+    assert svc.get("id"), f"S5 service create returned no data.id: {svc}"
+    comp = hub.create(
+        "/components",
+        {
+            "serviceId": svc["id"],
+            "key": f"e2e-s5-comp-{uuid.uuid4().hex[:8]}",
+            "name": "E2E制品落盘组件",
+            "repoUrl": "https://example.com/e2e-s5.git",
+            "defaultBranch": "main",
+        },
+    )
+    assert comp.get("id"), f"S5 component create returned no data.id: {comp}"
+    comp_id = comp["id"]
 
     pipe = hub.create(
         "/pipelines",
@@ -147,6 +180,18 @@ def artifact_run(
             hub.delete(f"/pipelines/{pipe['id']}")
         except RuntimeError as exc:
             print(f"[cleanup] S5 pipeline delete tolerated failure: {exc}")
+        try:
+            hub.delete(f"/components/{comp_id}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 component delete tolerated failure: {exc}")
+        try:
+            hub.delete(f"/services/{svc['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 service delete tolerated failure: {exc}")
+        try:
+            hub.delete(f"/orgs/{org['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 org delete tolerated failure: {exc}")
 
 
 def _hub_pod_name(ex: SSHExecutor) -> str:
@@ -197,6 +242,19 @@ def test_uploaded_artifact_bytes_persist_in_hub_filesystem_store(
         )
 
         pod = _hub_pod_name(deploy_ssh_executor)
+        # 磁盘真身断言只在共享卷形态下成立：pvcEnabled=false 时 filesystem
+        # store 写容器本地 fs，hub 多副本下字节散落在单个副本（2026-12-09
+        # 拍板：制品持久化验收待 driver=s3 接 OBS）。PVC 不在位 → SKIP。
+        pvc_probe = deploy_ssh_executor.execute(
+            f"kubectl get pvc hub-artifacts -n {SDP_NS} -o name",
+            timeout=30,
+        )
+        if pvc_probe.exit_code != 0:
+            pytest.skip(
+                "no hub artifacts PVC (artifact.pvcEnabled=false): filesystem "
+                "store is per-replica local disk; disk-persistence assertion "
+                "needs a shared volume or the s3 driver"
+            )
         stat = deploy_ssh_executor.execute(
             f"kubectl exec -n {SDP_NS} {pod} -- wc -c "
             f"'{ARTIFACT_LOCAL_ROOT}/{storage_key}'",
