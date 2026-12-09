@@ -702,9 +702,16 @@ MONITORING_STACK_RELEASE = "kube-prometheus-stack"  # 自装路径的 helm relea
 
 
 def detect_prometheus_operator(executor: SSHExecutor, timeout: float) -> bool:
-    """集群是否已有 prometheus-operator（monitoring.coreos.com CRD 在位）。"""
+    """集群是否已有 prometheus-operator（CRD + operator deployment 双条件）。
+
+    只查 CRD 不够：监控栈卸载（helm uninstall）普遍不回收 CRD，残留 CRD 会让
+    路径 a 误选——规则/SM 仍随 chart 下发，但 operator 已删、无人消费，告警链路
+    静默失效。operator deployment 名含 prometheus-operator（CCE 插件与
+    kube-prometheus-stack 命名均满足）。
+    """
     probe = executor.execute(
         "kubectl get crd prometheuses.monitoring.coreos.com >/dev/null 2>&1 "
+        "&& kubectl get deploy -A --no-headers 2>/dev/null | grep -q prometheus-operator "
         "&& echo OPERATOR-OK",
         timeout=timeout,
     )
@@ -740,13 +747,21 @@ def ensure_cluster_monitoring_stack(
     """
     steps = []
     version_arg = f" --version {shlex.quote(chart_version)}" if chart_version else ""
+    # selector 全捡（NilUsesHelmValues=false）：kube-prometheus-stack 默认给
+    # ruleSelector/serviceMonitorSelector 自动加 release=<release> 标签要求——
+    # 平台 PrometheusRule/SM 的标签通道随 hub chart 发车前不存在，全捡让规则
+    # 无需标签即被消费（chart 发车后标签通道照常注入，全捡模式下依然兼容）。
+    # Grafana 禁用：验证目标=评估+投递，看板非必需（省安装时间与资源）。
     install = executor.execute(
         f"helm repo add kube-prometheus-stack "
         f"https://prometheus-community.github.io/helm-charts 2>/dev/null || true; "
         f"helm repo update >/dev/null 2>&1 || true; "
         f"helm upgrade --install {MONITORING_STACK_RELEASE} "
         f"kube-prometheus-stack/{MONITORING_STACK_RELEASE} "
-        f"-n {MONITORING_STACK_NS} --create-namespace{version_arg}",
+        f"-n {MONITORING_STACK_NS} --create-namespace{version_arg} "
+        f"--set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false "
+        f"--set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false "
+        f"--set grafana.enabled=false",
         timeout=timeout,
     )
     steps.append(install)
@@ -754,14 +769,18 @@ def ensure_cluster_monitoring_stack(
         "monitoring stack install failed:\n"
         f"{install.stdout}\n{install.stderr}"
     )
-    verify = executor.execute(
-        "kubectl get crd prometheuses.monitoring.coreos.com >/dev/null 2>&1 "
-        "&& echo OPERATOR-OK",
+    # 就绪等待而非仅 CRD 存在：CRD 残留场景（旧栈卸载未回收）下 CRD 恒在，
+    # operator deployment 可用才是消费链路成立的信号。
+    ready = executor.execute(
+        f"kubectl wait deploy -n {MONITORING_STACK_NS} "
+        f"--for=condition=available --timeout=300s "
+        f"--selector='app.kubernetes.io/name=prometheus-operator' "
+        f"&& echo OPERATOR-READY",
         timeout=timeout,
     )
-    steps.append(verify)
-    assert "OPERATOR-OK" in verify.stdout, (
-        "monitoring stack installed but operator CRD still missing "
+    steps.append(ready)
+    assert "OPERATOR-READY" in ready.stdout, (
+        "monitoring stack installed but operator deployment not available "
         "(see evidence.monitoring.steps)"
     )
     return {"steps": steps, "installed": True}
