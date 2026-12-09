@@ -422,7 +422,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 **增量部署语义**（由既有开关 `clean_before_install` 派生，不设独立旋钮；evidence 顶层带 `incremental` 布尔）：
 
 - `clean_before_install=true` = 上述执行链全量。
-- `clean_before_install=false`（迭代增量）：跳过 clean 与 stock（phases 报表记 `skipped`）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 true 重跑即自愈。
+- `clean_before_install=false`（迭代增量）：跳过 clean；stock 恒执行（ensure_* pull 探针幂等备货——增量部署新包也必须备货，在位秒回成本仅探针）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 true 重跑即自愈。
 
 **函数 → env 仓真源映射**：
 
@@ -484,6 +484,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | 增量模式保留 stock：备货段移出 `not incremental` 门控恒执行（ensure_* pull 探针幂等，在位秒回） | 增量部署新包同样需要第三方镜像备货——跳过 stock 省不了时间（探针秒级）却断新代码增量部署的路；组件镜像由 commit 阶段 push 不受影响 |
 | 2026-12-09 | 撤销独立 `deploy_mode` 旋钮：增量语义改由既有 `clean_before_install` 派生（false=增量：跳过 clean/stock、certs/gateway/PG 改 A-inc 在位断言），evidence 顶层 `deploy_mode` 改 `incremental` 布尔 | 用户裁定：不引入新默认/新词汇——「是否保留旧部署面」本就是 clean_before_install 的意图分界，配置不携带环境已知状态的第二份拷贝 |
 | 2026-12-09 | postgres 阶段 remote 分支修复：`check_database_ready` 恢复为 local/remote 共享（d70bb8f 重排缩进时被吞进 local 分支，remote 组合一度失去部署前 DB 探针）；`reset_artifact_store_identity` 移出死分支，落在 `elif db_mode == "remote"` 且仅全量部署执行（增量跳过 clean 不换盘） | 第一性原理修复：postgres 阶段语义=local 部署+探针、remote 探针+换盘复位，代码与设计文档（第 12 步/时序图共享探针）漂移，以文档意图为准复位代码 |
 | 2026-12-09 | 新增 `deploy_mode` 运行期语义（QW-1）：`common.deploy_mode=incremental` 迭代增量——跳过 clean/stock（phases 记 `skipped`），certs/gateway/PG 改在位断言（A-inc：五 secret 在位 / Gateway status address / 节点 hosts / PG pods+database ready），prerequisites/pull_secret/harbor 早退/组件 helm/converge/post_verify 不变；config 与 config_models 增 `deploy_mode`（默认 full 不改现行为） | 用户拍板 QW-1（迭代部署省环境准备三段，收益最大）；kubectl 出包（QW-2①）探索发现与 G-7 已拍板设计冲突且 DefaultKubectlImage 不在部署链备货清单，转做 QW-1 |

@@ -65,7 +65,7 @@ class CommonConfig(BaseModel):
     registry_project: str = ""
     default_image: str = ""
     helm_extra_sets: str = ""  # 附加 helm --set（空格分隔 k=v），如环境级 storageClass 覆盖
-    clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）；false=增量部署（跳过 clean/stock，certs/gateway/PG 改在位断言，前提=同环境全量成功跑过一次）
+    clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）；false=增量部署（跳过 clean，certs/gateway/PG 改在位断言；stock 恒执行幂等备货，前提=同环境全量成功跑过一次）
     db_mode: str = "local"  # local=部署集群内 PG（chart 默认 value 对接，探针地址代码派生）| remote=对接外部库（连接信息走 db_external）
     registry_mode: str = "remote"  # remote=外部 OCI 仓库（registry_addr/project）| local=部署集群内 harbor
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）

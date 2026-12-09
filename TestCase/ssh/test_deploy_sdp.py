@@ -3102,36 +3102,35 @@ def _run_deploy_combo(
     # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热）。keycloak
     # 直接用 hub 包内已备货的 tar（不依赖 quay 可达）；PG 走节点 tar 兜底。
     clock.start("stock")
+    # 第三方镜像备货恒执行：ensure_* 为 pull 探针幂等语义（在位秒回、缺失才
+    # load/tag/push）——增量部署新包同样要备货（组件自身镜像由 commit 阶段
+    # load/tag/push，不在此列），探针成本仅秒级
     stock_steps: list[SSHResult] = []
-    if not incremental:
-        pg_stock = {
-            "kind": "load",
-            "source": PG_IMAGE_TAR,
-            "source_ref": f"postgres:{PG_IMAGE_TAG}",
-        }
-        stock_steps.extend(
-            ensure_bundle_images(
-                ssh_executor,
-                prereqs.runtime,
-                prereqs.packages["hub"].path,
-                registry_base,
-                ssh_config.wait_command_timeout,
-            )
+    pg_stock = {
+        "kind": "load",
+        "source": PG_IMAGE_TAR,
+        "source_ref": f"postgres:{PG_IMAGE_TAG}",
+    }
+    stock_steps.extend(
+        ensure_bundle_images(
+            ssh_executor,
+            prereqs.runtime,
+            prereqs.packages["hub"].path,
+            registry_base,
+            ssh_config.wait_command_timeout,
         )
-        stock_steps.extend(
-            ensure_registry_image(
-                ssh_executor,
-                prereqs.runtime,
-                pg_image_ref,
-                registry_base,
-                pg_stock,
-                ssh_config.wait_command_timeout,
-            )
+    )
+    stock_steps.extend(
+        ensure_registry_image(
+            ssh_executor,
+            prereqs.runtime,
+            pg_image_ref,
+            registry_base,
+            pg_stock,
+            ssh_config.wait_command_timeout,
         )
+    )
     clock.stop("stock")
-    if incremental:
-        # 覆盖秒级空跑计时为显式 skipped 标记（分段报表区分「跳过」与「完成」）
-        clock.skip("stock")
 
     clock.start("postgres")
     pg_evidence: DeployEvidence | None = None
