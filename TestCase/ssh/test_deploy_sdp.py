@@ -3031,6 +3031,13 @@ def _run_deploy_combo(
         # 环境级附加 --set（如云上 storageClass 覆盖）：与固定两键同型追加
         for extra in common_config.helm_extra_sets.split():
             plan.helm_sets.extend(("--set", extra))
+        if component == "hub" and api_config.password:
+            # realm 管理口令单源（2026-12-09）：api.password（← SDP_E2E_PASS，环境变量
+            # 覆盖优先于 .env）经 chart keycloak.adminPassword 种进 master 引导与 realm
+            # 预置——部署与 E2E 消费同一真源。空 = 未配置，落 chart 默认（sdp@12345）。
+            plan.helm_sets.extend(
+                ("--set", f"keycloak.adminPassword={api_config.password}")
+            )
         if db_mode == "remote":
             # 外部 DB：连接信息经 chart 的 postgres.*/keycloak.database.* 注入
             # （bitnami externalDatabase 同构语义；自建走 chart 默认的集群内地址）

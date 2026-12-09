@@ -35,6 +35,9 @@ default:
     api_base_url: "https://www.sdpworkflow.com/api/v1"
     verify_tls: false
     user: "admin"
+    # 口令单源（2026-12-09）：SDP_E2E_PASS 环境变量覆盖优先于 .env（loader 不覆盖已存在
+    # env，SDP_E2E_PASS=xxx pytest 即覆盖传递）；部署用例把本值经 --set keycloak.adminPassword
+    # 种进 realm（master 引导 + sdp 预置 admin 同键），部署与 E2E 永不漂移。空 = chart 默认。
     password: "${SDP_E2E_PASS:-}"
     viewer_user: ""                 # 只读访客档（权限对照用例）
     viewer_password: "${SDP_VIEWER_PASS:-}"
