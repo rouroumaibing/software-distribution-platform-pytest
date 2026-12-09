@@ -484,6 +484,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | 组件 helm upgrade 加 `--force-conflicts`：节点 helm v4.3 默认 server-side apply，升级 E2E 等带外 kubectl set/patch（container-1 image、package-versions CM）在 live 对象残留字段所有权，helm 改同字段即 SSA conflict（UPGRADE FAILED 实测） | 部署是期望态权威，所有权冲突应由部署强制收敛；节点 kubectl 过老不支持 `apply --server-side`，无法带外抢所有权，helm 原生旗标是唯一收敛口 |
 | 2026-12-09 | 增量模式保留 stock：备货段移出 `not incremental` 门控恒执行（ensure_* pull 探针幂等，在位秒回） | 增量部署新包同样需要第三方镜像备货——跳过 stock 省不了时间（探针秒级）却断新代码增量部署的路；组件镜像由 commit 阶段 push 不受影响 |
 | 2026-12-09 | 撤销独立 `deploy_mode` 旋钮：增量语义改由既有 `clean_before_install` 派生（false=增量：跳过 clean/stock、certs/gateway/PG 改 A-inc 在位断言），evidence 顶层 `deploy_mode` 改 `incremental` 布尔 | 用户裁定：不引入新默认/新词汇——「是否保留旧部署面」本就是 clean_before_install 的意图分界，配置不携带环境已知状态的第二份拷贝 |
 | 2026-12-09 | postgres 阶段 remote 分支修复：`check_database_ready` 恢复为 local/remote 共享（d70bb8f 重排缩进时被吞进 local 分支，remote 组合一度失去部署前 DB 探针）；`reset_artifact_store_identity` 移出死分支，落在 `elif db_mode == "remote"` 且仅全量部署执行（增量跳过 clean 不换盘） | 第一性原理修复：postgres 阶段语义=local 部署+探针、remote 探针+换盘复位，代码与设计文档（第 12 步/时序图共享探针）漂移，以文档意图为准复位代码 |

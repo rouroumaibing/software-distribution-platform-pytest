@@ -2275,9 +2275,13 @@ def commit_deployment(
             evidence,
             timeout,
         )
+        # helm v4 默认 server-side apply：升级 E2E 等带外 kubectl set/patch 会在
+        # live 对象上残留字段所有权（kubectl-set/kubectl-patch），helm 改同字段即
+        # SSA conflict。部署是期望态权威——--force-conflicts 强制收敛所有权归 helm，
+        # 下次带外改字段再被部署覆盖时同样由本旗标裁决。
         _run_step(
             executor,
-            f"helm upgrade --install {plan.component} {shlex.quote(chart_dir)} "
+            f"helm upgrade --install --force-conflicts {plan.component} {shlex.quote(chart_dir)} "
             f"-n {shlex.quote(plan.namespace)} {helm_args}",
             evidence,
             timeout,
