@@ -22,15 +22,17 @@
   fixture `finally` 用 DELETE（404 幂等）+ 前缀便于巡检兜底；清理失败告警不静默。设计见 docs 仓 `plans/DELETE-KEYCLOAK-USER-2026-12-09.md`。
 - **能力集反查**：`GET /components/:id/capabilities` 是绑定效果的唯一可信证据——建绑定后 actions 含对应动作、删后不含；
   不用「绑定 API 2xx」代替能力变化（铁律 4）。
-- **配置隔离**：全局 key 与环境级同名 key 并存，`configs` 查询支持 envFilter【未运行验证：过滤参数名以 hub handler 为准】；
-  secret 类配置不回显明文（只断言字段缺失，不假设具体脱敏串）。
+- **配置隔离**：全局 key 与环境级同名 key 并存，过滤参数实为 **`environmentId`**（真源：hub `config.go:39`
+  `c.Query("environmentId")`，首版文档猜测的 `envFilter` 有误已修正）；Upsert payload 即 `models.ComponentConfig`
+  JSON（body 带 `environmentId` = 环境级覆盖行，缺省 = 全局默认行）；DELETE 带 environmentId 删覆盖行、不传删全局行。
+  secret 类配置不回显明文（只断言明文≠提交值，不假设脱敏串形态——effect not mechanism）。
 
 ## 3. 用例清单（前置 / 操作 / 断言）
 
 | 用例 | 前置条件 | 操作 | 断言（期望值来源） |
 | --- | --- | --- | --- |
-| `test_component_environment_crud_binds_target_and_env_type` | comp fixture；≥1 online target | `POST /environments {componentId,key,name,envType,targetId,namespace}` → `GET /components/:id/environments` → `GET /environments/:envId` → `PUT` 改名 → `DELETE` | create 回显 id；list 命中该 id；detail 的 envType/targetId 与提交一致；update 后详情反映新值；delete 后 detail 404。**来源**：`EnvCreateWizard.vue` + `environmentApi` + smoke `e2e_environment` |
-| `test_component_config_upsert_scoped_by_environment` | comp fixture；两环境（或 envFilter 维度） | `PUT /components/:id/configs/:key`（全局）与带 envFilter 的环境级同名 key → 两种过滤查询 → `DELETE` | 两作用域可并存；带/不带 envFilter 命中集合不同；secret key 不回显明文；delete 后列表不含该 key。**来源**：`ConfigTab.vue` + `componentApi`（`component.ts`）；过滤参数名【未运行验证】 |
+| `test_env_crud_binds_target_and_env_type` | comp fixture；≥1 online target | `POST /environments {componentId,key,name,envType,targetId,namespace}` → `GET /components/:id/environments` → `GET /environments/:envId` → `PUT` 改名 → `DELETE` → detail 404 | create 回显 id；list 命中该 id；detail 的 envType/targetId 与提交一致；update 后详情反映新值；delete 后 detail 404。**来源**：`EnvCreateWizard.vue` + `environmentApi` + smoke `e2e_environment`；回显字段名首跑校【未运行验证】 |
+| `test_config_upsert_scoped_by_environment` | comp fixture；专用环境夹具 `admin_env` | `PUT /components/:id/configs/:key`（全局行）→ 同 key 带 body `environmentId` 再 upsert（覆盖行）→ 带与不带 `environmentId` 两种过滤查询 → `DELETE` 带 environmentId 删覆盖行、不传删全局行 | 两作用域可并存；带/不带过滤命中集合不同；secret 行 `isSecret` 持久化且明文不回显（≠提交值即可，不假设脱敏形态）；删除语义按 hub `config.go` 分行删除。**来源**：`ConfigTab.vue` + `componentApi`（`component.ts`）+ hub `config.go:39`（过滤参数真源） |
 | `test_component_role_binding_create_and_remove_changes_capabilities` | comp fixture；`autotest_user` 夹具（见 §3.5）；componentRoleId 从 `GET /component-roles` 取 | `POST /components/:id/role-bindings {subjectType:"user",subjectId:<KC id>,componentRoleId}` → `GET /components/:id/capabilities` → `DELETE /role-bindings/:bindingId` → 再查 capabilities | 建后该用户 capabilities.actions 含绑定角色动作；删后不含。**来源**：`PermissionsTab.vue`、`ComponentDetailView.vue` caps 逻辑、`permission.ts` bindings；subjectId 用 KC id（=token sub）非用户名 |
 | `test_component_access_denied_for_unbound_user` | 同上，绑定前/解绑后的 viewer 会话 | 以 `autotest_user` 会话（client 带其 cookie）访问组件写端点（如 config upsert / environment create） | 受控写操作被拒（403 或业务拒绝，非 2xx）；读操作按角色可见。**来源**：UI-P01 + hub 权限模型；精确拒绝码【未运行验证】 |
 | `test_component_role_binding_rejects_self_approval` | comp fixture；owner 账号 + owner 作为审批人的绑定 | owner 触发含 Approval 的 run → 以 owner 身份 decision `{approved:true}` → 换非 owner 审批人 decision | 自审被拒（非 2xx）；换人后可通过。**来源**：`PermissionsTab.vue` 自审拦截提示；精确拒绝码【未运行验证】 |
@@ -63,7 +65,8 @@
 
 - 不测平台角色/组织角色 CRUD（真源在平台管理页，非组件维度）。
 - 不测审批策略编辑 UI（缺口 N4：API 已在位但无 UI，当前只能配任务级 allowedApprovers）。
-- 精确拒绝码、配置过滤参数名、secret 脱敏形态【未运行验证】，首次跑通前不作 PASS 依据。
+- 精确拒绝码、secret 脱敏形态、环境/配置写路径的线上实际响应【未运行验证】，首次跑通前不作 PASS 依据
+  （`environmentId` 过滤参数已从 hub handler 真源核实，不再属未验证项）。
 - 账号硬删除依赖 hub #37 端点对真实 KC 的首次验证（云上部署窗口）；删除失败的告警与 `autotest_` 前缀巡检是兜底而非替代。
 
 ## 变更历史
@@ -72,3 +75,4 @@
 | --- | --- | --- |
 | 2026-12-09 | 初版：组件环境/配置/权限/制品写路径 + ephemeral 账号夹具设计 | 用户四项裁定；business-scenario-plan.md §3.3-3.5；console api 端点真源；缺口 N4/N5/N7/N8 |
 | 2026-12-09 | 清理升级硬删除：hub #37 落地（DELETE 路由 + WithCascade 级联），fixture finally 改 DELETE（404 幂等），云上真删标【未运行验证】 | hub 仓提交 7defeca；docs 仓 `plans/DELETE-KEYCLOAK-USER-2026-12-09.md` |
+| 2026-12-09 | P0 代码落地：`test_api_business_component_admin.py`（环境 CRUD / 配置双作用域 / ephemeral 账号夹具全链 3 用例）；真源修正 `envFilter`→`environmentId`（hub `config.go:39`）；账号首登改密链按 §3.5 全断言。gate：ruff/collect（api 16、全仓 40）/配置冒烟全绿；线上实际响应标【未运行验证】 | hub environment/config/directory handler；console `component.ts`/`permission.ts` |

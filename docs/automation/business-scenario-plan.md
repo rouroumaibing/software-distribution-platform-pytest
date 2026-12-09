@@ -140,7 +140,7 @@
 
 | 期 | 范围 | 理由 |
 | --- | --- | --- |
-| P0 | S0 + S3 环境/配置 + 3.5 账号夹具 | 依赖最少、fixture 链可复用；账号夹具是 P2 权限用例前置 |
+| P0 | S0 + S3 环境/配置 + 3.5 账号夹具 | **代码已落地**（`test_api_business_tree_cascade.py` + `test_api_business_component_admin.py` 3 用例 + 共享 fixture 链上移 api conftest；本地 gate 全绿，线上实际响应【未运行验证】随首次云上跑）；账号夹具是 P2 权限用例前置 |
 | P1 | S1 + UI-F01/F02/F03 | 覆盖核心构建链路；制品闭环先做探针 |
 | P2 | S2 + UI-F04/F05/F06 + S5 + 权限/自审用例 | 依赖 N1 产品落地与失败传播探针（N8 清理已收口） |
 
