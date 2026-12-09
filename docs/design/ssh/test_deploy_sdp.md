@@ -412,7 +412,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
 10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
 11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
-12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）。
+12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）；`db_mode=remote` 且全量部署再执行 `reset_artifact_store_identity`（清 `platform_settings.artifact_fs_identity`，clean 换盘后 hub 重新登记；增量跳过 clean 不换盘，无需复位）。
 13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
 14. 逐组件 `commit_deployment`（A3）。
 15. `wait_converged` → 逐组件 A4（release 存在）/ A5（running 镜像 == 包内 chart 声明）/ A6（Pods Ready）。
@@ -484,6 +484,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-09 | postgres 阶段 remote 分支修复：`check_database_ready` 恢复为 local/remote 共享（d70bb8f 重排缩进时被吞进 local 分支，remote 组合一度失去部署前 DB 探针）；`reset_artifact_store_identity` 移出死分支，落在 `elif db_mode == "remote"` 且仅全量部署执行（增量跳过 clean 不换盘） | 第一性原理修复：postgres 阶段语义=local 部署+探针、remote 探针+换盘复位，代码与设计文档（第 12 步/时序图共享探针）漂移，以文档意图为准复位代码 |
 | 2026-12-09 | 新增 `deploy_mode` 运行期语义（QW-1）：`common.deploy_mode=incremental` 迭代增量——跳过 clean/stock（phases 记 `skipped`），certs/gateway/PG 改在位断言（A-inc：五 secret 在位 / Gateway status address / 节点 hosts / PG pods+database ready），prerequisites/pull_secret/harbor 早退/组件 helm/converge/post_verify 不变；config 与 config_models 增 `deploy_mode`（默认 full 不改现行为） | 用户拍板 QW-1（迭代部署省环境准备三段，收益最大）；kubectl 出包（QW-2①）探索发现与 G-7 已拍板设计冲突且 DefaultKubectlImage 不在部署链备货清单，转做 QW-1 |
 | 2026-12-09 | 证据 JSON 新增顶层 `phases` 分段墙钟（`_PhaseClock`：prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total；started/finished=UTC ISO、wall_seconds=墙钟秒），harbor（P-9 后台线程）跨非连续区间显式 start/stop 打点 | 部署耗时分析需要分段报表：`SSHResult.duration` 只覆盖单条命令，轮询 sleep、本地构造与并行 overlap 不落任何命令；分段计时是验收其它部署优化项的前置数据源 |
 | 2026-12-04 | 修正制品静态 PV 重跑策略：`reclaimPolicy` 由 Delete 改 Retain，apply 前主动 force delete 同名旧 PV（清 Released/Failed 与旧 claimRef）再建全新 Available 态；`helm_sets` 三键覆盖改为扁平字符串序列 | 组合全量首跑暴露：NFS 无 deleter 插件，Delete 在 clean 删 PVC 时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态 → PVC 永久 Pending、hub 副本 Pending；另 artifact-nfs 的 `--set` 被写成嵌套 tuple，`shlex.quote` 报 TypeError |

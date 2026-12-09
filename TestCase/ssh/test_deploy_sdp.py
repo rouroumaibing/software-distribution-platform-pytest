@@ -3156,11 +3156,23 @@ def _run_deploy_combo(
             db.user,
             ssh_config.wait_command_timeout,
         )
-
-        if db_mode == "remote":
+    elif db_mode == "remote":
+        # 外部库不落集群：就绪探针与 local 同语义（一次性 pg client pod，
+        # pod 网络位置即真实消费方位置）；不可达按 SKIP 上报。
+        check_database_ready(
+            ssh_executor,
+            pg_image_ref,
+            namespace,
+            db.host,
+            db.port,
+            db.user,
+            ssh_config.wait_command_timeout,
+        )
+        if not incremental:
             # 外部 DB 跨 clean 持久：全量重装换盘后显式复位制品卷身份记录，
             # 否则 hub 启动自检比对新盘 .store-id 与旧记录不一致拒绝启动
-            # （组件 helm install 在此之后，复位必须先落库）。
+            # （组件 helm install 在此之后，复位必须先落库）。增量跳过
+            # clean 不换盘，记录保持一致，无需复位。
             reset_artifact_store_identity(
                 ssh_executor,
                 db,
