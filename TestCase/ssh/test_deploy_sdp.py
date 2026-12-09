@@ -3103,6 +3103,34 @@ def _run_deploy_combo(
     )
     clock.stop("pull_secret")
 
+    # rollout 动态命名空间拉取凭据：rollout controller 在 sdp-run 现建 canary/stable
+    # Deployment，凭据经 runner env SDP_ROLLOUT_IMAGE_PULL_SECRET（chart
+    # rollout.imagePullSecret）按 PodSpec 注入——动态 ns 无法依赖平台 ns 的 default
+    # SA patch。凭据取平台 ns 已收敛的 PULL secret 原样复制（单一真源，不做节点侧
+    # 二次发现——SWR 等远端仓的 docker config 登录项不保证在位）。
+    clock.start("pull_secret_run_ns")
+    ns_ensure = ssh_executor.execute(
+        "kubectl create namespace sdp-run --dry-run=client -o yaml"
+        " | kubectl apply -f -",
+        timeout=ssh_config.wait_command_timeout,
+    )
+    assert ns_ensure.ok, f"sdp-run namespace ensure failed: {ns_ensure.stderr.strip()}"
+    py_rewrite = (
+        "import json,sys; d=json.load(sys.stdin); "
+        f'd["metadata"]={{"name": "{PULL_SECRET_NAME}", "namespace": "sdp-run"}}; '
+        "print(json.dumps(d))"
+    )
+    secret_copy = ssh_executor.execute(
+        f"kubectl -n {shlex.quote(namespace)} get secret {PULL_SECRET_NAME} -o json"
+        f" | python3 -c '{py_rewrite}' | kubectl apply -f -",
+        timeout=ssh_config.wait_command_timeout,
+    )
+    assert secret_copy.ok, (
+        f"sdp-run pull secret copy failed: "
+        f"{secret_copy.stderr.strip() or secret_copy.stdout.strip()}"
+    )
+    clock.stop("pull_secret_run_ns")
+
     # 第三方镜像在位保证（pull 探针兼作存在性证明与节点缓存预热）。keycloak
     # 直接用 hub 包内已备货的 tar（不依赖 quay 可达）；PG 走节点 tar 兜底。
     clock.start("stock")
@@ -3223,6 +3251,12 @@ def _run_deploy_combo(
             # harbor 组合：keycloak 镜像指向自建仓库（追加在 helm_extra_sets 之后，同键以后者为准）
             plan.helm_sets.extend(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
+            )
+        if component == "runner":
+            # rollout 控制器动态命名空间拉取凭据：私有 registry 时 canary/stable
+            # PodSpec 注入必需（缺省空 = 公开 registry，见 chart values rollout 段）
+            plan.helm_sets.extend(
+                ("--set", f"rollout.imagePullSecret={PULL_SECRET_NAME}")
             )
         if artifact_nfs and component == "hub":
             # NFS 制品盘组合：静态 PV/PVC 由 chart 渲染——artifact.source=nfs
