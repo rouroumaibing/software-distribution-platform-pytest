@@ -150,23 +150,32 @@ def _sample_pod_ready(ex: SSHExecutor) -> bool:
 
 def sample_dual_traffic(
     ex: SSHExecutor, traffic_svc: str, prewarmed: bool
-) -> tuple[int, int]:
-    """集群内 curl pod 采 ClusterIP 流量面；返回 (v0.0.1, v0.0.2) 命中数。"""
+) -> tuple[int, int, str]:
+    """集群内 curl pod 采 ClusterIP 流量面；返回 (v0.0.1, v0.0.2, 调试信息)。
+
+    调试信息覆盖两类静默失败：svc 不存在（endpoints 未建）与 exec 报错被吞
+    （pod 未就绪/DNS 失败）——shell 版 EXECDbg 的等价物，观测缺口会让采样
+    失败无法归因。
+    """
     svc = _kubectl_json(ex, f"get svc {traffic_svc}")
     ports = ((svc.get("items") or [svc])[0].get("spec") or {}).get("ports") or []
     if not ports:
-        return 0, 0
+        return 0, 0, f"svc {traffic_svc} missing or has no ports"
     port = ports[0].get("port")
     if not prewarmed and not prewarm_sample_pod(ex):
-        return 0, 0
+        return 0, 0, "sample pod could not be (re)created ready"
     v1 = v2 = 0
+    debug = ""
+    # 全限定 DNS + -sS：短名解析失败与连接拒绝在 -s 下同样静默，无法归因
+    fqdn = f"{traffic_svc}.{ROLLOUT_NS}.svc.cluster.local"
     inner = (
         "i=1; while [ $i -le 40 ]; do "
-        f"curl -s --max-time 3 http://{traffic_svc}:{port}/; echo; "
+        f"curl -sS --max-time 3 http://{fqdn}:{port}/; echo; "
         "i=$((i+1)); done"
     )
-    for _ in range(3):  # 双 0 = 采样执行失败（endpoints 抖动），窗口内重试 3 次
+    for attempt in range(3):  # 双 0 = 采样执行失败（endpoints 抖动），窗口内重试 3 次
         if not _sample_pod_ready(ex):
+            debug = f"attempt{attempt}: sample pod not ready"
             time.sleep(3)
             continue
         out = ex.execute(
@@ -176,14 +185,20 @@ def sample_dual_traffic(
         v1 = out.stdout.count("v0.0.1")
         v2 = out.stdout.count("v0.0.2")
         if v1 + v2 > 0:
+            debug = f"attempt{attempt}: ok"
             break
+        debug = (
+            f"attempt{attempt}: hits=0 "
+            f"exec_err={out.stderr.strip()[:160]!r} "
+            f"stdout_len={len(out.stdout)}"
+        )
         time.sleep(3)
     ex.execute(
         f"kubectl -n {ROLLOUT_NS} delete pod canary-sample "
         "--force --grace-period=0 --ignore-not-found",
         timeout=60,
     )
-    return v1, v2
+    return v1, v2, debug
 
 
 def rollout_state(ex: SSHExecutor, crname: str) -> tuple[int, str] | None:
@@ -201,10 +216,12 @@ def rollout_state(ex: SSHExecutor, crname: str) -> tuple[int, str] | None:
 # ---------------------------------------------------------------- API 层
 
 
-def get_cr_name(hub: HubClient, run_id: str, attempts: int = 10) -> str:
+def get_cr_name(hub: HubClient, run_id: str, attempts: int = 30) -> str:
     """从 /runs/{id}/tasks 取 crName（短名 pr-<hex>-<task>，动态取）。
 
     契约注意：data 是数组（非分页对象），见 exploration 文档差异表。
+    重部署后 runner WS 重连可能有秒级延迟，轮询 30s（失败信息带 run phase
+    便于区分「派发延迟」与「run 提前终态」）。
     """
     for _ in range(attempts):
         payload = hub.get(f"/runs/{run_id}/tasks")
@@ -216,7 +233,11 @@ def get_cr_name(hub: HubClient, run_id: str, attempts: int = 10) -> str:
         if cr:
             return cr
         time.sleep(1)
-    raise AssertionError(f"crName not surfaced on /runs/{run_id}/tasks after polling")
+    phase = hub.get(f"/runs/{run_id}").get("phase", "?")
+    raise AssertionError(
+        f"crName not surfaced on /runs/{run_id}/tasks after polling "
+        f"(run phase={phase})"
+    )
 
 
 def wait_run_terminal(hub: HubClient, run_id: str, timeout: float) -> str:
@@ -303,13 +324,19 @@ def _build_release_tree(
 
 @pytest.fixture(scope="module")
 def rollout_hub_client(api_config: ApiConfig, ssh_config: SshConfig) -> HubClient:
-    """跳板机隧道上的 HubClient（与 api 套件同一契约通道）。"""
+    """跳板机隧道上的 HubClient（与 api 套件同一契约通道）。
+
+    独立监听端口 8444：api 套件在同进程跑时已占用 8443（全量回归
+    api+ssh 同进程场景实测端口冲突）。
+    """
     parsed = urlparse(api_config.api_base_url)
-    tunnel = ApiTunnel(ssh_config=ssh_config, remote_host=parsed.hostname)
+    tunnel = ApiTunnel(
+        ssh_config=ssh_config, remote_host=parsed.hostname, listen_port=8444
+    )
     tunnel.start()
     original = api_config.api_base_url
     api_config.api_base_url = (
-        f"{parsed.scheme}://{parsed.hostname}:{tunnel.base_url_port}"
+        f"{parsed.scheme}://{parsed.hostname}:8444"
         f"{parsed.path.rstrip('/')}"
     )
     client = HubClient(api_config)
@@ -404,7 +431,7 @@ def test_canary_rollout_dual_version_traffic_at_50_window_and_full_occupancy_at_
             sampled = sample_dual_traffic(ex, f"{WORKLOAD}-sdp", prewarmed)
             print(
                 f"[canary@50%] stable={converged[0]} canary={converged[1]} "
-                f"traffic v0.0.1={sampled[0]} v0.0.2={sampled[1]}"
+                f"traffic v0.0.1={sampled[0]} v0.0.2={sampled[1]} ({sampled[2]})"
             )
         phase = hub.get(f"/runs/{run_id}").get("phase", "")
         if phase in TERMINAL_PHASES:
