@@ -717,9 +717,13 @@ def wire_sdp_alerts_helm_sets(plan: DeployPlan, labels: str) -> None:
     两条集群形态路径共用：PrometheusRule 随 hub chart 渲染，标签经
     alerting.rules.labels 通道注入，值须匹配消费方 operator 的 ruleSelector
     （CCE 监控插件要求 role=operator-prometheus；kube-prometheus-stack 默认
-    release=<release 名>）。
+    release=<release 名>）。同时开 hub 自身 /metrics 抓取（alerting.metrics.*，
+    ServiceMonitor 与 PrometheusRule 同属 monitoring.coreos.com/v1、同一
+    operator 前提，无需单独探测）。
     """
-    plan.helm_sets.extend(("--set", "alerting.rules.enabled=true"))
+    plan.helm_sets.extend(
+        ("--set", "alerting.rules.enabled=true", "--set", "alerting.metrics.enabled=true")
+    )
     for pair in labels.split():
         plan.helm_sets.extend(("--set", f"alerting.rules.labels.{pair}"))
 
@@ -3336,6 +3340,7 @@ def _run_deploy_combo(
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
     monitoring_stack_install_needed = False  # 路径二标记：hub plan 判定集群无 operator，需在 components 前自装监控栈（循环外持有，防迭代重置）
+    prometheus_stack_present = common_config.alerting_metrics_enabled  # 最终监控栈在位与否（既有 operator 或自装）：runner 分支据此开 metrics 抓取（循环外持有，防迭代重置）
     for component in COMPONENTS:
         pkg = prereqs.packages[component]
         selected[component] = pkg.path
@@ -3366,6 +3371,7 @@ def _run_deploy_combo(
             #    （monitoring_setup 阶段），标签改按其 release 约定注入。
             if detect_prometheus_operator(ssh_executor, ssh_config.timeout):
                 wire_sdp_alerts_helm_sets(plan, common_config.alerting_rule_labels)
+                prometheus_stack_present = True
             else:
                 wire_sdp_alerts_helm_sets(
                     plan,
@@ -3377,6 +3383,7 @@ def _run_deploy_combo(
                     ),
                 )
                 monitoring_stack_install_needed = True
+                prometheus_stack_present = True  # 自装全栈含 operator，SM CRD 同样在位
         if db_mode == "remote":
             # 外部 DB：连接信息经 chart 的 postgres.*/keycloak.database.* 注入
             # （bitnami externalDatabase 同构语义；自建走 chart 默认的集群内地址）
@@ -3399,6 +3406,13 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", "rollout.serviceTargetPort=80")
             )
+            # runner /metrics 抓取（metrics svc + ServiceMonitor 随 chart 渲染）：
+            # 前提=集群最终存在 prometheus-operator（hub 分支探测或自装），与
+            # alerting_rules_enabled 的 CRD 前提同源，故不再独立配置键
+            if prometheus_stack_present:
+                plan.helm_sets.extend(
+                    ("--set", "metrics.enabled=true")
+                )
         if artifact_nfs and component == "hub":
             # NFS 制品盘组合：静态 PV/PVC 由 chart 渲染——artifact.source=nfs
             # （server/path/pvName 对齐 config.artifact_nfs，volumeName 绑定断言

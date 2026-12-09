@@ -67,6 +67,7 @@ class CommonConfig(BaseModel):
     helm_extra_sets: str = ""  # 附加 helm --set（空格分隔 k=v），如环境级 storageClass 覆盖
     alerting_rules_enabled: bool = False  # 集群已装 prometheus-operator（monitoring.coreos.com CRD 在位）时置 true：hub 部署追加 --set alerting.rules.enabled=true，平台告警规则（PrometheusRule sdp-alerts）随 chart 下发；对齐 chart 默认，CRD 缺失的集群不开此键
     alerting_rule_labels: str = ""  # PrometheusRule 附加 label（空格分隔 k=v，同 helm_extra_sets 型）：消费方 operator 的 ruleSelector 按标签捡规则（如 CCE 轻量插件要求 role=operator-prometheus），注入 chart alerting.rules.labels 通道
+    alerting_metrics_enabled: bool = False  # hub/runner /metrics 抓取（ServiceMonitor）随 chart 下发；前提与 alerting_rules_enabled 相同（prometheus-operator CRD 在位，SM 与 PrometheusRule 同属 monitoring.coreos.com/v1）
     monitoring_stack_chart_version: str = ""  # 集群无 prometheus 时自装 kube-prometheus-stack 的 chart 版本钉扎（空=仓库 latest；可复现部署建议显式钉版本）
     clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）；false=增量部署（跳过 clean，certs/gateway/PG 改在位断言；stock 恒执行幂等备货，前提=同环境全量成功跑过一次）
     db_mode: str = "local"  # local=部署集群内 PG（chart 默认 value 对接，探针地址代码派生）| remote=对接外部库（连接信息走 db_external）
