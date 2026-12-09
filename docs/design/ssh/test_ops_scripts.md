@@ -19,7 +19,7 @@
 | `test_ops_scripts_pass_bash_syntax_check[3]` | 本地 | bash -n 语法门 | 无 |
 | `test_backup_dry_run_prints_all_phase_markers_without_disk_writes` | ssh | 退出码 0 + 备份开始/DRY-RUN/备份完成三段标记 | 部署节点不可达 SKIP |
 | `test_backup_secrets_real_run_writes_staging_manifest_and_self_cleans`(mutating) | ssh | staging+manifest+≥4 secret yaml+整包 tar.gz；跑后自清理本 stamp | 同上 |
-| `test_alerting_rules_pass_promtool_check_and_test_validation` | ssh | promtool check rules + test rules 退出码 0 | docker 或 prom/prometheus 镜像缺失 SKIP（备货即启用） |
+| `test_alerting_rules_yaml_syntax_valid_and_alerts_fire_as_expected` | 本地 | promtool check rules + test rules 退出码 0（规则语法合法 + 告警按预期触发） | 本地无校验器 SKIP（docker daemon 或 promtool 二进制，后者经 scripts/alerting/install-promtool.sh 安装） |
 | `test_cert_renew_check_only_reports_every_secret_verdict_and_ca_key_presence` | ssh | 4 secret 判定行齐全 + CA key 行；退出码不强制（cron 告警语义） | 同上 |
 
 ## 4. 核心数据结构 / 接口
@@ -32,17 +32,18 @@
 | 维度 | 结论 |
 | --- | --- |
 | 概念一致性 | 「真源/副本/执行现场」三角色命名统一；对账清单与 hub release 打包 scripts/ 机制对齐 |
-| 状态完备性 | SKIP 语义全部带原因（仓缺失/节点不可达/镜像未备货）；secrets 真跑自清理不累积节点盘 |
+| 状态完备性 | SKIP 语义全部带原因（仓缺失/节点不可达/本地无校验器）；secrets 真跑自清理不累积节点盘 |
 | 接口完备性 | 上传/执行/探测全走 SSHExecutor 既有接口；无新 fixture |
 | 层次一致性 | 本地断言不碰集群；ssh 断言不碰本地仓 |
-| 可靠性 | dry-run 无副作用先行；promtool 依赖探测显式 SKIP 而非 setup error |
+| 可靠性 | dry-run 无副作用先行；promtool 双后端（docker 同源镜像优先 → promtool 二进制兜底）探测显式 SKIP 而非 setup error |
 | 可测试性 | 用例乱序独立（stamp 自清理 + 自持目录）；对账用例纯本地 |
 | 可调试性 | 失败信息携带完整 stdout/stderr 与漂移资产清单 |
 
 ## 6. 边界与非目标
 
 - `--renew`（重 apply secret + 滚动重启）不在本期：destructive 动作，随证书真实到期窗口设计专项用例。
-- promtool 校验当前依赖部署节点备货镜像；进 CI（本地 docker）为后续项。
+- promtool 校验被测对象是静态规则文件，与执行现场解耦：本地执行（三仓 sha256 对账保证本地=部署副本）。节点侧多运行时适配（docker→nerdctl→ctr，复用 detect_runtime 链）延后至集群存在实际生效的 PrometheusRule 可校验时再做——集群已装 prometheus-operator 基础设施（monitoring ns），规则未下发（`alerting.rules.enabled` 默认 false）。
+- `scripts/alerting/install-promtool.sh` 是测试环境准备工具（pytest 仓自持，不进三仓对账清单）；版本默认与用例 PROMETHEUS_IMAGE 同源（v3.4.1）。
 - e2e 场景转用例（smoke/canary/cancel-rerun 等）独立推进，见 gap-analysis §5.1。
 
 ## 变更历史
@@ -50,3 +51,4 @@
 | 日期 | 变更 | 依据 |
 | --- | --- | --- |
 | 2026-12-09 | 初版：三仓副本对账 + backup dry-run/secrets 真跑 + promtool 官方校验 + cert check-only | 运维配套资产迁移裁定（真源 hub 仓随版本包发）；云环境可用，dry-run/secrets/check-only 实跑验证 |
+| 2026-12-09 | promtool 用例本地化（原节点侧 docker 探测在 CCE 节点永久休眠）：双后端本地校验 + 用例改名 + install-promtool.sh | 钢人论证推翻节点侧方案（单运行时探测在异构环境对称休眠；静态文件校验与现场无关）；用户装 CCE 云原生监控插件（prometheus-operator 就位、PrometheusRule 未下发）后层 2 触发条件保持「存在实际生效的 PrometheusRule」 |

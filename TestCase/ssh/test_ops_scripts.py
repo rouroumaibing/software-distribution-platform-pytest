@@ -19,9 +19,18 @@ Layered assertions (authority-first, mirroring test_linux_basic_services):
   a missing secret / CA key on the deploy node is the script working as
   designed (cron alerting semantics);
 - promtool truth: alert rules are validated by the Prometheus project's own
-  checker (``promtool check rules`` + ``promtool test rules``) inside the
-  stock ``prom/prometheus`` image; absent docker/image SKIPs (offline nodes
-  stock images independently).
+  checker (``promtool check rules`` + ``promtool test rules``). The validated
+  object is a *static rules file*, so validation runs locally — not on the
+  deploy node: the three-repo sha256 reconciliation above already proves
+  local copy == packaged copy, and until alerting is integrated the cluster
+  has no live Prometheus object to inspect, which would make any node-side
+  run a duplicate of the local check. Backend priority: local docker (pinned
+  ``prom/prometheus`` image, exact same-source promtool) → local ``promtool``
+  binary (install via ``scripts/alerting/install-promtool.sh``; version
+  drift acceptable for a syntax gate). SKIP only when neither backend exists
+  locally. Node-side multi-runtime adaptation (docker → nerdctl → ctr via
+  ``detect_runtime``) is deferred until a live PrometheusRule exists in the
+  cluster to validate.
 
 The deploy node is reached through ``deploy_ssh_executor`` (default.ssh).
 Local-only tests (copy reconciliation, syntax) run wherever the workspace
@@ -31,6 +40,7 @@ checkout exists and SKIP when sibling repos are absent (CI checkout).
 from __future__ import annotations
 
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -207,44 +217,57 @@ def test_backup_secrets_real_run_writes_staging_manifest_and_self_cleans(
 # ---------------------------------------------------------------- alerting
 
 
-def test_alerting_rules_pass_promtool_check_and_test_validation(
-    deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
-) -> None:
-    """promtool check rules + test rules（官方校验器；docker 镜像缺失 SKIP）。
+RULES_IN_CONTAINER = "/rules/sdp-alerts.yaml"
+TESTS_IN_CONTAINER = "/rules/sdp-alert-test.yaml"
+
+
+def _run_promtool(args: list[str]) -> subprocess.CompletedProcess[str]:
+    """按可用后端执行 promtool；本地 docker（同源镜像）优先，本地二进制兜底。
+
+    docker 后端把资产目录只读挂载进容器；二进制后端把容器内路径换算回宿主
+    机绝对路径。两个后端都不存在时 SKIP（本地环境前置缺失，不是断言放宽）。
+    """
+    probe = subprocess.run(
+        ["docker", "info"], capture_output=True, timeout=30, check=False
+    )
+    if probe.returncode == 0:
+        return subprocess.run(
+            ["docker", "run", "--rm",
+             "-v", f"{ALERT_RULES.parent}:/rules:ro",
+             PROMETHEUS_IMAGE, "promtool", *args],
+            capture_output=True, text=True, timeout=PROMTOOL_TIMEOUT, check=False,
+        )
+    if shutil.which("promtool") is None:
+        pytest.skip(
+            "no local promtool backend: start the docker daemon, or install "
+            "promtool via scripts/alerting/install-promtool.sh"
+        )
+    rules_dir = str(ALERT_RULES.parent)
+    local_args = [arg.replace("/rules/", f"{rules_dir}/") for arg in args]
+    return subprocess.run(
+        ["promtool", *local_args],
+        capture_output=True, text=True, timeout=PROMTOOL_TIMEOUT, check=False,
+    )
+
+
+def test_alerting_rules_yaml_syntax_valid_and_alerts_fire_as_expected() -> None:
+    """promtool check rules + test rules（官方校验器；本地无校验器 SKIP）。
 
     规则文件是 PromQL——表达式错误只有评估引擎加载时才暴露；promtool 是
-    唯一能在 CI/用例层拦住它的手段（指标名漂移防线）。
+    唯一能在 CI/用例层拦住它的手段（指标名漂移防线）。被测对象是静态规则
+    文件，校验结果由文件内容决定、与执行现场无关；三仓 sha256 对账用例
+    保证本地副本=部署副本，故校验在本地执行。节点侧多运行时适配
+    （docker→nerdctl→ctr，复用 detect_runtime 链）延后至集群存在实际
+    生效的 PrometheusRule 可校验时再做。
     """
     if not ALERT_RULES.is_file() or not ALERT_TESTS.is_file():
         raise RuntimeError(f"local asset missing: {ALERT_RULES} / {ALERT_TESTS}")
-    probe = deploy_ssh_executor.execute(
-        f"command -v docker >/dev/null && docker image inspect "
-        f"{shlex.quote(PROMETHEUS_IMAGE)} >/dev/null 2>&1 && echo PROM-OK",
-        timeout=SSH_TIMEOUT,
-    )
-    if "PROM-OK" not in probe.stdout:
-        pytest.skip(
-            f"deploy node lacks docker or {PROMETHEUS_IMAGE} image "
-            "(stock it to enable this gate)"
-        )
-    deploy_ssh_executor.scp_via_jump(str(ALERT_RULES), f"{ops_remote_dir}/sdp-alerts.yaml")
-    deploy_ssh_executor.scp_via_jump(
-        str(ALERT_TESTS), f"{ops_remote_dir}/sdp-alert-test.yaml"
-    )
-    check = deploy_ssh_executor.execute(
-        f"docker run --rm -v {shlex.quote(ops_remote_dir)}:/rules {shlex.quote(PROMETHEUS_IMAGE)} "
-        f"promtool check rules /rules/sdp-alerts.yaml",
-        timeout=PROMTOOL_TIMEOUT,
-    )
-    assert check.exit_code == 0, (
+    check = _run_promtool(["check", "rules", RULES_IN_CONTAINER])
+    assert check.returncode == 0, (
         f"promtool check rules failed:\n{check.stdout}\n{check.stderr}"
     )
-    test_run = deploy_ssh_executor.execute(
-        f"docker run --rm -v {shlex.quote(ops_remote_dir)}:/rules {shlex.quote(PROMETHEUS_IMAGE)} "
-        f"promtool test rules /rules/sdp-alert-test.yaml",
-        timeout=PROMTOOL_TIMEOUT,
-    )
-    assert test_run.exit_code == 0, (
+    test_run = _run_promtool(["test", "rules", TESTS_IN_CONTAINER])
+    assert test_run.returncode == 0, (
         f"promtool test rules failed:\n{test_run.stdout}\n{test_run.stderr}"
     )
 
