@@ -361,11 +361,14 @@ def test_autotest_account_first_login_requires_password_change(
     user = autotest_user
     assert user["username"].startswith("autotest_"), "ephemeral username prefix missing"
     assert user["email"].endswith("@example.com"), "ephemeral email domain not RFC 6761"
+    # 目录列表是 user:manage（平台管理）域：普通用户被 L1 守卫拒绝（403）才是
+    # 正确契约——2026-12-09 云上探针证实（未绑定用户 GET /keycloak/users 403）。
     whoami = user["client"].request(
         "GET", "/keycloak/users", params={"search": user["username"]}
     )
-    assert whoami.status_code == 200, (
-        f"ephemeral user session cannot read directory: HTTP {whoami.status_code}"
+    assert whoami.status_code == 403, (
+        f"directory list should be admin-gated for a plain user: HTTP "
+        f"{whoami.status_code} (body: {whoami.text[:150]})"
     )
 
 
@@ -453,11 +456,14 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
     user = autotest_user
     _unbind_all_for_subject(hub_client, comp_id, user["id"])  # 基线归零（幂等）
 
-    before = _capabilities(hub_client, comp_id)
     # capabilities 是 autotest_user 自己的会话查询的（subject = 该用户 token）
+    # capabilities 端点本身要求 component:read（ResourceComponent 门）——未绑定
+    # 用户连端点都进不去（403），这正是「绑定 API 2xx ≠ 授权生效」的反向印证。
+    # 2026-12-09 云上探针证实：未绑定 GET capabilities 403。
     before_user = user["client"].request("GET", f"/components/{comp_id}/capabilities")
-    assert before_user.status_code == 200, (
-        f"unbound user capabilities read failed: HTTP {before_user.status_code}"
+    assert before_user.status_code == 403, (
+        f"unbound user capabilities read should be gated (403): "
+        f"HTTP {before_user.status_code}"
     )
 
     binding_id = _bind_user(hub_client, comp_id, role_id, user["id"])
@@ -477,10 +483,9 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
         hub_client.delete(f"/role-bindings/{binding_id}")
 
     after_caps = user["client"].request("GET", f"/components/{comp_id}/capabilities")
-    after_actions = (after_caps.json().get("data") or {}).get("actions") or []
-    assert "approval:approve" not in after_actions, (
-        f"approval:approve survived unbind (capabilities: {after_actions}; "
-        f"pre-bind global actions were {before})"
+    assert after_caps.status_code == 403, (
+        f"capabilities read should be re-gated after unbind: HTTP {after_caps.status_code} "
+        f"(body: {after_caps.text[:150]})"
     )
 
 
@@ -547,7 +552,7 @@ def test_approval_decision_gate_and_self_review_allowed(
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "approval-stage",
-                "sortOrder": 1,
+                "sequence": 1,
             },
         )
         assert stage.get("id"), "approval stage create returned no data.id"

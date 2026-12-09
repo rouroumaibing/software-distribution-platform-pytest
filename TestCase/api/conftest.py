@@ -203,7 +203,7 @@ def e2e_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
 def e2e_task(hub_client: HubClient, e2e_pipeline: dict) -> Iterator[dict[str, Any]]:
     """stage + task 成对创建；yield {task, stage_id} 供 CRUD 契约取 stages/{id}/tasks 路径。"""
     stage = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/stages", {
-        "name": "build-stage", "sortOrder": 1,
+        "name": "build-stage", "sequence": 1,
     })
     assert stage.get("id"), "stage create returned no data.id"
     task = hub_client.create(f"/stages/{stage['id']}/tasks", {

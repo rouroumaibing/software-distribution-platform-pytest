@@ -73,7 +73,7 @@ def gate_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "approval-gate",
-                "sortOrder": 1,
+                "sequence": 1,
             },
         )
         assert stage.get("id"), "gate stage create returned no data.id"
@@ -90,7 +90,7 @@ def gate_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "deploy",
-                "sortOrder": 2,
+                "sequence": 2,
             },
         )
         assert deploy_stage.get("id"), "deploy stage create returned no data.id"
@@ -307,7 +307,7 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "fail-stage",
-                "sortOrder": 1,
+                "sequence": 1,
             },
         )
         assert s1.get("id"), "fail stage create returned no data.id"
@@ -329,7 +329,7 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "downstream-stage",
-                "sortOrder": 2,
+                "sequence": 2,
             },
         )
         assert s2.get("id"), "downstream stage create returned no data.id"

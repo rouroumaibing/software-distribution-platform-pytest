@@ -292,7 +292,7 @@ def _build_release_tree(
         {"componentId": comp["id"], "name": f"{cn_name}流水线{ts}", "kind": "release"},
     )
     stage = hub.create(
-        f"/pipelines/{pipe['id']}/stages", {"name": "release-stage", "sortOrder": 1}
+        f"/pipelines/{pipe['id']}/stages", {"name": "release-stage", "sequence": 1}
     )
     task = hub.create(
         f"/stages/{stage['id']}/tasks",

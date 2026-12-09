@@ -60,11 +60,12 @@ def test_tree_children_keep_parent_ids(
     e2e_run: dict[str, Any],
 ) -> None:
     """逐级核对资源树相邻两级的归属一致性（org→tree→service→component→env→pipeline→stage→task→run）。"""
-    # 链条顶端锚点：org / service-tree 详情 id 回显（归属断言的基准 id）
+    # 链条顶端锚点：org 详情 + service-tree（经 org 子路径取——hub 无
+    # GET /service-trees/:id 明细端点，真源=catalog/handler/service.go 路由表）
     assert hub_client.get(f"/orgs/{e2e_org['id']}")["id"] == e2e_org["id"], (
         "org detail id mismatch"
     )
-    tree_detail = hub_client.get(f"/service-trees/{e2e_service_tree['id']}")
+    tree_detail = hub_client.get(f"/orgs/{e2e_org['id']}/service-tree")
     assert tree_detail.get("id") == e2e_service_tree["id"], (
         "service-tree detail id mismatch"
     )

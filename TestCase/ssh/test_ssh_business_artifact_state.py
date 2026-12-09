@@ -101,7 +101,7 @@ def artifact_run(
             f"/pipelines/{pipe['id']}/stages",
             {
                 "name": "artifact-stage",
-                "sortOrder": 1,
+                "sequence": 1,
             },
         )
         assert stage.get("id"), "S5 stage create returned no data.id"

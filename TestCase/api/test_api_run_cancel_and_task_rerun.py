@@ -159,7 +159,7 @@ def _make_pipeline(
     })
     assert pipe.get("id"), "pipeline create returned no data.id"
     stage = hub_client.create(f"/pipelines/{pipe['id']}/stages", {
-        "name": "s1", "sortOrder": 1,
+        "name": "s1", "sequence": 1,
     })
     assert stage.get("id"), "stage create returned no data.id"
     task = hub_client.create(f"/stages/{stage['id']}/tasks", {

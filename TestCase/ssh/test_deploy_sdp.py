@@ -908,7 +908,6 @@ def ensure_cluster_monitoring_stack(
             f"--set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false "
             f"--set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false "
             f"--set alertmanager.alertmanagerSpec.alertmanagerConfigSelectorNilUsesHelmValues=false "
-            f"--set alertmanager.alertmanagerSpec.alertmanagerConfigNamespaceSelector={{}} "
             f"--set grafana.enabled=false",
             timeout=MONITORING_INSTALL_TIMEOUT,
         )
@@ -2557,6 +2556,17 @@ def commit_deployment(
             executor,
             f"kubectl create namespace {shlex.quote(plan.namespace)} "
             f"--dry-run=client -o yaml | kubectl apply -f -",
+            evidence,
+            timeout,
+        )
+        # SM/svc 随 helm 接管迁移（26.12.0）：老增量环境的 metrics svc/SM 由告警
+        # 通道带外创建、无 helm 所有权元数据，升级会被 SSA adoption 拒绝
+        # （missing managed-by/release-name）。chart 全量重建同形对象，先删带外
+        # 孤儿再升级（--ignore-not-found 对全新环境为空操作）。
+        _run_step(
+            executor,
+            f"kubectl delete service,servicemonitor {shlex.quote(plan.component)}-metrics "
+            f"-n {shlex.quote(plan.namespace)} --ignore-not-found",
             evidence,
             timeout,
         )

@@ -82,7 +82,7 @@ def build_task(hub_client: HubClient, build_pipeline: dict) -> Iterator[dict[str
         f"/pipelines/{build_pipeline['id']}/stages",
         {
             "name": "build-stage",
-            "sortOrder": 1,
+            "sequence": 1,
         },
     )
     assert stage.get("id"), "build stage create returned no data.id"
