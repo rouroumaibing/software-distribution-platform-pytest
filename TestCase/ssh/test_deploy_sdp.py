@@ -3290,6 +3290,21 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"keycloak.adminPassword={api_config.password}")
             )
+        if component == "hub" and common_config.alerting_rules_enabled:
+            # 平台告警规则随 hub 下发（PrometheusRule sdp-alerts → sdp-workflow ns）。
+            # 开关语义：目标集群已装 prometheus-operator（monitoring.coreos.com/v1
+            # CRD 存在），enabled=true 而 CRD 缺失时 helm 部署直接失败——故经配置
+            # 键驱动而非写死（chart 默认 false 的可移植性理由保持成立）。
+            plan.helm_sets.extend(
+                ("--set", "alerting.rules.enabled=true")
+            )
+            # 消费方 operator 的 ruleSelector 按标签捡 PrometheusRule（本环境 CCE
+            # 轻量监控插件要求 role=operator-prometheus），标签约定随集群监控栈
+            # 而异 → 经配置键注入 chart 的 alerting.rules.labels 通道
+            for pair in common_config.alerting_rule_labels.split():
+                plan.helm_sets.extend(
+                    ("--set", f"alerting.rules.labels.{pair}")
+                )
         if db_mode == "remote":
             # 外部 DB：连接信息经 chart 的 postgres.*/keycloak.database.* 注入
             # （bitnami externalDatabase 同构语义；自建走 chart 默认的集群内地址）
