@@ -4,12 +4,12 @@ Scenario truth source: ``env/test/e2e-smoke.sh`` (cloud PASS=15 live trace,
 records in docs ``plans/DONE.md``); exploration snapshot with request/response
 evidence: ``docs/automation/page-contract-exploration.md``.
 
-Structure: a module-scoped fixture chain builds the resource tree in the same
-order as real page operations (org -> service-tree -> service -> component ->
-environment -> pipeline -> stage -> task), self-made unique data, torn down in
-reverse in ``finally``. The tree is the **shared precondition** of the eight
-contract cases, not case-to-case dependency — one failing segment does not
-block the other segments' contract verification.
+Structure: the module-scoped resource-tree fixture chain (org -> service-tree
+-> service -> component -> environment -> pipeline -> stage -> task, self-made
+unique data, reverse teardown) lives in ``TestCase/api/conftest.py`` — shared
+verbatim with the business cascade cases. The tree is the **shared
+precondition** of the eight contract cases, not case-to-case dependency — one
+failing segment does not block the other segments' contract verification.
 
 Assertion strength: e2e-smoke counts bare 2xx; this translation keeps the
 implicit contracts behind its jqf extraction paths (``data.id`` non-empty,
@@ -19,187 +19,17 @@ downgraded. Expected values come from the live trace, not invention.
 
 from __future__ import annotations
 
-import time
-import uuid
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from testkit.utils.wait import WaitHelper
 
 from common.clients import HubClient
 
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
 
-RUN_TERMINAL_TIMEOUT = 150.0  # echo/busybox run: runner dispatch + pod execution
-RUN_POLL_INTERVAL = 5.0
+# run 终态契约取值：与 TestCase/api/conftest.py 的同名常量保持一致（本模块
+# 断言与共享链的 e2e_run 轮询各自引用，改动任一处须同步另一处）。
 TERMINAL_PHASES = ("Succeeded", "Failed", "Cancelled")
-
-
-def _unique(key: str) -> str:
-    return f"{key}-{uuid.uuid4().hex[:8]}"
-
-
-# ------------------------------------------------------------ 资源树 fixture 链
-
-
-@pytest.fixture(scope="module")
-def e2e_org(hub_client: HubClient) -> Iterator[dict[str, Any]]:
-    org = hub_client.create("/orgs", {
-        "name": f"E2E页面契约{int(time.time())}",
-        "slug": _unique("e2e-page"),
-    })
-    assert org.get("id"), "org create returned no data.id (contract: Created -> data.id)"
-    try:
-        yield org
-    finally:
-        try:
-            hub_client.delete(f"/orgs/{org['id']}")
-        except RuntimeError as exc:  # run 未终态时父资源删除可能失败（环境性，非断言）
-            print(f"[cleanup] org delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_service_tree(hub_client: HubClient, e2e_org: dict) -> dict[str, Any]:
-    tree = hub_client.get(f"/orgs/{e2e_org['id']}/service-tree")
-    assert tree.get("id"), "org service-tree returned no data.id"
-    return tree
-
-
-@pytest.fixture(scope="module")
-def e2e_service(hub_client: HubClient, e2e_service_tree: dict) -> Iterator[dict]:
-    svc = hub_client.create("/services", {
-        "serviceTreeId": e2e_service_tree["id"],
-        "key": "e2e-page-svc",
-        "name": "E2E页面契约服务",
-    })
-    assert svc.get("id"), "service create returned no data.id"
-    try:
-        yield svc
-    finally:
-        try:
-            hub_client.delete(f"/services/{svc['id']}")
-        except RuntimeError as exc:
-            print(f"[cleanup] service delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_component(hub_client: HubClient, e2e_service: dict) -> Iterator[dict]:
-    comp = hub_client.create("/components", {
-        "serviceId": e2e_service["id"],
-        "key": "e2e-page-comp",
-        "name": "E2E页面契约组件",
-        "repoUrl": "https://example.com/e2e-page.git",
-        "defaultBranch": "main",
-    })
-    assert comp.get("id"), "component create returned no data.id"
-    try:
-        yield comp
-    finally:
-        try:
-            hub_client.delete(f"/components/{comp['id']}")
-        except RuntimeError as exc:
-            print(f"[cleanup] component delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_online_target_id(hub_client: HubClient) -> str:
-    """首个 target 的 id；无 target 属环境前置缺失 → SKIP（POST /environments 的 FK）。"""
-    page = hub_client.get("/targets", params={"page": 1, "pageSize": 100})
-    items = page.get("items") or []
-    if not items:
-        pytest.skip("no target registered (GET /targets empty): environment segment needs one")
-    return items[0]["id"]
-
-
-@pytest.fixture(scope="module")
-def e2e_environment(
-    hub_client: HubClient, e2e_component: dict, e2e_online_target_id: str
-) -> Iterator[dict]:
-    env = hub_client.create("/environments", {
-        "componentId": e2e_component["id"],
-        "key": "e2e-page-env",
-        "name": "E2E页面契约环境",
-        "envType": "dev",
-        "targetId": e2e_online_target_id,
-        "namespace": "e2e-page",
-    })
-    assert env.get("id"), "environment create returned no data.id"
-    try:
-        yield env
-    finally:
-        try:
-            hub_client.delete(f"/environments/{env['id']}")
-        except RuntimeError as exc:
-            print(f"[cleanup] environment delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
-    pipe = hub_client.create("/pipelines", {
-        "componentId": e2e_component["id"],
-        "name": f"E2E页面契约流水线{int(time.time())}",
-        "kind": "build",
-    })
-    assert pipe.get("id"), "pipeline create returned no data.id"
-    try:
-        yield pipe
-    finally:
-        try:
-            hub_client.delete(f"/pipelines/{pipe['id']}")
-        except RuntimeError as exc:
-            print(f"[cleanup] pipeline delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_task(hub_client: HubClient, e2e_pipeline: dict) -> Iterator[dict[str, Any]]:
-    """stage + task 成对创建；yield {task, stage_id} 供 CRUD 契约取 stages/{id}/tasks 路径。"""
-    stage = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/stages", {
-        "name": "build-stage", "sortOrder": 1,
-    })
-    assert stage.get("id"), "stage create returned no data.id"
-    task = hub_client.create(f"/stages/{stage['id']}/tasks", {
-        "name": "echo-task", "type": "Build", "image": "busybox",
-        "command": ["echo"], "args": ["e2e-page"], "displayOrder": 1,
-    })
-    assert task.get("id"), "task create returned no data.id"
-    try:
-        yield {"task": task, "stage_id": stage["id"]}
-    finally:
-        for path in (f"/tasks/{task['id']}", f"/stages/{stage['id']}"):
-            try:
-                hub_client.delete(path)
-            except RuntimeError as exc:
-                print(f"[cleanup] {path} delete tolerated failure: {exc}")
-
-
-@pytest.fixture(scope="module")
-def e2e_run(
-    hub_client: HubClient, e2e_pipeline: dict, e2e_task: dict[str, Any]
-) -> dict[str, Any]:
-    """触发 run 并轮询到终态（真实派发 runner 执行）；run 列表契约：data 是数组取 [0].id。
-
-    轮询超时由 WaitHelper 抛 WaitTimeout（用例失败即信号），不另设双钟。
-    """
-    page = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/runs", {})
-    runs = page if isinstance(page, list) else (page or [])
-    assert runs, "trigger returned empty run list (contract: Created(runs) -> data is array)"
-    run_id = runs[0].get("id")
-    assert run_id, f"run list item missing id: {runs[0]}"
-
-    def _terminal() -> bool:
-        detail = hub_client.get(f"/runs/{run_id}")
-        return detail.get("phase") in TERMINAL_PHASES
-
-    WaitHelper(timeout=RUN_TERMINAL_TIMEOUT, interval=RUN_POLL_INTERVAL).until_true(
-        _terminal
-    )
-    final_phase = hub_client.get(f"/runs/{run_id}")["phase"]
-    tasks = hub_client.get(f"/runs/{run_id}/tasks")
-    # 契约快照（2026-12-09 实测）：data 直接是数组（非分页 {items}）——e2e-smoke
-    # 的 jqf `data.items` 假设分页形态，同样取空（探索记录差异表 #1）
-    task_items = tasks if isinstance(tasks, list) else (tasks.get("items") or [])
-    return {"id": run_id, "phase": final_phase, "task_items": task_items}
 
 
 # ------------------------------------------------------------ 契约用例（按页面段）

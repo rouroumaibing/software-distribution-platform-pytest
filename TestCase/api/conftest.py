@@ -1,4 +1,4 @@
-"""api-layer suite fixtures: jump-host tunnel for hub API reachability.
+"""api-layer suite fixtures: jump-host tunnel + shared resource-tree chain.
 
 用户环境裁定（2026-12-09）：本机无公网路径，hub API 只能经跳板机访问。本
 conftest 为 api 层启用 SSH direct-tcpip 隧道（common/api_tunnel.py）：本地
@@ -9,21 +9,40 @@ api_base_url 覆盖为 :8443 形态——契约语义不变（Gateway API hostna
 
 启用开关：``SDP_E2E_API_TUNNEL=1``（未设置时维持 config.yaml 直连形态，不
 影响 CI 或可达网络下的运行）。
+
+共享资源树 fixture 链（e2e_org → e2e_service_tree → e2e_service →
+e2e_component → e2e_environment → e2e_pipeline → e2e_task → e2e_run）：
+module 级、自造唯一数据、finally 逆序自清理。页面契约 smoke 与业务级联
+用例共用同一份链语义（设计真源 docs/design/api/test_api_business_tree_cascade.md）。
 """
 
 from __future__ import annotations
 
 import os
+import time
+import uuid
 from collections.abc import Iterator
+from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from testkit.utils.wait import WaitHelper
 
 from common.api_tunnel import ApiTunnel
+from common.clients import HubClient
 from common.config_models import ApiConfig, SshConfig
 
 TUNNEL_LISTEN_PORT = 8443
 TUNNEL_REMOTE_PORT = 443
+
+# 资源树链的 run 终态契约（随链上移共享；终态取值与 e2e-smoke live trace 一致）
+RUN_TERMINAL_TIMEOUT = 150.0  # echo/busybox run: runner dispatch + pod execution
+RUN_POLL_INTERVAL = 5.0
+TERMINAL_PHASES = ("Succeeded", "Failed", "Cancelled")
+
+
+def _unique(key: str) -> str:
+    return f"{key}-{uuid.uuid4().hex[:8]}"
 
 
 @pytest.fixture(scope="session")
@@ -67,3 +86,165 @@ def api_tunnel(
     yield tunnel
     api_config.api_base_url = original
     tunnel.stop()
+
+
+# ------------------------------------------------------------ 资源树 fixture 链（共享）
+
+
+@pytest.fixture(scope="module")
+def e2e_org(hub_client: HubClient) -> Iterator[dict[str, Any]]:
+    org = hub_client.create("/orgs", {
+        "name": f"E2E页面契约{int(time.time())}",
+        "slug": _unique("e2e-page"),
+    })
+    assert org.get("id"), "org create returned no data.id (contract: Created -> data.id)"
+    try:
+        yield org
+    finally:
+        try:
+            hub_client.delete(f"/orgs/{org['id']}")
+        except RuntimeError as exc:  # run 未终态时父资源删除可能失败（环境性，非断言）
+            print(f"[cleanup] org delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_service_tree(hub_client: HubClient, e2e_org: dict) -> dict[str, Any]:
+    tree = hub_client.get(f"/orgs/{e2e_org['id']}/service-tree")
+    assert tree.get("id"), "org service-tree returned no data.id"
+    return tree
+
+
+@pytest.fixture(scope="module")
+def e2e_service(hub_client: HubClient, e2e_service_tree: dict) -> Iterator[dict]:
+    svc = hub_client.create("/services", {
+        "serviceTreeId": e2e_service_tree["id"],
+        "key": "e2e-page-svc",
+        "name": "E2E页面契约服务",
+    })
+    assert svc.get("id"), "service create returned no data.id"
+    try:
+        yield svc
+    finally:
+        try:
+            hub_client.delete(f"/services/{svc['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] service delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_component(hub_client: HubClient, e2e_service: dict) -> Iterator[dict]:
+    comp = hub_client.create("/components", {
+        "serviceId": e2e_service["id"],
+        "key": "e2e-page-comp",
+        "name": "E2E页面契约组件",
+        "repoUrl": "https://example.com/e2e-page.git",
+        "defaultBranch": "main",
+    })
+    assert comp.get("id"), "component create returned no data.id"
+    try:
+        yield comp
+    finally:
+        try:
+            hub_client.delete(f"/components/{comp['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] component delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_online_target_id(hub_client: HubClient) -> str:
+    """首个 target 的 id；无 target 属环境前置缺失 → SKIP（POST /environments 的 FK）。"""
+    page = hub_client.get("/targets", params={"page": 1, "pageSize": 100})
+    items = page.get("items") or []
+    if not items:
+        pytest.skip("no target registered (GET /targets empty): environment segment needs one")
+    return items[0]["id"]
+
+
+@pytest.fixture(scope="module")
+def e2e_environment(
+    hub_client: HubClient, e2e_component: dict, e2e_online_target_id: str
+) -> Iterator[dict]:
+    env = hub_client.create("/environments", {
+        "componentId": e2e_component["id"],
+        "key": "e2e-page-env",
+        "name": "E2E页面契约环境",
+        "envType": "dev",
+        "targetId": e2e_online_target_id,
+        "namespace": "e2e-page",
+    })
+    assert env.get("id"), "environment create returned no data.id"
+    try:
+        yield env
+    finally:
+        try:
+            hub_client.delete(f"/environments/{env['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] environment delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
+    pipe = hub_client.create("/pipelines", {
+        "componentId": e2e_component["id"],
+        "name": f"E2E页面契约流水线{int(time.time())}",
+        "kind": "build",
+    })
+    assert pipe.get("id"), "pipeline create returned no data.id"
+    try:
+        yield pipe
+    finally:
+        try:
+            hub_client.delete(f"/pipelines/{pipe['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] pipeline delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_task(hub_client: HubClient, e2e_pipeline: dict) -> Iterator[dict[str, Any]]:
+    """stage + task 成对创建；yield {task, stage_id} 供 CRUD 契约取 stages/{id}/tasks 路径。"""
+    stage = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/stages", {
+        "name": "build-stage", "sortOrder": 1,
+    })
+    assert stage.get("id"), "stage create returned no data.id"
+    task = hub_client.create(f"/stages/{stage['id']}/tasks", {
+        "name": "echo-task", "type": "Build", "image": "busybox",
+        "command": ["echo"], "args": ["e2e-page"], "displayOrder": 1,
+    })
+    assert task.get("id"), "task create returned no data.id"
+    try:
+        yield {"task": task, "stage_id": stage["id"]}
+    finally:
+        for path in (f"/tasks/{task['id']}", f"/stages/{stage['id']}"):
+            try:
+                hub_client.delete(path)
+            except RuntimeError as exc:
+                print(f"[cleanup] {path} delete tolerated failure: {exc}")
+
+
+@pytest.fixture(scope="module")
+def e2e_run(
+    hub_client: HubClient, e2e_pipeline: dict, e2e_task: dict[str, Any]
+) -> dict[str, Any]:
+    """触发 run 并轮询到终态（真实派发 runner 执行）；run 列表契约：data 是数组取 [0].id。
+
+    轮询超时由 WaitHelper 抛 WaitTimeout（用例失败即信号），不另设双钟。
+    """
+    page = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/runs", {})
+    runs = page if isinstance(page, list) else (page or [])
+    assert runs, "trigger returned empty run list (contract: Created(runs) -> data is array)"
+    run_id = runs[0].get("id")
+    assert run_id, f"run list item missing id: {runs[0]}"
+
+    def _terminal() -> bool:
+        detail = hub_client.get(f"/runs/{run_id}")
+        return detail.get("phase") in TERMINAL_PHASES
+
+    WaitHelper(timeout=RUN_TERMINAL_TIMEOUT, interval=RUN_POLL_INTERVAL).until_true(
+        _terminal
+    )
+    final_phase = hub_client.get(f"/runs/{run_id}")["phase"]
+    tasks = hub_client.get(f"/runs/{run_id}/tasks")
+    # 契约快照（2026-12-09 实测）：data 直接是数组（非分页 {items}）——e2e-smoke
+    # 的 jqf `data.items` 假设分页形态，同样取空（探索记录差异表 #1）
+    task_items = tasks if isinstance(tasks, list) else (tasks.get("items") or [])
+    return {"id": run_id, "phase": final_phase, "task_items": task_items}
