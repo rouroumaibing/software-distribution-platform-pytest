@@ -747,6 +747,60 @@ def wire_sdp_alerts_helm_sets(plan: DeployPlan, labels: str) -> None:
         plan.helm_sets.extend(("--set", f"alerting.rules.labels.{pair}"))
 
 
+def wire_sdp_alert_delivery(
+    executor: SSHExecutor, namespace: str, webhook_url: str, timeout: float
+) -> dict[str, Any]:
+    """下发告警投递目标（AlertmanagerConfig CR，severity 单通道全路由）。
+
+    消费 config `alerting_delivery_webhook_url`（空则主流程不调用本函数）：
+    webhook URL 是环境级配置，属集群监控栈边界，不进 chart、不随版本包分发
+    （与 Gateway 级资源同边界）；CR 经 operator 消费（alertmanagerConfigSelector
+    约定见 hub 仓 scripts/alerting/alertmanager-config.example.yaml——CCE 插件
+    要求 alertmanager-instance 标签、namespaceSelector 全 ns；自装 kps 由安装
+    sets 全捡）。manifest 驱动侧生成（URL 不落盘为独立文件），apply 幂等可重复。
+    真实投递以目标系统收到为准（用例门控的是收发链路层）。
+    """
+    manifest = f"""apiVersion: monitoring.coreos.com/v1
+kind: AlertmanagerConfig
+metadata:
+  name: sdp-alert-delivery
+  namespace: {namespace}
+  labels:
+    alertmanager-instance: alertmanager
+spec:
+  route:
+    groupBy: [alertname, severity]
+    groupWait: 30s
+    groupInterval: 5m
+    repeatInterval: 12h
+    receiver: sdp-webhook
+  receivers:
+    - name: sdp-webhook
+      webhookConfigs:
+        - url: {webhook_url.strip()}
+          sendResolved: true
+"""
+    steps: list[dict[str, Any]] = []
+    write = executor.execute(
+        f"cat <<'SDP-AM-EOF' > /tmp/sdp-alert-delivery.yaml\n{manifest}SDP-AM-EOF\necho MANIFEST-WRITTEN",
+        timeout=30,
+    )
+    steps.append({"step": "write_manifest", "ok": "MANIFEST-WRITTEN" in write.stdout})
+    assert "MANIFEST-WRITTEN" in write.stdout, f"manifest write failed:\n{write.stderr}"
+
+    apply_cmd = executor.execute(
+        "kubectl apply -f /tmp/sdp-alert-delivery.yaml && rm -f /tmp/sdp-alert-delivery.yaml",
+        timeout=timeout,
+    )
+    steps.append(
+        {"step": "apply_alertmanagerconfig", "ok": apply_cmd.exit_code == 0}
+    )
+    assert apply_cmd.exit_code == 0, (
+        f"AlertmanagerConfig apply failed:\n{apply_cmd.stdout}\n{apply_cmd.stderr}"
+    )
+    return {"steps": steps, "namespace": namespace}
+
+
 def ensure_cluster_monitoring_stack(
     executor: SSHExecutor, timeout: float, chart_version: str = ""
 ) -> dict[str, Any]:
@@ -853,6 +907,8 @@ def ensure_cluster_monitoring_stack(
             f"--set prometheus-node-exporter.image.registry=m.daocloud.io/quay.io "
             f"--set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false "
             f"--set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false "
+            f"--set alertmanager.alertmanagerSpec.alertmanagerConfigSelectorNilUsesHelmValues=false "
+            f"--set alertmanager.alertmanagerSpec.alertmanagerConfigNamespaceSelector={{}} "
             f"--set grafana.enabled=false",
             timeout=MONITORING_INSTALL_TIMEOUT,
         )
@@ -3561,6 +3617,19 @@ def _run_deploy_combo(
         )
         clock.stop("monitoring_setup")
 
+    alert_delivery_evidence: dict[str, Any] | None = None
+    delivery_url = common_config.alerting_delivery_webhook_url.strip()
+    if prometheus_stack_present and delivery_url:
+        # 投递目标接线（AlertmanagerConfig CR，环境级配置不进 chart）：监控栈
+        # 在位（路径 a 既有 operator 或路径 b 自装）才 apply，operator 异步把
+        # CR 渲染进 Alertmanager 配置 secret；URL 空 = 保持收发层用例门控的
+        # 现状（null receiver），不触碰集群监控栈。
+        clock.start("alert_delivery")
+        alert_delivery_evidence = wire_sdp_alert_delivery(
+            ssh_executor, namespace, delivery_url, ssh_config.wait_command_timeout
+        )
+        clock.stop("alert_delivery")
+
     clock.start("components_commit")
     # P-9 并行化：三个组件 release 互不依赖（各自 helm install），并发提交；
     # 证据按组件归位，失败原样透出（A3 断言语义不变）。SSHExecutor 经
@@ -3681,6 +3750,7 @@ def _run_deploy_combo(
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
             "platform_gateway": gateway_evidence,
             "monitoring": monitoring_evidence,
+            "alert_delivery": alert_delivery_evidence,
             "stock": [asdict(step) for step in stock_steps],
             "gateway": gateway,
             "artifact_nfs": (

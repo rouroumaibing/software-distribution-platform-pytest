@@ -38,7 +38,7 @@
 
 ## 6. 边界与非目标
 
-- receivers 真实投递目标（webhook/邮件/IM）不在本用例：CCE 默认 null receiver 属集群配置真源（AlertmanagerConfig CR 通道），模板见 hub 仓 `scripts/alerting/`；端到端投递验证属部署后运维验证。
+- receivers 真实投递目标（webhook/邮件/IM）不在本用例：投递目标属环境级配置（AlertmanagerConfig CR 通道，模板见 hub 仓 `scripts/alerting/`；测试环境经 config `alerting_delivery_webhook_url` 由部署用例接线，生产环境经 console 落 hub 数据库——链路见 docs 仓 `shared/alerting-rules-design.md` §2.4）；真实投递以目标系统收到为准，端到端投递验证属部署后运维验证。
 - runner `sdp_runner_*` 业务指标序列断言待指标 registry 修复随版本包发车后补入。
 
 ## 变更历史

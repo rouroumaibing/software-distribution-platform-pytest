@@ -16,6 +16,7 @@ default:
     alerting_rules_enabled: true    # 集群已装 prometheus-operator（monitoring ns）→ hub 部署追加 --set alerting.rules.enabled=true，PrometheusRule sdp-alerts 随 chart 下发；无 operator 的集群置 false
     alerting_metrics_enabled: true  # hub/runner /metrics 抓取（ServiceMonitor）随 chart 下发；前提同上（SM 与 PrometheusRule 同属 monitoring.coreos.com/v1），无 operator 的集群置 false
     alerting_rule_labels: "role=operator-prometheus"  # CCE 轻量监控插件 Prometheus CR 的 ruleSelector 按此标签捡规则（实测 spec：ruleNamespaceSelector={} 全 ns + ruleSelector=matchLabels role=operator-prometheus）；其它监控栈按其 selector 约定配置
+    alerting_delivery_webhook_url: ""  # 告警投递目标（空=只测告警收发层）；填 IM 机器人/webhook URL 则部署阶段 apply AlertmanagerConfig CR 路由平台告警到该目标
     db_mode: "local"                # local=部署集群内 PG（deploy_postgresql）| remote=对接外部库（连接信息走 db_external）
     db_external:                    # db_mode=remote 时的外部数据库连接信息（RDS 语义：不与服务同址的任意 PG）
       host: "192.168.0.141"

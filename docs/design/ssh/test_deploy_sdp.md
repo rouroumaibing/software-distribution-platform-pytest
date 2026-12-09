@@ -382,6 +382,30 @@ def probe_ingress_gateway(executor, namespace, api_base_url, timeout) -> dict:
     （api_base_url 取自配置，200/401/404 均判链路存活；留空则只查 HTTPRoute）。"""
 
 
+# ---- 集群监控栈与告警下发（monitoring ns） ----
+
+def detect_prometheus_operator(executor, timeout) -> bool:
+    """集群已有 prometheus-operator 判定：CRD 与 operator deployment 双条件
+    （只查 CRD 会被旧栈残留误报——CRD 在而 deployment 不在即残留态）。"""
+
+def wire_sdp_alerts_helm_sets(plan: DeployPlan, labels: str) -> None:
+    """平台告警规则的 helm 参数（alerting.rules.* 通道）：两条集群形态路径共用，
+    同时开 hub /metrics 抓取（alerting.metrics.*，与 PrometheusRule 同一 operator 前提）。"""
+
+def ensure_cluster_monitoring_stack(executor, timeout, chart_version="") -> dict:
+    """路径二：集群无 prometheus 时自装 kube-prometheus-stack 全栈（评估+Alertmanager）。
+    驱动侧 ghcr OCI pull → scp 上节点 → server-side apply CRD → helm install 本地
+    tgz（镜像全走 m.daocloud.io 代理，admissionWebhooks 与 operator tls 双关，
+    rule/SM/AlertmanagerConfig selector 全捡）；安装前 purge 残留 CRD（旧 field
+    manager 持有会冲突），失败态 release 先卸保幂等。"""
+
+def wire_sdp_alert_delivery(executor, namespace, webhook_url, timeout) -> dict:
+    """告警投递目标接线（AlertmanagerConfig CR，severity 单通道全路由）：消费 config
+    `alerting_delivery_webhook_url`（空则不调用），manifest 驱动侧生成、节点 apply
+    幂等；CR 经 operator 消费（selector 约定见 hub 仓 scripts/alerting/
+    alertmanager-config.example.yaml），真实投递以目标系统收到为准。"""
+
+
 # ---- 存储对接场景（artifact-nfs 组合） ----
 
 def check_artifact_nfs_reachable(executor, server: str, timeout) -> tuple[bool, str]:
@@ -413,11 +437,12 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
 11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
 12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）；`db_mode=remote` 且全量部署再执行 `reset_artifact_store_identity`（清 `platform_settings.artifact_fs_identity`，clean 换盘后 hub 重新登记；增量跳过 clean 不换盘，无需复位）。
-13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
-14. 逐组件 `commit_deployment`（A3）。
-15. `wait_converged` → 逐组件 A4（release 存在）/ A5（running 镜像 == 包内 chart 声明）/ A6（Pods Ready）。
-16. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
-17. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖，含 `phases` 分段墙钟）→ 记续跑 journal。
+13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → hub 组件按 `detect_prometheus_operator` 结果分两路 wire 告警规则（路径 b 置 `monitoring_stack_install_needed`，components 前先 `ensure_cluster_monitoring_stack` 自装全栈）→ remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
+14. `alerting_delivery_webhook_url` 非空且监控栈在位 → `wire_sdp_alert_delivery`（alert_delivery 阶段，AlertmanagerConfig CR 幂等 apply；URL 空 = 不触碰集群监控栈，收发层用例门控不变）。
+15. 逐组件 `commit_deployment`（A3）。
+16. `wait_converged` → 逐组件 A4（release 存在）/ A5（running 镜像 == 包内 chart 声明）/ A6（Pods Ready）。
+17. `probe_ingress_gateway` 探针 → A-gateway 判活 evidence。
+18. evidence 落 `deploy-sdp-<combo>.json`（多次运行互不覆盖，含 `phases` 分段墙钟与 `monitoring`/`alert_delivery` 段）→ 记续跑 journal。
 
 **增量部署语义**（由既有开关 `clean_before_install` 派生，不设独立旋钮；evidence 顶层带 `incremental` 布尔）：
 
@@ -520,3 +545,4 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | 2026-12-02 | 集成 prod-deplyment 覆盖缺口三项：A-sc StorageClass 预检（变更动作前早失败）、A-images harbor 组合 job 四镜像在位核验（缺失带清单 SKIP）、A-gateway 平台入口网关探针（HTTPRoute 在位 + 入口域名判活）；runner 独立任务 ns 拉取凭据裁定不集成（目标 ns 运行期由 TaskRun 指定，默认投平台 ns 已被 ensure_pull_secret 覆盖） | 用户选定集成范围；缺口分析对照 deploy-without-harbor.sh 阶段清单 |
 | 2026-12-02 | prod-deployment 退役：新增 `ensure_platform_gateway` 平台入口网关部署动作（控制器探测/config 开关 helm 安装/Gateway 幂等 apply/envoy 资源收敛/节点 hosts 固化，config 增 gateway_class/gateway_install/gateway_helm_chart/gateway_helm_version 四键）；退役脚本职责迁至 hub 仓 `scripts/sdp-node-ops.sh`（节点运维）与 `scripts/release.sh`（聚合打包），部署链真源收敛到本用例 | 用户拍板三落点（CI→hub scripts / 用例集成 / 单脚本合并）；云环境回收中，网关部署侧断言待重建后真跑 |
 | 2026-12-09 | 平台告警规则下发集成（按集群形态分两函数）：`detect_prometheus_operator` 探测 CRD → a) 已有 operator（CCE 监控插件）走 `wire_sdp_alerts_helm_sets` 只下发规则（`alerting.rules.enabled` + `alerting.rules.labels` 通道，标签值经 config `alerting_rule_labels` 注入，CCE 实测要求 role=operator-prometheus）；b) 集群无 prometheus 走 `ensure_cluster_monitoring_stack` 在 components 前自装 kube-prometheus-stack 全栈（monitoring_setup 阶段，复刻 k8s-install install_prometheus 约定，release=kube-prometheus-stack 标签派生），config 增 `alerting_rules_enabled`/`alerting_rule_labels`/`monitoring_stack_chart_version` 三键。增量部署真跑验证路径 a（evidence.monitoring=None、无 monitoring_setup 阶段）；路径 b【未运行验证】待裸集群 | 用户裁定（分两分支保留无 prometheus 自装场景）；CCE 插件全栈模式开放后 5 条 sdp 规则实测全部 health=ok（prometheus-server 加载 sdp-workflow-sdp-alerts rulefile） |
+| 2026-12-09 | 告警投递目标接线：config 增 `alerting_delivery_webhook_url` 键（空=只测告警收发层），非空时部署主流程 `wire_sdp_alert_delivery` apply AlertmanagerConfig CR（severity 单通道全路由，environment 级配置不进 chart）；自装 kps 安装 sets 补 alertmanagerConfigSelector/namespaceSelector 全捡；evidence 增 `alert_delivery` 段。该 URL 分支【未运行验证】（当前 config 留空，待用户填真实 webhook 目标后随部署验证） | 用户裁定：测试环境地址落 sdp-pytest config.yaml，生产环境从 console 前端配置落 hub 数据库（链路设计见 docs 仓 shared/alerting-rules-design.md §2.4）；三组件同车发版延后统一发布 |
