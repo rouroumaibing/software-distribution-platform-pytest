@@ -64,22 +64,45 @@ def _crds_present(executor: SSHExecutor) -> bool:
 
 
 def _identifiers(executor: SSHExecutor) -> tuple[str, str, str]:
-    """(prometheus pod, prometheus svc, alertmanager svc) 名探测；缺组件即 skip。"""
+    """(prometheus pod, prometheus svc, alertmanager svc) 名探测；缺组件即 skip。
+
+    两种发行形态命名并存：CCE 插件（prometheus-server-0 / prometheus-server /
+    alertmanager）与 kube-prometheus-stack（prometheus-<release>-prometheus-0 /
+    kube-prometheus-stack-prometheus / kube-prometheus-stack-alertmanager）。
+    pod 按 label 选择器、svc 按 name 子串（排除 -operated headless 对端）。
+    """
     pod = executor.execute(
-        "kubectl get pods -n " + MONITORING_NS + " --no-headers "
-        "| awk '/prometheus-server/{print $1; exit}'",
+        "kubectl get pods -n " + MONITORING_NS + " "
+        "-l 'app.kubernetes.io/name in (prometheus, prometheus-operator)' "
+        "-o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}' 2>/dev/null "
+        "| awk '/prometheus/{print $1; exit}'",
         timeout=KUBECTL_TIMEOUT,
     ).stdout.strip()
+    if not pod:
+        # label 缺失的发行形态回退名字探测
+        pod = executor.execute(
+            "kubectl get pods -n " + MONITORING_NS + " --no-headers "
+            "| awk '/prometheus/{print $1; exit}'",
+            timeout=KUBECTL_TIMEOUT,
+        ).stdout.strip()
     prom_svc = executor.execute(
-        "kubectl get svc -n " + MONITORING_NS + " --no-headers "
-        "| awk '/^prometheus-server /{print $1; exit}'",
+        "kubectl get svc -n " + MONITORING_NS + " --no-headers -o name "
+        # 排除同族组件：alertmanager/operator/kube-state-metrics/node-exporter
+        # 的名字都含 prometheus 子串（kube-prometheus-stack-*），headless 对端
+        # 为 -operated；剩下的才是 Prometheus API 服务
+        "| awk '/alertmanager|operator|node-exporter|kube-state-metrics|operated/{next} "
+        "/prometheus/{sub(/^service\\//, \"\"); print; exit}'",
         timeout=KUBECTL_TIMEOUT,
     ).stdout.strip()
     am_svc = executor.execute(
-        "kubectl get svc -n " + MONITORING_NS + " --no-headers "
-        "| awk '/^alertmanager /{print $1; exit}'",
+        "kubectl get svc -n " + MONITORING_NS + " --no-headers -o name "
+        "| awk '/alertmanager/ && !/operated/{sub(/^service\\//, \"\"); print; exit}'",
         timeout=KUBECTL_TIMEOUT,
     ).stdout.strip()
+    # prom_svc 探测可能先命中 alertmanager 名（kube-prometheus-stack-alertmanager
+    # 含 prometheus 子串已被上表排除，这里防两行顺序反转的兜底）
+    if "alertmanager" in prom_svc:
+        prom_svc, am_svc = am_svc, prom_svc
     missing = [
         what
         for what, got in (("prometheus pod", pod), ("prometheus svc", prom_svc), ("alertmanager svc", am_svc))
@@ -87,13 +110,25 @@ def _identifiers(executor: SSHExecutor) -> tuple[str, str, str]:
     ]
     if missing:
         pytest.skip(f"monitoring stack incomplete on cluster: missing {missing}")
-    return pod, prom_svc, am_svc
+    # API 访问锚点 = svc ClusterIP：节点直连可达所有 ClusterIP，与发行形态无关
+    # （kube-prometheus-stack 的 prometheus 镜像是精简基底、无 curl，exec 手段
+    # 不可用——CCE 定制镜像才有）。逐个查询（jsonpath 换行分隔符过 SSH 层不可靠）。
+    prom_ip = executor.execute(
+        "kubectl get svc -n " + MONITORING_NS + f" {prom_svc} "
+        "-o jsonpath='{.spec.clusterIP}'",
+        timeout=KUBECTL_TIMEOUT,
+    ).stdout.strip()
+    am_ip = executor.execute(
+        "kubectl get svc -n " + MONITORING_NS + f" {am_svc} "
+        "-o jsonpath='{.spec.clusterIP}'",
+        timeout=KUBECTL_TIMEOUT,
+    ).stdout.strip()
+    return {"pod": pod, "prom_svc": prom_svc, "prom_ip": prom_ip, "am_svc": am_svc, "am_ip": am_ip}
 
 
-def _prom_api(executor: SSHExecutor, pod: str, path: str) -> dict:
+def _prom_api(executor: SSHExecutor, ids: dict, path: str) -> dict:
     r = executor.execute(
-        f"kubectl exec -n {MONITORING_NS} {pod} -- curl -s "
-        f"http://prometheus-server.{MONITORING_NS}:9090{path}",
+        f"curl -s -m 20 http://{ids['prom_ip']}:9090{path}",
         timeout=KUBECTL_TIMEOUT,
     )
     try:
@@ -111,22 +146,21 @@ def _rules_truth() -> tuple[str, list[str]]:
     return group, alerts
 
 
-def _am_api(executor: SSHExecutor, am_svc: str, method: str, path: str, body: str) -> str:
+def _am_api(executor: SSHExecutor, ids: dict, method: str, path: str, body: str) -> str:
     r = executor.execute(
-        f"kubectl exec -n {MONITORING_NS} prometheus-server-0 -- curl -s -X{method} "
-        f"-H 'Content-Type: application/json' -d '{body}' "
-        f"http://{am_svc}.{MONITORING_NS}:9093{path}",
+        f"curl -s -m 20 -X{method} -H 'Content-Type: application/json' -d '{body}' "
+        f"http://{ids['am_ip']}:9093{path}",
         timeout=KUBECTL_TIMEOUT,
     )
     return r.stdout.strip()
 
 
 @pytest.fixture(scope="module")
-def monitoring(deploy_ssh_executor: SSHExecutor) -> Iterator[tuple[SSHExecutor, str]]:
+def monitoring(deploy_ssh_executor: SSHExecutor) -> Iterator[tuple[SSHExecutor, dict]]:
     if not _crds_present(deploy_ssh_executor):
         pytest.skip("cluster lacks prometheus-operator CRDs (bare-cluster form)")
-    pod, _prom_svc, _am_svc = _identifiers(deploy_ssh_executor)
-    yield deploy_ssh_executor, pod
+    ids = _identifiers(deploy_ssh_executor)
+    yield deploy_ssh_executor, ids
 
 
 def test_sdp_alert_rules_present_and_healthily_evaluated_by_prometheus(monitoring) -> None:
@@ -137,7 +171,7 @@ def test_sdp_alert_rules_present_and_healthily_evaluated_by_prometheus(monitorin
     /api/v1/rules 都看不到对应规则。期望值（组名/规则名）取自本地规则真源
     scripts/alerting/sdp-alerts.yaml，非集群现状回抄。
     """
-    executor, pod = monitoring
+    executor, ids = monitoring
     r = executor.execute(
         f"kubectl get prometheusrule sdp-alerts -n {SDP_NS} -o name",
         timeout=KUBECTL_TIMEOUT,
@@ -148,16 +182,17 @@ def test_sdp_alert_rules_present_and_healthily_evaluated_by_prometheus(monitorin
 
     group, alert_names = _rules_truth()
 
+    # rulefile 挂载点目录名随发行形态而异（CCE=prometheus-server-rulefiles-0，
+    # kube-prometheus-stack=prometheus-<release>-rulefiles-0），递归查文件名。
     ls = executor.execute(
-        f"kubectl exec -n {MONITORING_NS} {pod} -- ls /etc/prometheus/rules/"
-        f"prometheus-server-rulefiles-0/",
+        f"kubectl exec -n {MONITORING_NS} {ids['pod']} -- find /etc/prometheus/rules/ -name '*sdp-alerts*'",
         timeout=KUBECTL_TIMEOUT,
     )
     assert "sdp-alerts" in ls.stdout, (
         f"rulefile for sdp-alerts not mounted into prometheus pod:\n{ls.stdout}"
     )
 
-    data = _prom_api(executor, pod, "/api/v1/rules")
+    data = _prom_api(executor, ids, "/api/v1/rules")
     groups = {g["name"]: g for g in data["data"]["groups"]}
     assert group in groups, f"rule group {group} absent from evaluation: {sorted(groups)}"
     evaluated = {r["name"]: r["health"] for r in groups[group]["rules"]}
@@ -174,7 +209,7 @@ def test_sdp_service_metrics_scraped_with_up_targets_and_hub_series(monitoring) 
     非空。runner 侧旧镜像仅暴露 controller-runtime 基础指标（sdp_runner_* 需
     指标 registry 修复随版本包发车），故 runner 只断言 up、不断言业务序列。
     """
-    executor, pod = monitoring
+    executor, ids = monitoring
     r = executor.execute(
         f"kubectl get servicemonitor hub-metrics runner-metrics -n {SDP_NS} -o name",
         timeout=KUBECTL_TIMEOUT,
@@ -183,7 +218,7 @@ def test_sdp_service_metrics_scraped_with_up_targets_and_hub_series(monitoring) 
         "servicemonitor.monitoring.coreos.com/runner-metrics" in r.stdout
     ), f"platform ServiceMonitors not deployed:\n{r.stdout}\n{r.stderr}"
 
-    up = _prom_api(executor, pod, "/api/v1/query?query=up")
+    up = _prom_api(executor, ids, "/api/v1/query?query=up")
     health = {
         s["metric"].get("job"): s["value"][1]
         for s in up["data"]["result"]
@@ -192,7 +227,9 @@ def test_sdp_service_metrics_scraped_with_up_targets_and_hub_series(monitoring) 
     assert health.get("hub") == "1", f"hub metrics target not up: {health}"
     assert health.get("runner-metrics") == "1", f"runner metrics target not up: {health}"
 
-    series = _prom_api(executor, pod, "/api/v1/query?query=sdp_hub_http_requests_total")
+    series = _prom_api(
+        executor, ids, "/api/v1/query?query=sdp_hub_http_requests_total"
+    )
     assert len(series["data"]["result"]) >= 1, (
         "hub business metric sdp_hub_http_requests_total absent from prometheus "
         "(scrape up but exposition empty)"
@@ -207,8 +244,7 @@ def test_alertmanager_ingests_then_releases_sdp_e2e_test_alert(monitoring) -> No
     receivers 配置真源见 hub 仓 scripts/alerting/（AlertmanagerConfig 通道）。
     探针告警自造自清，不依赖任何预置告警内容。
     """
-    executor, pod = monitoring
-    _, _, am_svc = _identifiers(executor)
+    executor, ids = monitoring
 
     body = json.dumps(
         [
@@ -223,12 +259,11 @@ def test_alertmanager_ingests_then_releases_sdp_e2e_test_alert(monitoring) -> No
             }
         ]
     )
-    _am_api(executor, am_svc, "POST", "/api/v2/alerts", body)
+    _am_api(executor, ids, "POST", "/api/v2/alerts", body)
 
     active = json.loads(
         executor.execute(
-            f"kubectl exec -n {MONITORING_NS} {pod} -- curl -s "
-            f"http://{am_svc}.{MONITORING_NS}:9093/api/v2/alerts",
+            f"curl -s -m 20 http://{ids['am_ip']}:9093/api/v2/alerts",
             timeout=KUBECTL_TIMEOUT,
         ).stdout
     )
@@ -242,7 +277,7 @@ def test_alertmanager_ingests_then_releases_sdp_e2e_test_alert(monitoring) -> No
     # 就是一条新告警，原探针永远 active。
     _am_api(
         executor,
-        am_svc,
+        ids,
         "POST",
         "/api/v2/alerts",
         json.dumps(
@@ -256,8 +291,7 @@ def test_alertmanager_ingests_then_releases_sdp_e2e_test_alert(monitoring) -> No
     )
     remaining = json.loads(
         executor.execute(
-            f"kubectl exec -n {MONITORING_NS} {pod} -- curl -s "
-            f"http://{am_svc}.{MONITORING_NS}:9093/api/v2/alerts",
+            f"curl -s -m 20 http://{ids['am_ip']}:9093/api/v2/alerts",
             timeout=KUBECTL_TIMEOUT,
         ).stdout
     )

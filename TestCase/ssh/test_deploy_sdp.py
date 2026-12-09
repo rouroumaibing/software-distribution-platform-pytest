@@ -11,6 +11,8 @@ import fnmatch
 import json
 import re
 import shlex
+import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -699,6 +701,16 @@ def assert_certs_present(
 
 MONITORING_STACK_NS = "monitoring"  # 集群监控栈固定 ns（集群级设施，与 chart 交付边界分离）
 MONITORING_STACK_RELEASE = "kube-prometheus-stack"  # 自装路径的 helm release 名（亦为其 ruleSelector 的 release 标签约定值）
+# chart 获取：节点直连 prometheus-community.github.io / github releases 均不可达
+# （国内网络，helm repo add 卡死实测）；ghcr.io OCI 源从部署驱动侧可达。故 chart
+# 由驱动侧 helm pull（OCI）后 scp 上节点、节点 install 本地包——与三组件 chart
+# 经版本包 scp 的部署形态一致。版本钉扎：空 = 用 DEFAULT（真跑验证过的版本）。
+MONITORING_CHART_OCI = "oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack"
+DEFAULT_MONITORING_CHART_VERSION = "62.7.0"
+# 自装安装/就绪等待的专用 SSH 命令超时：节点拉 quay.io 镜像实测 ~240KB/s，
+# pre-install admission job 单镜像拉取 2-4min，helm hook 等待 --timeout 10m，
+# SSH 命令上限同步放大（wait_resources_timeout 120s 是资源恢复轮询语义，不覆盖）。
+MONITORING_INSTALL_TIMEOUT = 900.0
 
 
 def detect_prometheus_operator(executor: SSHExecutor, timeout: float) -> bool:
@@ -740,50 +752,136 @@ def ensure_cluster_monitoring_stack(
 ) -> dict[str, Any]:
     """路径二：集群无 prometheus 时自装 kube-prometheus-stack 全栈（评估+Alertmanager）。
 
-    复刻 scripts/k8s-install/install_master.sh::install_prometheus 的 chart 与
-    约定（monitoring ns、release 名即 ruleSelector 约定标签）；不含 Grafana
-    NodePort 接线（那是 k8s-install 场景的附加项）。幂等：release 已存在走
-    helm upgrade。chart_version 空 = 用仓库 latest（可复现性靠 config 显式钉版本）。
+    chart 获取走"驱动侧 OCI pull → scp 上节点 → 节点 install 本地包"：节点直连
+    prometheus-community.github.io / github releases 实测不可达（helm repo add
+    卡死），ghcr.io 经部署驱动侧网络可拉——与三组件 chart 经版本包 scp 的部署
+    形态一致。复刻 k8s-install install_prometheus 的 chart 与约定（monitoring ns）；
+    不含 Grafana NodePort 接线（那是 k8s-install 场景的附加项）。幂等：release
+    已存在走 helm upgrade。
     """
     steps = []
-    version_arg = f" --version {shlex.quote(chart_version)}" if chart_version else ""
-    # selector 全捡（NilUsesHelmValues=false）：kube-prometheus-stack 默认给
-    # ruleSelector/serviceMonitorSelector 自动加 release=<release> 标签要求——
-    # 平台 PrometheusRule/SM 的标签通道随 hub chart 发车前不存在，全捡让规则
-    # 无需标签即被消费（chart 发车后标签通道照常注入，全捡模式下依然兼容）。
-    # Grafana 禁用：验证目标=评估+投递，看板非必需（省安装时间与资源）。
-    install = executor.execute(
-        f"helm repo add kube-prometheus-stack "
-        f"https://prometheus-community.github.io/helm-charts 2>/dev/null || true; "
-        f"helm repo update >/dev/null 2>&1 || true; "
-        f"helm upgrade --install {MONITORING_STACK_RELEASE} "
-        f"kube-prometheus-stack/{MONITORING_STACK_RELEASE} "
-        f"-n {MONITORING_STACK_NS} --create-namespace{version_arg} "
-        f"--set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false "
-        f"--set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false "
-        f"--set grafana.enabled=false",
-        timeout=timeout,
+    version = chart_version or DEFAULT_MONITORING_CHART_VERSION
+    # 残留 CRD 清理：旧监控栈卸载普遍不回收 CRD，其字段被旧 field manager 持有
+    # （实测 CCE 插件残留 CRD 让 helm 的 server-side apply 冲突退出）。走到本
+    # 函数的前提 = detect_prometheus_operator 为假（CRD 或 operator deployment
+    # 缺失）——CRD 在而 operator deployment 不在即残留态，CRD 已无活管理者，
+    # 删除安全；级联删除的 CR 对象（PrometheusRule/SM/CR 实例）随后由本函数
+    # 安装的栈与平台 chart 重新下发。
+    leftover = executor.execute(
+        "kubectl get crd prometheuses.monitoring.coreos.com "
+        ">/dev/null 2>&1 && echo CRD-LEFTOVER || echo CRD-ABSENT",
+        timeout=60,
     )
-    steps.append(install)
-    assert install.exit_code == 0, (
-        "monitoring stack install failed:\n"
-        f"{install.stdout}\n{install.stderr}"
-    )
+    if "CRD-LEFTOVER" in leftover.stdout:
+        purge = executor.execute(
+            "kubectl delete crd "
+            "alertmanagerconfigs.monitoring.coreos.com "
+            "alertmanagers.monitoring.coreos.com "
+            "podmonitors.monitoring.coreos.com probes.monitoring.coreos.com "
+            "prometheuses.monitoring.coreos.com prometheusrules.monitoring.coreos.com "
+            "servicemonitors.monitoring.coreos.com thanosrulers.monitoring.coreos.com "
+            "--ignore-not-found && echo CRD-PURGED",
+            timeout=300,
+        )
+        steps.append(purge)
+        assert "CRD-PURGED" in purge.stdout, f"leftover CRD purge failed:\n{purge.stdout}\n{purge.stderr}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pull = subprocess.run(
+            ["helm", "pull", MONITORING_CHART_OCI, "--version", version, "-d", tmp],
+            capture_output=True, text=True, check=False,
+        )
+        assert pull.returncode == 0, (
+            f"helm pull {MONITORING_CHART_OCI} --version {version} failed "
+            "(deploy-driver side network):\n{pull.stdout}\n{pull.stderr}"
+        )
+        local_tgz = Path(tmp) / f"{MONITORING_STACK_RELEASE}-{version}.tgz"
+        assert local_tgz.is_file(), f"chart tgz not found after pull: {pull.stdout}"
+        remote_tgz = f"/tmp/{MONITORING_STACK_RELEASE}-{version}.tgz"
+        executor.scp_via_jump(str(local_tgz), remote_tgz)
+        steps.append({"pull": version, "remote": remote_tgz})
+
+        # CRD 显式安装：节点 helm 为 v4——v4 不再自动安装 chart 的 crds/ 目录
+        # （实测 fresh install "成功"但 CRD 缺失，Alertmanager/ServiceMonitor CR
+        # 全部 mapping not found）。先解包 crds/ server-side apply（force-
+        # conflicts 覆盖任何残留 field manager），再走 helm upgrade --install。
+        # 两种 tgz 的 CRD 位置不同：ghcr OCI 包在 charts/crds/crds/（子 chart
+        # 形态）、github release 包在顶层 crds/——find 兜底兼容。
+        executor.execute("rm -rf /tmp/kps-crds && mkdir -p /tmp/kps-crds", timeout=30)
+        unpack = executor.execute(
+            f"tar -xzf {shlex.quote(remote_tgz)} -C /tmp/kps-crds && "
+            f"CRD_DIR=$(find /tmp/kps-crds/{MONITORING_STACK_RELEASE} -type d "
+            f"-path '*charts/crds/crds*' | head -1); "
+            f'[ -z "$CRD_DIR" ] && CRD_DIR=/tmp/kps-crds/{MONITORING_STACK_RELEASE}/crds; '
+            f'kubectl apply --server-side --force-conflicts -f "$CRD_DIR" && echo CRDS-APPLIED',
+            timeout=MONITORING_INSTALL_TIMEOUT,
+        )
+        steps.append(unpack)
+        assert "CRDS-APPLIED" in unpack.stdout, (
+            f"CRD install failed:\n{unpack.stdout}\n{unpack.stderr}"
+        )
+
+        # selector 全捡（NilUsesHelmValues=false）：kube-prometheus-stack 默认给
+        # ruleSelector/serviceMonitorSelector 自动加 release=<release> 标签要求——
+        # 平台 PrometheusRule/SM 的标签通道随 hub chart 发车前不存在，全捡让规则
+        # 无需标签即被消费（chart 发车后标签通道照常注入，全捡模式下依然兼容）。
+        # Grafana 禁用：验证目标=评估+投递，看板非必需（省安装时间与资源）。
+        # --timeout 10m：pre-install admission job 要拉 operator 镜像（节点
+        # quay.io 链路慢），默认 5min 等待实测不足。失败态（failed/pending）
+        # release 无状态可弃，先卸载保幂等重装；deployed 态不卸（真升级路径）。
+        # 镜像注册表替换：节点直连 registry.k8s.io 必堵（certgen 镜像
+        # ImagePullBackOff 实锤）、quay.io 慢（240KB/s）→ 全家桶经 m.daocloud.io
+        # 镜像代理（registry.k8s.io/quay.io 双覆盖，实测存活）；admission
+        # webhook 非验证目标直接禁用（其 certgen job 是首个卡死点）——
+        # tls.enabled 必须同关：operator 的 tls-secret volume 由 certgen secret
+        # 供给（chart 双键联动），只关 admissionWebhooks 会 MountVolume 死锁
+        # （secret 恒不存在）。
+        install = executor.execute(
+            f"helm list -n {MONITORING_STACK_NS} | grep '^kube-prometheus-stack' "
+            f"| grep -qE 'failed|pending-install' "
+            f"&& helm uninstall {MONITORING_STACK_RELEASE} -n {MONITORING_STACK_NS} >/dev/null 2>&1; "
+            f"helm upgrade --install {MONITORING_STACK_RELEASE} "
+            f"{shlex.quote(remote_tgz)} "
+            f"-n {MONITORING_STACK_NS} --create-namespace --timeout 10m "
+            f"--set prometheusOperator.admissionWebhooks.enabled=false "
+            f"--set prometheusOperator.tls.enabled=false "
+            f"--set prometheusOperator.image.registry=m.daocloud.io/quay.io "
+            f"--set prometheusOperator.prometheusConfigReloader.image.registry=m.daocloud.io/quay.io "
+            f"--set alertmanager.alertmanagerSpec.image.registry=m.daocloud.io/quay.io "
+            f"--set prometheus.prometheusSpec.image.registry=m.daocloud.io/quay.io "
+            f"--set kube-state-metrics.image.registry=m.daocloud.io/registry.k8s.io "
+            f"--set prometheus-node-exporter.image.registry=m.daocloud.io/quay.io "
+            f"--set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false "
+            f"--set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false "
+            f"--set grafana.enabled=false",
+            timeout=MONITORING_INSTALL_TIMEOUT,
+        )
+        steps.append(install)
+        assert install.exit_code == 0, (
+            "monitoring stack install failed:\n"
+            f"{install.stdout}\n{install.stderr}"
+        )
+        cleanup = executor.execute(f"rm -f {shlex.quote(remote_tgz)}", timeout=30)
+        steps.append(cleanup)
+
     # 就绪等待而非仅 CRD 存在：CRD 残留场景（旧栈卸载未回收）下 CRD 恒在，
-    # operator deployment 可用才是消费链路成立的信号。
+    # operator deployment 可用才是消费链路成立的信号。选择器用 set-based in
+    # 列表：kube-prometheus-stack 的 operator 标签带 release 前缀
+    # （app.kubernetes.io/name=kube-prometheus-stack-prometheus-operator），
+    # 与 CCE 插件等其它发行形态（无前缀）并存。
     ready = executor.execute(
         f"kubectl wait deploy -n {MONITORING_STACK_NS} "
         f"--for=condition=available --timeout=300s "
-        f"--selector='app.kubernetes.io/name=prometheus-operator' "
+        f"--selector='app.kubernetes.io/name in (prometheus-operator,kube-prometheus-stack-prometheus-operator)' "
         f"&& echo OPERATOR-READY",
-        timeout=timeout,
+        timeout=MONITORING_INSTALL_TIMEOUT,
     )
     steps.append(ready)
     assert "OPERATOR-READY" in ready.stdout, (
         "monitoring stack installed but operator deployment not available "
         "(see evidence.monitoring.steps)"
     )
-    return {"steps": steps, "installed": True}
+    return {"steps": steps, "installed": True, "chart_version": version}
 
 
 # ---------- 部署组合矩阵（2×2 = db_mode × registry_mode；用例独立 = 每例完整 clean→部署→收敛） ----------
