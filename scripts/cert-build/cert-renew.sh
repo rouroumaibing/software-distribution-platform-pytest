@@ -22,7 +22,9 @@
 set -e
 
 WORKPATH="$(cd "$(dirname "$0")" && pwd)"
-CERTPATH="${WORKPATH}/certs"
+# 产物目录可由 CERTPATH 环境变量覆盖（用例/调用方传入），默认 <脚本目录>/certs；
+# CA 复用/在位判定以 CERTPATH 下 ca.key/ca.crt 为准（与 self-signed-ca-cert.sh 同约定）
+CERTPATH="${CERTPATH:-${WORKPATH}/certs}"
 NAMESPACE="${NAMESPACE:-sdp-workflow}"
 THRESHOLD=30
 MODE=""

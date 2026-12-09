@@ -1,0 +1,52 @@
+# test_ops_scripts — 运维脚本验收（backup / cert / alerting）
+
+> 用例真源：`TestCase/ssh/test_ops_scripts.py`；脚本真源：hub 仓 `scripts/<comp>/`（随版本包发布）。
+> 缺口分析与推演：`docs/automation/capability-migration-gap-analysis.md`。
+
+## 1. 设计目的
+
+运维配套脚本（backup.sh / cert-build 四脚本 / alerting 两 yaml）2026-12-09 起真源迁 hub 仓 `scripts/`、随版本包发布，三仓副本布局（hub=发布真源、pytest=测试副本、env=执行现场）下**副本漂移成为首要失效模式**。本套用例把三类运维能力纳入 pytest 验收：副本一致性、backup 真跑、alert 规则官方校验器验证、cert 续期检查行为。
+
+## 2. 设计逻辑
+
+三仓副本对账是「守护者用例」：sha256 逐资产断言三仓一致，任何一侧单边修改立刻 FAIL 并指认漂移资产（首跑即抓到 cert-renew.sh 单边改动，验证有效）。行为用例按「判定权独立」分层——脚本退出码是对集群真实状态的裁决（cron 语义），用例断言**裁决过程完备性**（逐 secret 判定行、CA key 在位行）而非强制退出码 0；行为真源=脚本头注定义的语义（备份三段标记 / check-only 判定清单）。
+
+## 3. 用例清单
+
+| 用例 | 层 | 断言 | 前置/SKIP |
+| --- | --- | --- | --- |
+| `test_ops_script_copies_in_sync` | 本地 | 7 资产三仓 sha256 一致 | 兄弟仓不在则 SKIP |
+| `test_ops_script_bash_syntax[3]` | 本地 | bash -n 语法门 | 无 |
+| `test_backup_dry_run` | ssh | 退出码 0 + 备份开始/DRY-RUN/备份完成三段标记 | 部署节点不可达 SKIP |
+| `test_backup_secrets_real_run`(mutating) | ssh | staging+manifest+≥4 secret yaml+整包 tar.gz；跑后自清理本 stamp | 同上 |
+| `test_alerting_promtool` | ssh | promtool check rules + test rules 退出码 0 | docker 或 prom/prometheus 镜像缺失 SKIP（备货即启用） |
+| `test_cert_renew_check_only` | ssh | 4 secret 判定行齐全 + CA key 行；退出码不强制（cron 告警语义） | 同上 |
+
+## 4. 核心数据结构 / 接口
+
+- 对账清单 `RECONCILED_ASSETS`（7 项）与部署节点自持路径 `/root/sdp/ops-scripts/`；上传走 `scp_via_jump`（linux-basic-services 同型）。
+- cert-renew.sh 2026-12-09 加 `CERTPATH` 环境变量覆盖（默认 `${WORKPATH}/certs` 不变，self-signed-ca-cert.sh 同约定）。
+
+## 5. 一致性校验
+
+| 维度 | 结论 |
+| --- | --- |
+| 概念一致性 | 「真源/副本/执行现场」三角色命名统一；对账清单与 hub release 打包 scripts/ 机制对齐 |
+| 状态完备性 | SKIP 语义全部带原因（仓缺失/节点不可达/镜像未备货）；secrets 真跑自清理不累积节点盘 |
+| 接口完备性 | 上传/执行/探测全走 SSHExecutor 既有接口；无新 fixture |
+| 层次一致性 | 本地断言不碰集群；ssh 断言不碰本地仓 |
+| 可靠性 | dry-run 无副作用先行；promtool 依赖探测显式 SKIP 而非 setup error |
+| 可测试性 | 用例乱序独立（stamp 自清理 + 自持目录）；对账用例纯本地 |
+| 可调试性 | 失败信息携带完整 stdout/stderr 与漂移资产清单 |
+
+## 6. 边界与非目标
+
+- `--renew`（重 apply secret + 滚动重启）不在本期：destructive 动作，随证书真实到期窗口设计专项用例。
+- promtool 校验当前依赖部署节点备货镜像；进 CI（本地 docker）为后续项。
+- e2e 场景转用例（smoke/canary/cancel-rerun 等）独立推进，见 gap-analysis §5.1。
+
+## 变更历史
+
+| 日期 | 变更 | 依据 |
+| --- | --- | --- |
+| 2026-12-09 | 初版：三仓副本对账 + backup dry-run/secrets 真跑 + promtool 官方校验 + cert check-only | 运维配套资产迁移裁定（真源 hub 仓随版本包发）；云环境可用，dry-run/secrets/check-only 实跑验证 |
