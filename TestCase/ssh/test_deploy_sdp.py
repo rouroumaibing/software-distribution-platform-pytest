@@ -695,6 +695,74 @@ def assert_certs_present(
     return evidence
 
 
+# ---------- 集群监控栈（告警评估链路）：按集群形态分两路 ----------
+
+MONITORING_STACK_NS = "monitoring"  # 集群监控栈固定 ns（集群级设施，与 chart 交付边界分离）
+MONITORING_STACK_RELEASE = "kube-prometheus-stack"  # 自装路径的 helm release 名（亦为其 ruleSelector 的 release 标签约定值）
+
+
+def detect_prometheus_operator(executor: SSHExecutor, timeout: float) -> bool:
+    """集群是否已有 prometheus-operator（monitoring.coreos.com CRD 在位）。"""
+    probe = executor.execute(
+        "kubectl get crd prometheuses.monitoring.coreos.com >/dev/null 2>&1 "
+        "&& echo OPERATOR-OK",
+        timeout=timeout,
+    )
+    return "OPERATOR-OK" in probe.stdout
+
+
+def wire_sdp_alerts_helm_sets(plan: DeployPlan, labels: str) -> None:
+    """下发 sdp 告警规则的 helm 参数（alerting.rules.* 通道）。
+
+    两条集群形态路径共用：PrometheusRule 随 hub chart 渲染，标签经
+    alerting.rules.labels 通道注入，值须匹配消费方 operator 的 ruleSelector
+    （CCE 监控插件要求 role=operator-prometheus；kube-prometheus-stack 默认
+    release=<release 名>）。
+    """
+    plan.helm_sets.extend(("--set", "alerting.rules.enabled=true"))
+    for pair in labels.split():
+        plan.helm_sets.extend(("--set", f"alerting.rules.labels.{pair}"))
+
+
+def ensure_cluster_monitoring_stack(
+    executor: SSHExecutor, timeout: float, chart_version: str = ""
+) -> dict[str, Any]:
+    """路径二：集群无 prometheus 时自装 kube-prometheus-stack 全栈（评估+Alertmanager）。
+
+    复刻 scripts/k8s-install/install_master.sh::install_prometheus 的 chart 与
+    约定（monitoring ns、release 名即 ruleSelector 约定标签）；不含 Grafana
+    NodePort 接线（那是 k8s-install 场景的附加项）。幂等：release 已存在走
+    helm upgrade。chart_version 空 = 用仓库 latest（可复现性靠 config 显式钉版本）。
+    """
+    steps = []
+    version_arg = f" --version {shlex.quote(chart_version)}" if chart_version else ""
+    install = executor.execute(
+        f"helm repo add kube-prometheus-stack "
+        f"https://prometheus-community.github.io/helm-charts 2>/dev/null || true; "
+        f"helm repo update >/dev/null 2>&1 || true; "
+        f"helm upgrade --install {MONITORING_STACK_RELEASE} "
+        f"kube-prometheus-stack/{MONITORING_STACK_RELEASE} "
+        f"-n {MONITORING_STACK_NS} --create-namespace{version_arg}",
+        timeout=timeout,
+    )
+    steps.append(install)
+    assert install.exit_code == 0, (
+        "monitoring stack install failed:\n"
+        f"{install.stdout}\n{install.stderr}"
+    )
+    verify = executor.execute(
+        "kubectl get crd prometheuses.monitoring.coreos.com >/dev/null 2>&1 "
+        "&& echo OPERATOR-OK",
+        timeout=timeout,
+    )
+    steps.append(verify)
+    assert "OPERATOR-OK" in verify.stdout, (
+        "monitoring stack installed but operator CRD still missing "
+        "(see evidence.monitoring.steps)"
+    )
+    return {"steps": steps, "installed": True}
+
+
 # ---------- 部署组合矩阵（2×2 = db_mode × registry_mode；用例独立 = 每例完整 clean→部署→收敛） ----------
 # combo token 既是 active_combos 配置键也是 parametrize id（单一真源；ASCII 保证 -k 过滤、
 # 终端与报告兼容）。维度语义：local=随平台部署的自建实例、remote=外部托管实例。
@@ -3267,6 +3335,7 @@ def _run_deploy_combo(
     clock.start("package_verify")
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
+    monitoring_stack_install_needed = False  # 路径二标记：hub plan 判定集群无 operator，需在 components 前自装监控栈（循环外持有，防迭代重置）
     for component in COMPONENTS:
         pkg = prereqs.packages[component]
         selected[component] = pkg.path
@@ -3291,20 +3360,23 @@ def _run_deploy_combo(
                 ("--set", f"keycloak.adminPassword={api_config.password}")
             )
         if component == "hub" and common_config.alerting_rules_enabled:
-            # 平台告警规则随 hub 下发（PrometheusRule sdp-alerts → sdp-workflow ns）。
-            # 开关语义：目标集群已装 prometheus-operator（monitoring.coreos.com/v1
-            # CRD 存在），enabled=true 而 CRD 缺失时 helm 部署直接失败——故经配置
-            # 键驱动而非写死（chart 默认 false 的可移植性理由保持成立）。
-            plan.helm_sets.extend(
-                ("--set", "alerting.rules.enabled=true")
-            )
-            # 消费方 operator 的 ruleSelector 按标签捡 PrometheusRule（本环境 CCE
-            # 轻量监控插件要求 role=operator-prometheus），标签约定随集群监控栈
-            # 而异 → 经配置键注入 chart 的 alerting.rules.labels 通道
-            for pair in common_config.alerting_rule_labels.split():
-                plan.helm_sets.extend(
-                    ("--set", f"alerting.rules.labels.{pair}")
+            # 平台告警规则下发按集群形态分两路（两个函数，共用 wire 参数组装）：
+            # a) 已有 prometheus-operator（CCE 监控插件/既有栈）→ 只 wire 规则；
+            # b) 集群无 prometheus → components 前自装 kube-prometheus-stack 全栈
+            #    （monitoring_setup 阶段），标签改按其 release 约定注入。
+            if detect_prometheus_operator(ssh_executor, ssh_config.timeout):
+                wire_sdp_alerts_helm_sets(plan, common_config.alerting_rule_labels)
+            else:
+                wire_sdp_alerts_helm_sets(
+                    plan,
+                    f"release={MONITORING_STACK_RELEASE}"
+                    + (
+                        f" {common_config.alerting_rule_labels}"
+                        if common_config.alerting_rule_labels
+                        else ""
+                    ),
                 )
+                monitoring_stack_install_needed = True
         if db_mode == "remote":
             # 外部 DB：连接信息经 chart 的 postgres.*/keycloak.database.* 注入
             # （bitnami externalDatabase 同构语义；自建走 chart 默认的集群内地址）
@@ -3344,6 +3416,19 @@ def _run_deploy_combo(
             )
         plans.append(plan)
     clock.stop("package_verify")
+
+    monitoring_evidence: dict[str, Any] | None = None
+    if monitoring_stack_install_needed:
+        # 路径二：集群无 prometheus-operator——先自装 kube-prometheus-stack
+        # （CRD + 评估 + Alertmanager），否则 hub chart 渲染 PrometheusRule 时
+        # helm 直接失败（CRD 缺失）。必须在 components 之前完成。
+        clock.start("monitoring_setup")
+        monitoring_evidence = ensure_cluster_monitoring_stack(
+            ssh_executor,
+            ssh_config.wait_resources_timeout,
+            common_config.monitoring_stack_chart_version,
+        )
+        clock.stop("monitoring_setup")
 
     clock.start("components_commit")
     # P-9 并行化：三个组件 release 互不依赖（各自 helm install），并发提交；
@@ -3464,6 +3549,7 @@ def _run_deploy_combo(
             "harbor": harbor_evidence,
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
             "platform_gateway": gateway_evidence,
+            "monitoring": monitoring_evidence,
             "stock": [asdict(step) for step in stock_steps],
             "gateway": gateway,
             "artifact_nfs": (
