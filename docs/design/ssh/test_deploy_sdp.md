@@ -119,7 +119,7 @@ stateDiagram-v2
 
 ### 2.6 存储对接场景（artifact-nfs 组合）
 
-hub 制品 PVC 挂**外部 NFS 静态 PV**（形态 A，设计真源=docs 仓 `shared/features/object-storage-switch.md` §6：客户已有 RWX 存储 → 制品 PVC 直接挂载，零新组件）。与 db×registry 维度正交：具名用例 `test_deploy_sdp_database_local_registry_remote_artifact_nfs`（token 带 `_artifact-nfs` 后缀），内部复用 `_run_deploy_combo(artifact_nfs=True)`。
+hub 制品 PVC 挂**外部 NFS 静态 PV**（形态 A，设计真源=docs 仓 `shared/features/object-storage-switch.md` §6：客户已有 RWX 存储 → 制品 PVC 直接挂载，零新组件）。与 db×registry 维度正交：具名用例 `test_deploy_sdp_database_local_registry_remote_artifact_nfs` 与 `test_deploy_sdp_database_local_registry_local_artifact_nfs`（环境部署默认组合：全自建形态，token 带 `_artifact-nfs` 后缀），内部复用 `_run_deploy_combo(artifact_nfs=True)`。
 
 ```mermaid
 sequenceDiagram
@@ -130,19 +130,20 @@ sequenceDiagram
 
     T->>C: server/path/storage/pv_name
     T->>N: A-nfs 前置：部署节点 → 2049 TCP 探测（部署节点与集群同 VPC，节点侧可达是集群侧挂载必要前提）
+    T->>N: ensure_nfs_utils（mount.nfs 预检 + 自举安装）+ 真实 mount 预检（PV 同款 mountOptions）
     T->>K: clean_sdp（删 PVC）
-    T->>K: apply_artifact_nfs_pv（先删同名旧 PV 再 apply 全新 Available 态，vers=4.1 只走 2049）
-    T->>K: helm --set artifact.storageClassName= / accessModes={ReadWriteMany} / pvcEnabled=true（同键覆盖环境级 extras）
+    T->>K: helm --set artifact.source=nfs / artifact.nfs.{server,path,storage,pvName} / pvcEnabled=true（同键覆盖环境级 extras，仅 hub 计划）
+    T->>K: chart 渲染预置静态 PV/PVC（volumeName 绑定、RWX、Retain + helm.sh/resource-policy: keep）
     T->>K: wait_converged（挂载失败 → hub 副本起不来，A6 兜底）
     T->>K: get_artifacts_pvc：Bound + volumeName==pv_name + 含 ReadWriteMany（A-nfs）
 ```
 
 设计约束与取舍：
 
-1. **PV 由用例内嵌模板渲染 apply（SSOT 不下沉）**：server/path/storage/pv_name 全部来自 `common.artifact_nfs` 配置，仓内不存第二份 manifest——与 Gateway 本体同一约定（manifest/values 类可变输入由用例渲染上传）。
-2. **reclaimPolicy=Retain + apply 前主动删同名 PV**：NFS 没有 deleter 插件，Delete 会在 PVC 删除时把 PV 打成 Failed（`no deletable volume plugin matched`），同名 re-apply 因 spec 未变不清状态、PVC 永久 Pending。改用 Retain，并在 apply 前 force delete 同名旧 PV（清 Released/Failed 状态与旧 claimRef），每次重跑得到全新 Available PV。制品数据真身在 NFS 服务端目录（basic-services 安装器 `data_path` 下的 `path` 子目录），PV 对象删除不触及数据。
+1. **PV 由 chart 渲染（形态 A 产品化，2026-12-07）**：hub chart `templates/artifacts-pvc.yaml` 按 `artifact.source=nfs` 交付预置静态 PV/PVC——server/path/pvName 与 config 对齐，volumeName 绑定、不做动态供给、不按副本建卷，多副本共享同一 PVC；PV 带 `helm.sh/resource-policy: keep` 与 `reclaimPolicy=Retain`，删 release 不连带删 PV、制品数据真身（NFS 服务端目录）不受影响。
+2. **用例只做预检与断言**：2049 连通探测、`ensure_nfs_utils`（mount.nfs 预检 + 自举安装，缺失 fail 不 SKIP）、部署节点真实 mount 预检（PV 同款 mountOptions `vers=4.1`）——挂载能力问题在安装前确定性早失败，省掉整轮半程部署。
 3. **挂载面只走 2049**：mountOptions `vers=4.1`，不依赖 rpcbind/mountd 端口面；NFS 导出面为任意主机可挂载。
-4. **helm 三键同键覆盖**：追加在环境级 `helm_extra_sets`（云上默认 `pvcEnabled=false` 关制品面）之后，仅 hub 计划注入——storageClassName 置空脱离动态供给、RWX 满足多副本 filesystem 的 chart 护栏、开 PVC 挂载。
+4. **helm 五键同键覆盖**：`artifact.source=nfs` + `artifact.nfs.*` 四键 + `artifact.pvcEnabled=true` 追加在环境级 `helm_extra_sets`（云上默认 `pvcEnabled=false` 关制品面）之后，仅 hub 计划注入——RWX 静态 PV 满足多副本 filesystem 的 chart 护栏、开 PVC 挂载。
 5. **绑定锚定**：A-nfs 断言 PVC `volumeName == pv_name`——证明绑的是 NFS 那块盘而非任意可用卷；配合 A6（挂载失败副本起不来）构成"供给正确 × 消费可用"双面闭环。
 
 ## 3. 核心数据结构
@@ -412,11 +413,9 @@ def check_artifact_nfs_reachable(executor, server: str, timeout) -> tuple[bool, 
     """只读探测：部署节点 → NFS 服务端 2049 TCP 可达（节点与集群同 VPC，
     节点侧可达是集群侧挂载必要前提；不通为确定性错误，早失败）。"""
 
-def apply_artifact_nfs_pv(executor, nfs: ArtifactNfsConfig, timeout) -> SSHResult:
-    """重建制品静态 PV（server/path/storage/pv_name 由 config 渲染，SSOT 不下沉）：
-    先 force delete 同名旧 PV 再 apply 全新对象（NFS 无 deleter 插件，Delete 策略
-    会把 PV 打成 Failed），reclaimPolicy=Retain；制品数据真身在 NFS 服务端目录，
-    PV 对象删除不受影响；mountOptions vers=4.1 只走 2049。"""
+def check_artifact_nfs_real_mount(executor, server: str, path: str, timeout) -> None:
+    """部署节点真实 mount 预检（PV 同款 mountOptions vers=4.1，只走 2049）：
+    目录不存在 / 权限不通在此确定性早失败，省掉整轮半程部署。"""
 
 def get_artifacts_pvc(executor, namespace, timeout) -> dict:
     """读制品 PVC 绑定态（kubectl get pvc -o json，按 *-artifacts 后缀唯一匹配）：
@@ -509,6 +508,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | 日期 | 变更内容 | 原因 |
 | --- | --- | --- |
+| 2026-12-10 | 新增具名用例 `test_deploy_sdp_database_local_registry_local_artifact_nfs`（自建 PG × 自建 harbor × NFS 制品盘，环境部署默认组合）；§2.6 时序图与设计约束对齐形态 A 产品化现状（PV 由 chart 渲染、用例只做预检、helm 五键同键覆盖），修正残留的 `apply_artifact_nfs_pv` 旧版叙述 | 用户拍板环境部署默认组合=全自建形态（云中立：registry_local 免外部仓库依赖、artifact-nfs 免云厂商 CSI）；漂移修正遵循"修一类缺陷顺手扫掉文档同型写法"（2026-12-07 形态 A 产品化时正文未同步） |
 | 2026-12-09 | 组件 helm upgrade 加 `--force-conflicts`：节点 helm v4.3 默认 server-side apply，升级 E2E 等带外 kubectl set/patch（container-1 image、package-versions CM）在 live 对象残留字段所有权，helm 改同字段即 SSA conflict（UPGRADE FAILED 实测） | 部署是期望态权威，所有权冲突应由部署强制收敛；节点 kubectl 过老不支持 `apply --server-side`，无法带外抢所有权，helm 原生旗标是唯一收敛口 |
 | 2026-12-09 | 增量模式保留 stock：备货段移出 `not incremental` 门控恒执行（ensure_* pull 探针幂等，在位秒回） | 增量部署新包同样需要第三方镜像备货——跳过 stock 省不了时间（探针秒级）却断新代码增量部署的路；组件镜像由 commit 阶段 push 不受影响 |
 | 2026-12-09 | 撤销独立 `deploy_mode` 旋钮：增量语义改由既有 `clean_before_install` 派生（false=增量：跳过 clean/stock、certs/gateway/PG 改 A-inc 在位断言），evidence 顶层 `deploy_mode` 改 `incremental` 布尔 | 用户裁定：不引入新默认/新词汇——「是否保留旧部署面」本就是 clean_before_install 的意图分界，配置不携带环境已知状态的第二份拷贝 |

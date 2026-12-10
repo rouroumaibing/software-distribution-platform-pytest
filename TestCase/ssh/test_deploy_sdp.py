@@ -3784,7 +3784,8 @@ def _run_deploy_combo(
 
 # ---------------------------------------------------------------------------
 
-# 2×2 组合矩阵的四个具名用例 + 存储对接场景（artifact-nfs 后缀）；-k 按函数名
+# 2×2 组合矩阵的四个具名用例 + 存储对接场景（artifact-nfs 后缀两个变体，
+# database_local_registry_local_artifact_nfs=环境部署默认组合）；-k 按函数名
 # 过滤，函数名即 combo token（database-local_registry-remote 等）。
 
 
@@ -3875,6 +3876,27 @@ def test_deploy_sdp_database_local_registry_remote_artifact_nfs(
     （存储对接场景，设计=object-storage-switch.md §6 形态 A）。"""
     _run_deploy_combo(
         request, "local", "remote", ssh_executor, ssh_config, node_config, common_config,
+        api_config, version_registry, wait_timing, evidence_writer,
+        artifact_nfs=True,
+    )
+
+
+def test_deploy_sdp_database_local_registry_local_artifact_nfs(
+    request: pytest.FixtureRequest,
+    ssh_executor: SSHExecutor,
+    ssh_config: Any,
+
+    node_config: Any,    common_config: Any,
+    api_config: Any,
+    version_registry: VersionRegistry,
+    wait_timing: Any,
+    evidence_writer: Any,
+) -> None:
+    """自建 PG × 自建 harbor × NFS 制品盘：全自建形态（环境部署默认组合）——
+    集群内 PG + 集群内 harbor + 外部 NFS 静态 PV 承接 hub RWX 制品 PVC
+    （存储对接场景，设计=object-storage-switch.md §6 形态 A）。"""
+    _run_deploy_combo(
+        request, "local", "local", ssh_executor, ssh_config, node_config, common_config,
         api_config, version_registry, wait_timing, evidence_writer,
         artifact_nfs=True,
     )
