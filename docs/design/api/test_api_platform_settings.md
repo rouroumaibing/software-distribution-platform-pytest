@@ -15,7 +15,7 @@
 
 | 用例 | 操作 | 断言 | 期望值来源 |
 |---|---|---|---|
-| `test_change_window_get_put_roundtrip_restores` | GET → PUT 原值 → GET | PUT 200；GET 与原值逐字段相等；payload 含 `enabled` | hub `LoadChangeWindow`/`SaveChangeWindow`（幂等回写） |
+| `test_change_window_get_put_roundtrip_restores` | GET → 归一化（零值 `start/end=''` 按 UI 同语义补默认 `09:00/18:00`）→ PUT → GET | PUT 200；GET 与归一化值逐字段相等；finally 回写归一化值 | hub `LoadChangeWindow`/`SaveChangeWindow`。**历史行裁定**：云上存储行曾是零值形状（`start/end=''`，2026-12-10 实测），API 校验拒绝空 HH:MM 是正确设计（UI 加载时归一化、从不发空串）——roundtrip 对不可写的原值断言 200 属过度断言，已改为归一化探针 + probe 恢复（probe 与零值行行为等价：`enabled=false` 时窗口字段无运行时效果） |
 | `test_change_window_put_validates_shape` | PUT `start=25:99` | 400；存储值未被改动 | hub `parseHHMM` 严格两位校验（`window.go`） |
 | `test_approval_timeout_get_within_documented_bounds` | GET | `timeoutSeconds` 为 int 且 ∈ [60, 2592000] | hub `MinAgentOpApprovalTimeout`/`MaxAgentOpApprovalTimeout` |
 | `test_approval_timeout_put_roundtrip_restores` | PUT 7200 → GET | PUT 200；GET 回读 7200；finally 恢复原值 | hub `SaveAgentOpApprovalTimeout` 边界内直存 |
@@ -23,7 +23,7 @@
 
 ## 4. 环境纪律（共享环境写恢复）
 
-每条用例**读-改-恢复**：变更前 GET 存原值，`finally` 中无条件 PUT 回原值——任何用例失败或中断都不遗留脏设置；套件乱序执行互不影响。审批超时保存后 ≤1 sweep tick 生效（无需重启），恢复同样即时。
+每条用例**读-改-恢复**：变更前 GET 存原值，`finally` 中无条件写回——变更窗用例写回的是**归一化后的有效形状**（历史零值行经 API 不可再写入，见 §3 表内裁定），行为等价；审批超时用例写回原值。任何用例失败或中断都不遗留脏设置；套件乱序执行互不影响。审批超时保存后 ≤1 sweep tick 生效（无需重启），恢复同样即时。
 
 ## 5. 断言强度
 
