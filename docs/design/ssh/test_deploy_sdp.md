@@ -308,8 +308,9 @@ def ensure_registry_image(executor, runtime, image_ref, registry_base, stock, ti
     """单镜像在位保证：pull 探针兼存在性证明，缺失时按 sdp-node-ops.sh stock 语义备货。"""
 
 def ensure_bundle_images(executor, runtime, hub_package, registry_base, timeout) -> list[SSHResult]:
-    """包内非组件镜像 tar 全量备货：name/tag 从文件名解析（与 build.sh/chart
-    同源），pull 探针命中跳过，缺失 load→tag→push（load 输出解析实际引用）。"""
+    """包内非组件镜像 tar 全量备货：repo/tag 从文件名解析（支持嵌套 repo 路径
+    images/sdp/busybox-1.36.tar → repo sdp/busybox，与 build.sh/chart/运行时
+    引用同源），pull 探针命中跳过，缺失 load→tag→push（load 输出解析实际引用）。"""
 
 def stock_registry_images(executor, runtime, images, registry_base, timeout) -> list[SSHResult]:
     """第三方镜像批量备货（pull/load → tag → push），ensure_registry_image 的底层。"""
@@ -433,7 +434,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 7. 平台入口网关 `ensure_platform_gateway`（GatewayClass 探测 + 缺失时 scripts/gateway 三脚本安装（ELB ID 文件=节点固定路径 /root/elb-id.txt）+ Gateway apply + envoy 资源收敛 + ELB 绑定 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言。
 8. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
 9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
-10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/*.tar` 全量备货，tag 从文件名解析与 build.sh/chart 同源）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
+10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/**.tar` 全量备货，repo/tag 从文件名解析与 build.sh/chart/agentops 运行时引用同源；含嵌套 repo 路径）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
 11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
 12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）；`db_mode=remote` 且全量部署再执行 `reset_artifact_store_identity`（清 `platform_settings.artifact_fs_identity`，clean 换盘后 hub 重新登记；增量跳过 clean 不换盘，无需复位）。
 13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → hub 组件按 `detect_prometheus_operator` 结果分两路 wire 告警规则（路径 b 置 `monitoring_stack_install_needed`，components 前先 `ensure_cluster_monitoring_stack` 自装全栈）→ remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
@@ -547,3 +548,4 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | 2026-12-09 | 平台告警规则下发集成（按集群形态分两函数）：`detect_prometheus_operator` 探测 CRD → a) 已有 operator（CCE 监控插件）走 `wire_sdp_alerts_helm_sets` 只下发规则（`alerting.rules.enabled` + `alerting.rules.labels` 通道，标签值经 config `alerting_rule_labels` 注入，CCE 实测要求 role=operator-prometheus）；b) 集群无 prometheus 走 `ensure_cluster_monitoring_stack` 在 components 前自装 kube-prometheus-stack 全栈（monitoring_setup 阶段，复刻 k8s-install install_prometheus 约定，release=kube-prometheus-stack 标签派生），config 增 `alerting_rules_enabled`/`alerting_rule_labels`/`monitoring_stack_chart_version` 三键。增量部署真跑验证路径 a（evidence.monitoring=None、无 monitoring_setup 阶段）；路径 b【未运行验证】待裸集群 | 用户裁定（分两分支保留无 prometheus 自装场景）；CCE 插件全栈模式开放后 5 条 sdp 规则实测全部 health=ok（prometheus-server 加载 sdp-workflow-sdp-alerts rulefile） |
 | 2026-12-09 | 告警投递目标接线：config 增 `alerting_delivery_webhook_url` 键（空=只测告警收发层），非空时部署主流程 `wire_sdp_alert_delivery` apply AlertmanagerConfig CR（severity 单通道全路由，environment 级配置不进 chart）；自装 kps 安装 sets 补 alertmanagerConfigSelector/namespaceSelector 全捡；evidence 增 `alert_delivery` 段。该 URL 分支【未运行验证】（当前 config 留空，待用户填真实 webhook 目标后随部署验证） | 用户裁定：测试环境地址落 sdp-pytest config.yaml，生产环境从 console 前端配置落 hub 数据库（链路设计见 docs 仓 shared/alerting-rules-design.md §2.4）；三组件同车发版延后统一发布 |
 | 2026-12-09 | 投递目标语义收敛：hub 通知中枢落地（第二档）——`alerting_delivery_webhook_url` 可填 hub 公网投递端点 `POST /api/v1/alerts/webhook`（免 JWT + 可选共享 token）形成平台内闭环，站内铃铛 + 订阅外发承接；本用例代码零改动，仅语义注记 | 用户拍板第二档（hub 中枢，N+M 模式）；URL 分支【未运行验证】状态不变 |
+| 2026-12-10 | `ensure_bundle_images` 支持嵌套 repo 路径（`images/sdp/<name>-<tag>.tar` → repo `sdp/name`）：hub build.sh 新增 agentops 运行时镜像随包备货（exec busybox 必备 fail-closed + k8s.io ns 缓存兜底；自升级 kubectl 尽力备货），此前 agentops 默认镜像不在任何备货链，exec op ImagePullBackOff（claim 轨 E2E 实测） | agentops 执行体镜像与 keycloak 同属「不在本组件 Dockerfile 构建链上的运行时依赖」，须进包内备货闭环；文件名=目标引用 repo/tag 同源消双源漂移 |

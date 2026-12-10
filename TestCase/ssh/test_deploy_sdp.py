@@ -3022,14 +3022,15 @@ def ensure_bundle_images(
 ) -> list[SSHResult]:
     """把 hub 发布包内附带的非组件镜像 tar 全量备货到目标 registry。
 
-    包内 ``images/<name>-<tag>.tar``（组件自身 tar 由 commit_deployment 消费）由
-    build.sh 打包，文件名与包内 chart 引用同源——name/tag 从文件名解析，用例侧
-    不复刻 tag 命名约定（消双源漂移；chart 升级换 tag 无须同步用例）。registry
-    已有同名镜像时 pull 探针直接命中；缺失时 load→tag→push，部署不依赖上游镜像
-    源可达。load 输出解析实际引用（build.sh 按上游完整引用 save）。
+    包内 ``images/<repo-path>/<name>-<tag>.tar``（组件自身 tar 由 commit_deployment
+    消费）由 build.sh 打包，文件名与包内 chart / 运行时引用同源——repo/tag 从文件
+    名解析（支持嵌套 repo 路径如 ``images/sdp/busybox-1.36.tar`` → repo
+    ``sdp/busybox``），用例侧不复刻命名约定（消双源漂移；chart 升级换 tag 无须同
+    步用例）。registry 已有同名镜像时 pull 探针直接命中；缺失时 load→tag→push，
+    部署不依赖上游镜像源可达。load 输出解析实际引用（build.sh 按上游完整引用 save）。
     """
     listing = executor.execute(
-        f"tar -tzf {shlex.quote(hub_package)} | grep -E '^images/[^/]+[.]tar$'",
+        f"tar -tzf {shlex.quote(hub_package)} | grep -E '^images/.+[.]tar$'",
         timeout=timeout,
     )
     if not listing.ok:
