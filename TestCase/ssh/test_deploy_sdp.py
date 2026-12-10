@@ -1145,6 +1145,30 @@ def get_artifacts_pvc(
     }
 
 
+def resolve_runner_image_tag(
+    executor: SSHExecutor, runner_pkg: Any, timeout: float
+) -> str:
+    """Resolve the runner image tag (SemVer.stamp) from inside the runner
+    delivery package (the chart copy build.sh renders at pack time).
+
+    The version-matrix runner key is a deployment fact: both ends of the
+    upgrade reconciliation (op.Detail and the new runner's agent_version)
+    must equal the image tag. The chart default renders the bare SemVer from
+    versions.yaml, but bare SemVer and immutable image tags are different
+    version namespaces — injecting the bare value would leave ReconcileUpgrade
+    mismatching forever and the patched image unpullable. Empty on resolution
+    failure (deployment proceeds with the chart default; the gated real-upgrade
+    test then SKIPs instead of failing the whole deployment).
+    """
+    r = executor.execute(
+        f"tar -tzf {shlex.quote(runner_pkg.path)} | grep -oE "
+        f"'images/software-distribution-platform-runner-[^/ ]+\\.tar' | head -1",
+        timeout=timeout,
+    )
+    m = re.search(r"images/software-distribution-platform-runner-(.+)\.tar", r.stdout)
+    return m.group(1) if m else ""
+
+
 def db_helm_sets(db: Any) -> list[str]:
     """helm --set tokens injecting the external DB into hub and keycloak.
 
@@ -3548,6 +3572,20 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"keycloak.adminPassword={api_config.password}")
             )
+        if component == "hub" and "runner" in prereqs.packages:
+            # 版本矩阵 runner key = runner 实际镜像 tag（部署事实注入）：升级对账
+            # 两端（op.Detail=PACKAGE_VERSION_RUNNER ← 本键 / agent_version=镜像
+            # tag ← ldflags）必须同为 imageTag——chart 默认的裸 SemVer 与不可变
+            # tag 是两个版本命名空间（docs install-upgrade-executor-design §2/§6
+            # 缺口裁定，2026-12-10）。解析失败不阻塞部署（CM 落 chart 默认，
+            # 真实升级用例按门控 SKIP）。
+            runner_tag = resolve_runner_image_tag(
+                ssh_executor, prereqs.packages["runner"], ssh_config.timeout
+            )
+            if runner_tag:
+                plan.helm_sets.extend(
+                    ("--set", f"packageVersions.runner={runner_tag}")
+                )
         if component == "hub" and common_config.alerting_rules_enabled:
             # 平台告警规则下发按集群形态分两路（两个函数，共用 wire 参数组装）：
             # a) 已有 prometheus-operator（CCE 监控插件/既有栈）→ 只 wire 规则；
@@ -3583,6 +3621,11 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"rollout.imagePullSecret={PULL_SECRET_NAME}")
             )
+            if common_config.runner_self_upgrade_enabled:
+                # 自升级开关（chart runner.selfUpgrade.enabled，默认 off）：开启时
+                # chart 注入 patch 自身 Deployment 的 RBAC + 升级 env 组，不再注入
+                # SDP_UPGRADE_DISABLED——真实升级对账用例（api 层 Tier B）的部署前提
+                plan.helm_sets.extend(("--set", "selfUpgrade.enabled=true"))
             # rollout 流量面 <workload>-sdp 的 targetPort：controller 生成的
             # canary/stable 容器不声明 ports，缺省推断取不到 → 兜底 8080；测试
             # 镜像（nginx-canary/example）监听 80，不显式覆盖则健康探测与流量

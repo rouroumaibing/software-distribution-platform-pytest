@@ -73,6 +73,7 @@ class CommonConfig(BaseModel):
     clean_before_install: bool = True  # 部署前清理旧部署面（release+secret+PVC 全清不保留数据；postgres/Gateway 等周边服务不动）；false=增量部署（跳过 clean，certs/gateway/PG 改在位断言；stock 恒执行幂等备货，前提=同环境全量成功跑过一次）
     db_mode: str = "local"  # local=部署集群内 PG（chart 默认 value 对接，探针地址代码派生）| remote=对接外部库（连接信息走 db_external）
     registry_mode: str = "remote"  # remote=外部 OCI 仓库（registry_addr/project）| local=部署集群内 harbor
+    runner_self_upgrade_enabled: bool = False  # runner 自升级开关（chart runner.selfUpgrade.enabled）：true 时 runner 部署追加 --set selfUpgrade.enabled=true（patch 自身 Deployment 的 RBAC 与升级 env 随 chart 注入，SDP_UPGRADE_DISABLED 不再注入）；真实升级对账前提见 install-upgrade-executor-design §6
     db_external: DbConfig = DbConfig()  # db_mode=remote 时的连接信息（经 helm --set 注入 hub/keycloak）
     registry_harbor: RegistryHarborConfig = RegistryHarborConfig()  # registry_mode=local 时的仓库与部署输入
     artifact_nfs: ArtifactNfsConfig = ArtifactNfsConfig()  # artifact-nfs 组合：外部 NFS → 静态 PV → RWX 制品 PVC

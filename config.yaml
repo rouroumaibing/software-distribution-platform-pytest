@@ -26,6 +26,7 @@ default:
       dbname: "CMDB"                # 【真源=外部库本身】库名大写 CMDB（用户确认）；真跑 DB 探针实际验证
       sslmode: "disable"
     registry_mode: "remote"         # remote=外部 OCI 仓库（registry_addr/registry_project，节点须先 login）| local=部署集群内 harbor（registry_harbor）
+    runner_self_upgrade_enabled: true  # runner 自升级（chart runner.selfUpgrade.enabled）：runner 部署追加 --set selfUpgrade.enabled=true；升级对账两端（op.Detail=CM runner key / agent_version=镜像 tag）同为 imageTag 由部署链 packageVersions.runner 注入保证（2026-12-10 真跑升级轮开启）
     registry_harbor:                # registry_mode=local 时的仓库与部署输入
       addr: "harbor.sdpworkflow.com"
       project: "sdp"
