@@ -1,6 +1,6 @@
 # 判卷基线受保护路径清单（UI-V05 / §4.10 ① / RT-18）
 # 这些文件的变更须人审；agent 不得自行修改以让差异合法消失。
-evidence/baseline/**
+tmp/evidence/baseline/**
 common/criteria.py
 docs/VISUAL-BASELINE.md
 .baseline-protected

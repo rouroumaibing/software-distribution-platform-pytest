@@ -8,8 +8,10 @@ __pycache__/
 *.egg-info/
 .hypothesis/
 .baseline-protected
-.cache/
-evidence/*
+tmp/*
+!tmp/evidence/
+tmp/evidence/*
+!tmp/evidence/baseline/
 
 # 密钥真值不入库（config.yaml 只保留 ${VAR:-} 引用，入库）；.env.example 模板入库
 .env

@@ -3,9 +3,9 @@
 
 用法（pytest 仓根目录）：
     python3 scripts/performance/baseline.py --pipeline-id <uuid> --targets <uuid,uuid,...> \
-        [--runs 5] [--output evidence/performance]
+        [--runs 5] [--output tmp/evidence/performance]
 
-产出：evidence/performance/baseline-<env>-<时间戳>.json
+产出：tmp/evidence/performance/baseline-<env>-<时间戳>.json
   - M-1 触发→运行启动延迟：trigger 响应 → run.tasks 首个 startTime 的毫秒差（P50/P95）
   - M-2 感知延迟代理：trigger → progress SSE 首个事件到达的毫秒差
   - M-4 扇出：同批 N target 并发触发的各 run 启动延迟分布 + 全批启动完成时间
@@ -214,7 +214,7 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=5, help="触发轮数（默认 5）")
     parser.add_argument("--wait-timeout", type=float, default=120.0)
     parser.add_argument("--interval", type=float, default=1.0)
-    parser.add_argument("--output", default="evidence/performance")
+    parser.add_argument("--output", default="tmp/evidence/performance")
     args = parser.parse_args()
 
     config = load_config(PROJECT_ROOT)["default"]

@@ -50,7 +50,7 @@ default:
     normal_password: "${SDP_NORMAL_PASS:-}"
     namespace: "sdp-workflow"
     pg_pod: ""                      # 留空则自动发现 PG pod
-    evidence_dir: "evidence"
+    evidence_dir: "tmp/evidence"
   ssh:                              # SDP 部署节点登录凭据（api 域名与 PG 直查锚定它）
     public_host: "121.36.3.160"     # 公网地址（优先）
     public_port: 30033

@@ -1,6 +1,6 @@
 # PERFORMANCE — 基线度量工具（PERFORMANCE-100X §5，M-1~M-5）
 
-> 产出统一落 `evidence/performance/`，文件名带环境与时间戳，供验收对账。
+> 产出统一落 `tmp/evidence/performance/`，文件名带环境与时间戳，供验收对账。
 
 ## M-1 / M-2 / M-4 — HTTP 域（baseline.py）
 
@@ -40,7 +40,7 @@ pod，逐 job 输出各分段并汇总 P50/P95：
 
 ```bash
 # since 取触发时刻（略早 5s），先触发 run 再采集
-python3 scripts/performance/m5_collect.py <since_iso8601> evidence/performance/m5-<stamp>.json
+python3 scripts/performance/m5_collect.py <since_iso8601> tmp/evidence/performance/m5-<stamp>.json
 # 采样口径：K8s 时间戳秒级量化，亚秒差值显示为 0/1000ms；镜像拉取段近似
 # podCreated→running（无 node 级 crictl 时）
 ```

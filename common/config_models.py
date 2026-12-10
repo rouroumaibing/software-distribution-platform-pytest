@@ -92,7 +92,7 @@ class ApiConfig(BaseModel):
     normal_password: str = ""
     namespace: str = "sdp-workflow"
     pg_pod: str = ""
-    evidence_dir: str = "evidence"
+    evidence_dir: str = "tmp/evidence"
 
 
 class SshConfig(BaseModel):

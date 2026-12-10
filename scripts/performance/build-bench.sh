@@ -3,17 +3,18 @@
 # 用法: build-bench.sh <hub|runner|console> <repo-root> [version]
 #   冷跑：显式清空 SDP 共享缓存目录后构建；热跑：缓存就位直接构建。
 #   分段时间经各仓 build.sh 的 stdout 行 + 整体 SECONDS 采样；产物
-#   evidence/performance/build-bench-<comp>-<stamp>.json
+#   tmp/evidence/performance/build-bench-<comp>-<stamp>.json（pytest 仓内）
 set -euo pipefail
 
 comp="${1:?usage: build-bench.sh <hub|runner|console> <repo-root> [version]}"
 repo="${2:?usage: build-bench.sh <hub|runner|console> <repo-root> [version]}"
 version="${3:-}"
 build_script="${repo}/build/${comp}/build.sh"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [ -x "${build_script}" ] || { echo "ERROR: ${build_script} 不可执行" >&2; exit 1; }
 
-outdir="${repo}/evidence/performance"
+outdir="${script_dir}/../../tmp/evidence/performance"
 mkdir -p "${outdir}"
 stamp=$(date +%Y%m%dT%H%M%SZ)
 result="${outdir}/build-bench-${comp}-${stamp}.json"

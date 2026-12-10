@@ -225,14 +225,14 @@ S3_PORT = "9000"
 S3_BUCKET = "sdp-backup-test"
 # aws cli 官方分发包（驱动侧下载缓存后 scp 上节点；外部依赖=公网可达 awscli.amazonaws.com）
 AWSCLI_ZIP_URL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
-AWSCLI_ZIP_LOCAL = PYTEST_ROOT / ".cache" / "awscliv2.zip"
+AWSCLI_ZIP_LOCAL = PYTEST_ROOT / "tmp" / "cache" / "awscliv2.zip"
 # SeaweedFS 单二进制（S3 兼容对端；MinIO 开源版已归档停发，选型见脚本头注）
 SEAWEEDFS_VERSION = "4.57"
 SEAWEEDFS_URL = (
     f"https://github.com/seaweedfs/seaweedfs/releases/download/"
     f"{SEAWEEDFS_VERSION}/linux_amd64.tar.gz"
 )
-SEAWEEDFS_TGZ_LOCAL = PYTEST_ROOT / ".cache" / f"seaweedfs-{SEAWEEDFS_VERSION}-linux_amd64.tar.gz"
+SEAWEEDFS_TGZ_LOCAL = PYTEST_ROOT / "tmp" / "cache" / f"seaweedfs-{SEAWEEDFS_VERSION}-linux_amd64.tar.gz"
 
 
 def _ensure_self_ssh_trust(executor: SSHExecutor) -> dict[str, str]:

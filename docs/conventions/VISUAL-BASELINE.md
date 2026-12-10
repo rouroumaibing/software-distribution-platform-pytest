@@ -11,8 +11,8 @@
 
 ## 目录与留存边界
 
-- `evidence/baseline/`：**基线入库**，受 `protected_paths` 保护；`evidence/.gitignore` 已开 `!baseline/` 例外。
-- `evidence/<UTC>/`：**运行时证据不入库**（截图/日志/响应），长期留存走 CI artifact 并绑 commit sha。
+- `tmp/evidence/baseline/`：**基线入库**，受 `protected_paths` 保护；根 `.gitignore` 已开 `!tmp/evidence/baseline/` 例外。
+- `tmp/evidence/<UTC>/`：**运行时证据不入库**（截图/日志/响应），长期留存走 CI artifact 并绑 commit sha。
 - 会话凭据（cookie/token）：采集端不落盘或脱敏；本项目中 cookie 只注入浏览器上下文，manifest 写 `redacted`。
 
 ## 首版基线：人确认，不由 AI 转正
