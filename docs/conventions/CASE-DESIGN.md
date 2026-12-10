@@ -86,4 +86,11 @@ gitignored 的 `.env`；字段映射与注释即权威说明）。`default.ssh` 
   其他环境发布进展），api/node 段与 PG 直查仍锚定部署节点；env 未登记时
   直接报错（列出可用名），缺省、显式 `default` 与 `TESTKIT_ENV` 空值均读 `default`
 
+运行目录纪律：pytest/部署命令必须从本仓库根发起（先 `cd` 到仓库根）。`config.yaml`
+的 `${VAR:-}` 占位符从 `os.environ` 解析，真值依赖 `.env` 注入；testkit 的
+`load_env_file` 默认参数是 cwd 相对的 `.env`，且文件不存在时静默返回空、不报错。
+脱离仓库根运行时占位符可能被替换为空串（如 `auth.adminClientSecret` 为空 → hub
+缺 `KEYCLOAK_ADMIN_CLIENT_SECRET` → `/api/v1/auth/*` 路由整组不挂、登录 404），
+且全程无任何报错提示。
+
 前置不满足时相关 fixture 明确 SKIP，不产生假绿。
