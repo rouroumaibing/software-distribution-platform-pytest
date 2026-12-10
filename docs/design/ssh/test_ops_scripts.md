@@ -52,3 +52,4 @@
 | --- | --- | --- |
 | 2026-12-09 | 初版：三仓副本对账 + backup dry-run/secrets 真跑 + promtool 官方校验 + cert check-only | 运维配套资产迁移裁定（真源 hub 仓随版本包发）；云环境可用，dry-run/secrets/check-only 实跑验证 |
 | 2026-12-09 | promtool 用例本地化（原节点侧 docker 探测在 CCE 节点永久休眠）：双后端本地校验 + 用例改名 + install-promtool.sh | 钢人论证推翻节点侧方案（单运行时探测在异构环境对称休眠；静态文件校验与现场无关）；用户装 CCE 云原生监控插件（prometheus-operator 就位、PrometheusRule 未下发）后层 2 触发条件保持「存在实际生效的 PrometheusRule」 |
+| 2026-12-10 | backup 远程形态真跑补齐：`--remote ssh`（对端=节点自连回环，免密自举+测后回收，manifest sha256 逐字节比对）+ `--remote s3`（对端=节点本地 SeaweedFS 短生命周期 S3 网关，真源=本仓 `scripts/backup/s3-endpoint-ephemeral.sh`，aws cli 自举，桶对象断言后回收）；副本对账 env 可选化（env 在=三仓、缺=hub↔pytest 恒对账，env 仓退役不哑掉） | 用户裁定（backup 远程形态补测 + env 仓完全移除不影响）；S3 对端选型说明：MinIO 开源版已归档停发（dl.min.io 410、镜像代理 403），改用 SeaweedFS 单二进制；backup.sh 头注 `--s3-endpoint` 参数未实现、endpoint 实走 `S3_ENDPOINT` 环境变量（文档/实现差异，以实际行为为准）；【未运行验证】项：无（ssh/s3 两形态均云上真跑 PASSED） |

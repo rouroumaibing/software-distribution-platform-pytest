@@ -92,10 +92,10 @@ CLEANUP_SECRETS = (
     "hub-keycloak-tls",
     "sdp-ca",
 )
-PROTECTED_PVC_NAMES = ("postgres-data",)  # env 仓 postgres.yaml manifest 的 PG 数据卷（周边服务不动）
+PROTECTED_PVC_NAMES = ("postgres-data",)  # 内嵌 PG manifest 的数据卷（周边服务不动）
 PROTECTED_PVC_PREFIXES = ("data-postgres",)  # helm postgresql chart 的 StatefulSet VCT 数据卷（周边服务不动）
 
-# ---------- 内嵌部署模板（真源：env 仓；用例经 SSH 自包含执行，运行期不回读 env 仓） ----------
+# ---------- 内嵌部署模板（真源=本用例内嵌常量；经 SSH 自包含执行，运行期无外部文件依赖） ----------
 # manifest 模板内嵌于下方常量（占位符由 deploy_postgresql 渲染），本用例为部署 manifest 真源。
 # PGDATA 指向挂载点子目录：CCE csi-disk 在挂载点根自动建 lost+found，
 # 直接把 PGDATA 设为挂载根会让 initdb 因目录非空而拒绝启动。
@@ -181,7 +181,7 @@ spec:
       targetPort: 5432
 """
 
-# 真源 = env 仓 harbor/values.yaml（bitnamicharts/harbor 27.0.3）；云上差异点走占位符。
+# 真源 = 本用例内嵌 values 模板（bitnamicharts/harbor 27.0.3）；云上差异点走占位符。
 # 口令策略与真源一致：不写死 adminPassword，chart 随机生成存 Secret，部署后从
 # harbor-core-envvars 取回（deploy_harbor 内完成，凭据不落配置）。
 HARBOR_VALUES_TEMPLATE = """\
@@ -242,7 +242,7 @@ global:
 __BOOTSTRAP_PULL_SECRET_LINES__
 """
 
-# 真源 = env 仓 harbor/harbor-gateway.yaml（自包含：独立 GatewayClass/EnvoyProxy/Gateway/HTTPRoute，
+# 真源 = 本用例内嵌 HARBOR_GATEWAY_TEMPLATE（自包含：独立 GatewayClass/EnvoyProxy/Gateway/HTTPRoute，
 # 不引用 sdp 网关基础设施）；云上差异点 = envoy 数据面镜像（本地 localhost:5000 bootstrap，
 # 云上直接拉 quay——节点 quay 直连已实测可达）。
 HARBOR_GATEWAY_TEMPLATE = """\
@@ -355,7 +355,7 @@ HARBOR_ENVOY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.36.3"
 GATEWAY_CLASS = "envoy-gateway"  # CCE 插件与本地 kind 自建同名 class
 GATEWAY_ELB_ID_FILE = "/root/elb-id.txt"  # 安装分支绑 ELB：echo <elb-id> > /root/elb-id.txt
 
-# 节点侧 harbor 镜像拉取可达性（云上多节点）。真源 = env 仓
+# 节点侧 harbor 镜像拉取可达性（云上多节点）。真源 = 本用例内嵌 DaemonSet 模板
 # 用例内嵌自包含执行（本节即 harbor-ca-trust DaemonSet 真源，运行期无外部文件依赖）。
 # 客户端侧 endpoint 覆盖，不碰 config.toml、不落 CA、不重启 containerd：
 #   ① /etc/hosts 写域名→网关 IP（节点宿主机 DNS 无该记录，NXDOMAIN）；
@@ -2857,7 +2857,7 @@ def ensure_certs(
     ns = shlex.quote(namespace)
     dn = shlex.quote(domainname)
     # 任一缺失即全量重签四组件（脚本对缺失 ca.key/ca.crt 会重建 CA，只补缺
-    # 会留下「新 CA × 旧组件证书」混合体；CERT_COMPONENTS 与 env 仓 cert-create.sh 同源）
+    # 会留下「新 CA × 旧组件证书」混合体；CERT_COMPONENTS 与 hub 仓 scripts/cert-build/cert-create.sh 同源）
     for component in CERT_COMPONENTS:
         result = executor.execute(
             f"CERTPATH={CERT_DIR} bash {shlex.quote(CERT_SCRIPTS_REMOTE_DIR)}"
@@ -2981,7 +2981,7 @@ def check_prerequisites(
 # keycloak tag 不在此固化：备货经 ensure_bundle_images 从包内 tar 文件名解析
 # （与 build.sh/chart 同源），上游兜底引用见 sdp-node-ops.sh stock
 PG_IMAGE_TAG = "16-alpine"  # PG manifest 模板与 sdp-node-ops.sh stock 同源版本
-PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（单一真源 = env 仓 public-images/postgres_16-alpine.tar，上传到节点此路径）
+PG_IMAGE_TAR = "/root/sdp/postgres_16-alpine.tar"  # 节点侧兜底 tar（节点本地执行现场，不入库；ensure_registry_image 按 pull 探针 miss 时 load→tag→push 到当前环境 registry——2026-12-10 registry-local 全量部署已备进 Harbor，探针命中；fresh 节点首次部署时 tar 仍是离线备货唯一来源）
 HARBOR_READY_POLL_TIMEOUT = 600.0  # harbor pods ready 最长 600s
 
 

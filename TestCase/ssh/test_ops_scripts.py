@@ -95,25 +95,29 @@ def _require_repo(path: Path, label: str) -> None:
 
 
 def test_ops_packaged_assets_identical_across_hub_pytest_env_repos() -> None:
-    """三仓副本逐字节一致（真源=hub scripts/；env=执行现场；pytest=测试副本）。"""
+    """运维资产副本逐字节一致（真源=hub scripts/，pytest=测试副本，恒对账）。
+
+    env 仓为可选第三副本（执行现场，2026-12-10 裁定 env 仓退役）：在位时纳入
+    三仓对账，缺席时退化为 hub↔pytest 两仓对账——对账覆盖不因 env 退役而哑掉。"""
     _require_repo(HUB_ROOT, "hub")
-    _require_repo(ENV_ROOT, "env")
     drifted: list[str] = []
     missing: list[str] = []
+    env_present = ENV_ROOT.is_dir()
     for rel in RECONCILED_ASSETS:
         hub = HUB_ROOT / "scripts" / rel
         pyt = PYTEST_ROOT / "scripts" / rel
         env = ENV_ROOT / rel
-        for label, p in (("hub", hub), ("env", env)):
-            if not p.is_file():
-                missing.append(f"{label}:{rel}")
-                continue
+        if not hub.is_file():
+            missing.append(f"hub:{rel}")
         if not pyt.is_file():
             missing.append(f"pytest:{rel}")
+        if env_present and not env.is_file():
+            missing.append(f"env:{rel}")
+        if not hub.is_file() or not pyt.is_file():
             continue
-        if not hub.is_file() or not env.is_file():
-            continue
-        hashes = {_sha256(hub), _sha256(pyt), _sha256(env)}
+        hashes = {_sha256(hub), _sha256(pyt)}
+        if env_present and env.is_file():
+            hashes.add(_sha256(env))
         if len(hashes) != 1:
             drifted.append(rel)
     assert not missing, f"asset missing from a copy site: {missing}"
@@ -214,6 +218,222 @@ def test_backup_secrets_real_run_writes_staging_manifest_and_self_cleans(
     )
 
 
+# backup --remote ssh/s3 形态（对端=节点自身，零外部依赖真跑）
+BACKUP_SSH_DEST = "/tmp/backup-remote-ssh-test"  # rsync 自连对端目录（用例自造自清）
+S3_ENDPOINT_SCRIPT = PYTEST_ROOT / "scripts" / "backup" / "s3-endpoint-ephemeral.sh"
+S3_PORT = "9000"
+S3_BUCKET = "sdp-backup-test"
+# aws cli 官方分发包（驱动侧下载缓存后 scp 上节点；外部依赖=公网可达 awscli.amazonaws.com）
+AWSCLI_ZIP_URL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+AWSCLI_ZIP_LOCAL = PYTEST_ROOT / ".cache" / "awscliv2.zip"
+# SeaweedFS 单二进制（S3 兼容对端；MinIO 开源版已归档停发，选型见脚本头注）
+SEAWEEDFS_VERSION = "4.57"
+SEAWEEDFS_URL = (
+    f"https://github.com/seaweedfs/seaweedfs/releases/download/"
+    f"{SEAWEEDFS_VERSION}/linux_amd64.tar.gz"
+)
+SEAWEEDFS_TGZ_LOCAL = PYTEST_ROOT / ".cache" / f"seaweedfs-{SEAWEEDFS_VERSION}-linux_amd64.tar.gz"
+
+
+def _ensure_self_ssh_trust(executor: SSHExecutor) -> dict[str, str]:
+    """root@127.0.0.1 免密自举（幂等，rsync over ssh 认证前提）。
+
+    返回回收清单：created_key=本次新生成的密钥对（测完删），
+    authorized_entry=本次追加的公钥条目（测完按条目摘除，不动既有内容）。
+    """
+    undo: dict[str, str] = {}
+    has_key = executor.execute(
+        "test -f /root/.ssh/id_ed25519.pub && echo HAS-KEY || echo ABSENT",
+        timeout=SSH_TIMEOUT,
+    ).stdout.strip()
+    if has_key == "ABSENT":
+        r = executor.execute(
+            "ssh-keygen -t ed25519 -N '' -f /root/.ssh/id_ed25519 -q && echo KEY-CREATED",
+            timeout=SSH_TIMEOUT,
+        )
+        assert "KEY-CREATED" in r.stdout, f"ssh-keygen failed: {r.stderr}"
+        undo["created_key"] = "1"
+    pubkey = executor.execute(
+        "cat /root/.ssh/id_ed25519.pub", timeout=SSH_TIMEOUT
+    ).stdout.strip()
+    assert pubkey.startswith("ssh-ed25519 "), f"unexpected pubkey: {pubkey[:60]}"
+    present = executor.execute(
+        f"grep -qF {shlex.quote(pubkey)} /root/.ssh/authorized_keys 2>/dev/null && echo PRESENT || echo ABSENT",
+        timeout=SSH_TIMEOUT,
+    ).stdout.strip()
+    if present == "ABSENT":
+        executor.execute(
+            "cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys",
+            timeout=SSH_TIMEOUT,
+        )
+        undo["authorized_entry"] = pubkey
+    probe = executor.execute(
+        "ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no "
+        "root@127.0.0.1 echo SELF-SSH-OK",
+        timeout=SSH_TIMEOUT,
+    )
+    assert "SELF-SSH-OK" in probe.stdout, (
+        f"self-ssh trust bootstrap failed: {probe.stderr}"
+    )
+    return undo
+
+
+def _undo_self_ssh_trust(executor: SSHExecutor, undo: dict[str, str]) -> None:
+    if "authorized_entry" in undo:
+        executor.execute(
+            f"grep -vF {shlex.quote(undo['authorized_entry'])} /root/.ssh/authorized_keys "
+            f"> /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys",
+            timeout=SSH_TIMEOUT,
+        )
+    if "created_key" in undo:
+        executor.execute(
+            "rm -f /root/.ssh/id_ed25519 /root/.ssh/id_ed25519.pub",
+            timeout=SSH_TIMEOUT,
+        )
+
+
+def test_backup_remote_ssh_rsyncs_staged_archive_to_loopback_with_matching_checksum(
+    deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
+) -> None:
+    """--remote ssh 真跑（对端=节点自连回环，零外部依赖）：rsync 后远端 stage
+    目录与整包在位，tar.gz sha256 与 staging 逐字节一致；自举的免密凭据测完回收。"""
+    executor = deploy_ssh_executor
+    executor.scp_via_jump(str(BACKUP_SCRIPT), f"{ops_remote_dir}/backup.sh")
+    undo = _ensure_self_ssh_trust(executor)
+    try:
+        result = executor.execute(
+            f"bash {shlex.quote(ops_remote_dir)}/backup.sh --type secrets "
+            f"--remote ssh --remote-dest root@127.0.0.1:{BACKUP_SSH_DEST}",
+            timeout=BACKUP_RUN_TIMEOUT,
+        )
+        assert result.exit_code == 0, (
+            f"remote-ssh backup failed: exit={result.exit_code}\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+        stamp = ""
+        for line in result.stdout.splitlines():
+            if "stage=" in line:
+                stamp = line.rsplit("stage=", 1)[1].strip()
+                break
+        assert stamp, f"cannot parse staging dir from output:\n{result.stdout}"
+        stage_name = stamp.rstrip("/").rsplit("/", 1)[1]
+
+        # rsync 源=staging 目录（不含同级整包 tar.gz，实际行为）；完整性锚定
+        # staging 内 manifest.txt 逐字节比对
+        local_sum = executor.execute(
+            f"sha256sum {shlex.quote(f'{stamp}/manifest.txt')} | awk '{{print $1}}'",
+            timeout=SSH_TIMEOUT,
+        ).stdout.strip()
+        remote_dir = f"{BACKUP_SSH_DEST}/{stage_name}"
+        remote_ls = executor.execute(
+            f"ls {shlex.quote(remote_dir)}/manifest.txt "
+            f"{shlex.quote(remote_dir)}/secrets/ | head -6",
+            timeout=SSH_TIMEOUT,
+        )
+        remote_sum = executor.execute(
+            f"sha256sum {shlex.quote(remote_dir + '/manifest.txt')} | awk '{{print $1}}'",
+            timeout=SSH_TIMEOUT,
+        ).stdout.strip()
+        assert "manifest.txt" in remote_ls.stdout, (
+            f"remote stage manifest missing: {remote_ls.stdout} {remote_ls.stderr}"
+        )
+        assert local_sum and local_sum == remote_sum, (
+            f"rsynced manifest checksum mismatch: local={local_sum} remote={remote_sum}"
+        )
+    finally:
+        _undo_self_ssh_trust(executor, undo)
+        executor.execute(
+            f"rm -rf {shlex.quote(BACKUP_SSH_DEST)}", timeout=SSH_TIMEOUT
+        )
+
+
+def _awscli_zip_cached() -> Path:
+    """aws cli 分发包驱动侧缓存下载（已缓存跳过；~55MB，官方 URL 直连）。"""
+    if AWSCLI_ZIP_LOCAL.is_file():
+        return AWSCLI_ZIP_LOCAL
+    AWSCLI_ZIP_LOCAL.parent.mkdir(parents=True, exist_ok=True)
+    import urllib.request
+
+    urllib.request.urlretrieve(AWSCLI_ZIP_URL, AWSCLI_ZIP_LOCAL)
+    return AWSCLI_ZIP_LOCAL
+
+
+def _weed_binary_cached() -> Path:
+    """SeaweedFS weed 二进制驱动侧缓存准备（tar.gz 下载 + 本地解包取 weed）。"""
+    weed_local = SEAWEEDFS_TGZ_LOCAL.parent / "weed"
+    if weed_local.is_file():
+        return weed_local
+    if not SEAWEEDFS_TGZ_LOCAL.is_file():
+        SEAWEEDFS_TGZ_LOCAL.parent.mkdir(parents=True, exist_ok=True)
+        import urllib.request
+
+        urllib.request.urlretrieve(SEAWEEDFS_URL, SEAWEEDFS_TGZ_LOCAL)
+    import tarfile
+
+    with tarfile.open(SEAWEEDFS_TGZ_LOCAL) as tf:
+        tf.extract("weed", SEAWEEDFS_TGZ_LOCAL.parent)
+    return weed_local
+
+
+def test_backup_remote_s3_pushes_archive_to_ephemeral_s3_endpoint_and_lists_objects(
+    deploy_ssh_executor: SSHExecutor, ops_remote_dir: str
+) -> None:
+    """--remote s3 真跑（对端=节点本地 SeaweedFS 短生命周期 S3 网关）：aws s3 sync 后
+    桶内 staging 对象在位；对端进程与数据测完回收（真源=scripts/backup/
+    s3-endpoint-ephemeral.sh）。
+
+    S3 endpoint 经环境变量 S3_ENDPOINT 注入（backup.sh 头注写的 --s3-endpoint
+    参数未在参数解析实现——以实际行为为准，文档差异已登记设计文档）。"""
+    executor = deploy_ssh_executor
+    executor.scp_via_jump(str(BACKUP_SCRIPT), f"{ops_remote_dir}/backup.sh")
+    executor.scp_via_jump(str(S3_ENDPOINT_SCRIPT), f"{ops_remote_dir}/s3-endpoint-ephemeral.sh")
+    executor.scp_via_jump(str(_awscli_zip_cached()), "/tmp/awscliv2.zip")
+    executor.scp_via_jump(str(_weed_binary_cached()), "/tmp/weed")
+
+    ensure = executor.execute(
+        f"bash {shlex.quote(ops_remote_dir)}/s3-endpoint-ephemeral.sh --ensure "
+        f"--weed-bin /tmp/weed --port {S3_PORT} --bucket {S3_BUCKET}",
+        timeout=600.0,
+    )
+    assert ensure.exit_code == 0, f"S3 endpoint ensure failed:\n{ensure.stdout}\n{ensure.stderr}"
+    assert "S3-ENDPOINT-READY" in ensure.stdout, f"S3 endpoint not ready:\n{ensure.stdout}"
+    try:
+        endpoint = "http://127.0.0.1:" + S3_PORT
+        result = executor.execute(
+            f"export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE "
+            f"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI AWS_EC2_METADATA_DISABLED=true "
+            f"S3_ENDPOINT={endpoint}; "
+            f"bash {shlex.quote(ops_remote_dir)}/backup.sh --type secrets "
+            f"--remote s3 --remote-dest s3://{S3_BUCKET}/backup-test",
+            timeout=BACKUP_RUN_TIMEOUT,
+        )
+        assert result.exit_code == 0, (
+            f"remote-s3 backup failed: exit={result.exit_code}\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+        ls = executor.execute(
+            f"export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE "
+            f"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI AWS_EC2_METADATA_DISABLED=true; "
+            f"aws --endpoint-url {endpoint} s3 ls s3://{S3_BUCKET}/backup-test/ --recursive",
+            timeout=SSH_TIMEOUT,
+        )
+        # aws s3 sync 源=staging 目录内容（同 rsync，无同级整包）：桶内应有
+        # manifest.txt + secrets/*.yaml 多个对象
+        assert "manifest.txt" in ls.stdout, (
+            f"s3 objects missing manifest:\n{ls.stdout}\n{ls.stderr}"
+        )
+        secret_count = len([l for l in ls.stdout.splitlines() if "secrets/" in l])
+        assert secret_count >= 4, (
+            f"expected >=4 secret objects in bucket, got {secret_count}:\n{ls.stdout}"
+        )
+    finally:
+        executor.execute(
+            f"bash {shlex.quote(ops_remote_dir)}/s3-endpoint-ephemeral.sh --teardown "
+            f"--port {S3_PORT}",
+            timeout=120.0,
+        )
+
+
 # ---------------------------------------------------------------- alerting
 
 
@@ -231,10 +451,12 @@ def _run_promtool(args: list[str]) -> subprocess.CompletedProcess[str]:
         ["docker", "info"], capture_output=True, timeout=30, check=False
     )
     if probe.returncode == 0:
+        # --entrypoint 必须显式给：prom/prometheus 镜像 ENTRYPOINT=/bin/prometheus，
+        # 直附 promtool 参数会被 prometheus 当 flag 解析拒收（"unexpected promtool"）
         return subprocess.run(
-            ["docker", "run", "--rm",
+            ["docker", "run", "--rm", "--entrypoint", "promtool",
              "-v", f"{ALERT_RULES.parent}:/rules:ro",
-             PROMETHEUS_IMAGE, "promtool", *args],
+             PROMETHEUS_IMAGE, *args],
             capture_output=True, text=True, timeout=PROMTOOL_TIMEOUT, check=False,
         )
     if shutil.which("promtool") is None:

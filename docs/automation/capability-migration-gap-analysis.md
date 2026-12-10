@@ -90,3 +90,4 @@
 | 日期 | 变更 | 依据 |
 | --- | --- | --- |
 | 2026-12-09 | 初版：真源消解 + 缺口表 G1–G9 + 三层推演 | automation-task-execution Phase 0.5 |
+| 2026-12-10 | 迁移收口：五类能力全部落地——test/ 四页面级 E2E 转译 pytest（api/ssh 层）、e2e-coordination 转译 `TestCase/ssh/test_sdp_coordination.py`（五项 HA 冒烟，4 passed + 1 门控 skip 云上真跑）、backup 远程 ssh/s3 形态真跑补齐（s3 对端=SeaweedFS 短生命周期网关，MinIO 开源版已归档停发）、cert/alerting 真源=hub 仓已落地（此前裁定）。env 仓退役条件达成：全仓代码/文档层 env 引用清零（RECONCILED_ASSETS 对账 env 可选化；sdp-node-ops.sh/public-images 注释去 env 化；docs 仓四处现状表述同步）。PG 兜底 tar 为节点本地离线备货源（registry-local 全量部署已将 postgres:16-alpine 备进 Harbor、pull 探针命中，无外部凭证依赖；先前「待 SWR 凭据恢复再迁移」表述为误判——SWR 只是 remote 模式历史默认值，local 模式备货靶子是集群内 Harbor） | 用户裁定「env 仓完全移除不影响」 |

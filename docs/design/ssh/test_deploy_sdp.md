@@ -14,7 +14,7 @@
 
 - `config.yaml` 的 `version_registry` 段登记三组件包路径（远端 glob），顶层键即目标版本身份；本文档中的 `<version>` 是版本身份占位符，后续版本变化只改配置与包路径，不改本文档结构。
 - `node_pool.yaml` 的 `environments.<name>.ssh` 登记目标跳板机，`default.ssh` 恒为 SDP 部署节点（api 域名与 PG 直查锚定它）；`--testkit-env=<name>` 由 conftest 深合并只覆盖 ssh 段。
-- env 仓 `run.sh` 固化部署链语义（解压 → load/tag/push → `helm upgrade --install`）；本用例与它无调用关系，以 Python 函数经 SSH 执行同构的原子命令（见 §2.5）。
+- 部署链语义（解压 → load/tag/push → `helm upgrade --install`）以本用例为真源（原 env 仓 run.sh 固化的语义已由本用例 Python 函数经 SSH 执行同构原子命令承接，见 §2.5；env 仓已退役）。
 - 运行期开关：`clean_before_install`（安装前清理）、`helm_extra_sets`（环境级附加 `--set`）；组合矩阵为四个具名用例函数（不经配置开关）；`--resume` 为 CLI 选项。证书 secret 重建恒执行、自建 PG 探针地址与 gateway/harbor 安装参数均由代码派生/常量（不进配置）。
 
 ## 2. 设计逻辑
@@ -28,7 +28,7 @@
 | 包候选集 | 跳板机工作目录中匹配 `version_registry` glob 的远端路径集合 | 由制品身份构成；glob 按版本+架构收敛，仍可能多候选 |
 | 组合（combo） | `db_mode` × `registry_mode` 的一个取值对；token 形如 `database-local_registry-remote`，local=随平台部署的自建实例、remote=外部托管实例 | token 即具名用例函数名后缀（四函数=全矩阵排定，不经配置开关），ASCII 单一真源（中文对照仅存于常量注释）；另有正交的存储对接后缀 `_artifact-nfs`（见 §2.6） |
 | bootstrap 仓库 | harbor 组合安装 harbor 之前用于拉取 chart 镜像的外部仓库（common 层 `registry_addr`/`registry_project`） | 不能按 `registry_mode` 解析：local 模式解析结果就是 harbor 自身，拿安装目标当 bootstrap 是鸡生蛋 |
-| 安装前清理 | 卸载三组件 release → 删 5 个 TLS/CA secret → 删非保护 PVC 的收敛动作 | 真源 env 仓 `clean-without-harbor.sh`；postgres 数据卷（`postgres-data`、`data-postgres-*`）在保护名单 |
+| 安装前清理 | 卸载三组件 release → 删 5 个 TLS/CA secret → 删非保护 PVC 的收敛动作 | 语义固化于本用例 `clean_sdp`；postgres 数据卷（`postgres-data`、`data-postgres-*`）在保护名单 |
 | 原子命令 | 经 `SSHExecutor.execute()` 单条下发、产出 `SSHResult` 的远端命令 | 单条命令是失败归因与 evidence 的最小单位 |
 | 部署提交 | 包解压 → 镜像 load/tag/push → `helm upgrade --install` 的命令链 | 不含网关/cert/清理（各自独立阶段承接） |
 | 运行收敛 | 提交后 helm release 存在、镜像 tag 正确、Pod Ready 的可观测状态 | 与「部署提交」分离：提交 exit 0 不等于环境可用 |
@@ -449,18 +449,18 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 - `clean_before_install=true` = 上述执行链全量。
 - `clean_before_install=false`（迭代增量）：跳过 clean；stock 恒执行（ensure_* pull 探针幂等备货——增量部署新包也必须备货，在位秒回成本仅探针）；certs/gateway/PG 改在位断言（A-inc：certs 五 secret 在位、Gateway `sdp-gateway` 有 status address、节点 hosts 固化在位、PG pods ready + database ready）；prerequisites/pull_secret/harbor（already-ready 早退）/组件 helm upgrade/converge/post_verify 不变。前提 = 同环境全量成功跑过一次；环境漂移由 A-inc 断言 FAIL 暴露，改回 true 重跑即自愈。
 
-**函数 → env 仓真源映射**：
+**函数 → 真源映射**（env 仓 2026-12-10 裁定退役：原 env 仓真源已内嵌本用例或迁 hub 仓）：
 
-| 函数 | env 仓真源 |
+| 函数 | 真源 |
 | --- | --- |
-| `clean_sdp` | 本用例（T2R+T2U 清理计划） |
+| `clean_sdp` | 本用例（T2R+T2U 清理计划；语义固化自原 env 仓 clean-without-harbor.sh，该脚本随 env 仓退役） |
 | `create_certs` | 本用例 CERT_SECRET_PLAN（证书文件真源=cert-build 产物） |
 | `deploy_postgresql` | 安装真源=本仓 `scripts/postgresql/install-postgresql.sh`（apply + 收敛等待 + 超时诊断）；manifest 模板内嵌本用例 |
-| `deploy_harbor` | 安装收口真源=本仓 `scripts/harbor/install-harbor.sh`；values/gateway 真源=env `harbor/values.yaml` + `harbor/harbor-gateway.yaml`（经 `render_harbor_values`/`HARBOR_GATEWAY_TEMPLATE` 渲染上传） |
+| `deploy_harbor` | 安装收口真源=本仓 `scripts/harbor/install-harbor.sh`；values/gateway 真源=本用例内嵌模板（`render_harbor_values`/`HARBOR_GATEWAY_TEMPLATE`，语义固化自原 env 仓 harbor/values.yaml + harbor-gateway.yaml） |
 | `ensure_platform_gateway` | 安装真源=本仓 `scripts/gateway/` 三脚本 + chart tgz（镜像预载/安装/ELB 绑定）；Gateway 本体为本用例内嵌模板 |
 | `ensure_pull_secret` | pg_phase 的 SA patch 语义 |
 | `ensure_registry_image` / `stock_registry_images` | hub 仓 `scripts/sdp-node-ops.sh` stock |
-| `ensure_certs` | 生成真源=本仓 `scripts/cert-build/`（self-signed-ca-cert.sh 单组件补签；cert-create.sh 四组件一次性编排，节点手工初始化用）；env 仓 cert-build 为上游同源 |
+| `ensure_certs` | 生成真源=本仓 `scripts/cert-build/`（self-signed-ca-cert.sh 单组件补签；cert-create.sh 四组件一次性编排，节点手工初始化用；hub 仓为脚本真源随版本包发布） |
 
 **内部约定**：远端临时目录用 `mktemp -d` 创建、命令链以绝对路径引用其内文件；`SSHResult.exit_code` 是提交阶段的唯一成功判据，`helm template` 预检失败视为确定性错误立即中止。证据经 `evidence_writer` 落 evidence，字段为 command/stdout/stderr/exit_code/duration；顶层另含 `phases` 分段墙钟（prerequisites/clean/harbor/certs/gateway_setup/pull_secret/stock/postgres/package_verify/components_commit/converge/post_verify + total，各段 started/finished 为 UTC ISO、wall_seconds 为墙钟秒；harbor 段跨 P-9 后台线程区间）。
 
@@ -481,14 +481,14 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 
 | # | 断言 | 期望值 | 来源 | 验证状态 |
 | --- | --- | --- | --- | --- |
-| A0 | `clean_before_install=true` 时清理收敛：release/secret/非保护 PVC 全部消失 | 探针快照三组 leftover 均为空；postgres 数据卷在 protected 清单 | env 仓 clean-without-harbor.sh + postgres.yaml（保护名单） | 已实测（四组合） |
+| A0 | `clean_before_install=true` 时清理收敛：release/secret/非保护 PVC 全部消失 | 探针快照三组 leftover 均为空；postgres 数据卷在 protected 清单 | 本用例 clean_sdp 清理计划 + 内嵌 PG manifest（保护名单） | 已实测（四组合） |
 | A1 | 三组件包候选集非空，选中路径匹配 glob | hub/console/runner 各 1 条非空路径 | 配置 `version_registry` + 远端事实 | 已实测（四组合） |
-| A2 | 每包含 `charts/<longname>/` 与 `images/<longname>-<version>.tar` | `tar -tzf` exit 0 且列表含两条 | env 仓 run.sh 包结构约定 | 已实测（四组合） |
+| A2 | 每包含 `charts/<longname>/` 与 `images/<longname>-<version>.tar` | `tar -tzf` exit 0 且列表含两条 | 本用例包结构约定（verify_package 常量） | 已实测（四组合） |
 | A3 | 每条部署命令链 exit 0 | `SSHResult.exit_code == 0` | 原子命令语义 | 已实测（四组合） |
 | A4 | 三个 helm release 存在 | `helm list -n <ns>` 含 hub/runner/console | 配置 namespace | 已实测（四组合） |
 | A5 | running 镜像 == 包内 chart `imageAddr` 声明（不可变 tag=版本+构建时间戳） | 解包后从 chart values 解析引用，与 kubectl 实测镜像等值比较 | docs 仓 VERSIONING.md §3 | 解析/断言已实现；新 tag 形态真跑【未运行验证】（云重建后） |
 | A6 | 三组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
-| A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | env 仓 postgres.yaml | 已实测（local 两组合） |
+| A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | 本用例内嵌 PG manifest | 已实测（local 两组合） |
 | A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | 本仓 scripts/harbor/install-harbor.sh | 已实测（local 两组合） |
 | A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | 云上部署前置预检 | 已实测（配置未指定时不触发） |
 | A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
@@ -549,3 +549,4 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | 2026-12-09 | 告警投递目标接线：config 增 `alerting_delivery_webhook_url` 键（空=只测告警收发层），非空时部署主流程 `wire_sdp_alert_delivery` apply AlertmanagerConfig CR（severity 单通道全路由，environment 级配置不进 chart）；自装 kps 安装 sets 补 alertmanagerConfigSelector/namespaceSelector 全捡；evidence 增 `alert_delivery` 段。该 URL 分支【未运行验证】（当前 config 留空，待用户填真实 webhook 目标后随部署验证） | 用户裁定：测试环境地址落 sdp-pytest config.yaml，生产环境从 console 前端配置落 hub 数据库（链路设计见 docs 仓 shared/alerting-rules-design.md §2.4）；三组件同车发版延后统一发布 |
 | 2026-12-09 | 投递目标语义收敛：hub 通知中枢落地（第二档）——`alerting_delivery_webhook_url` 可填 hub 公网投递端点 `POST /api/v1/alerts/webhook`（免 JWT + 可选共享 token）形成平台内闭环，站内铃铛 + 订阅外发承接；本用例代码零改动，仅语义注记 | 用户拍板第二档（hub 中枢，N+M 模式）；URL 分支【未运行验证】状态不变 |
 | 2026-12-10 | `ensure_bundle_images` 支持嵌套 repo 路径（`images/sdp/<name>-<tag>.tar` → repo `sdp/name`）：hub build.sh 新增 agentops 运行时镜像随包备货（exec busybox 必备 fail-closed + k8s.io ns 缓存兜底；自升级 kubectl 尽力备货），此前 agentops 默认镜像不在任何备货链，exec op ImagePullBackOff（claim 轨 E2E 实测） | agentops 执行体镜像与 keycloak 同属「不在本组件 Dockerfile 构建链上的运行时依赖」，须进包内备货闭环；文件名=目标引用 repo/tag 同源消双源漂移 |
+| 2026-12-10 | 部署链真源自持化（env 仓退役裁定）：内嵌 PG manifest / harbor values / harbor-gateway / harbor-ca-trust DaemonSet 四组模板真源声明由「env 仓」改「本用例内嵌」（原 env 仓脚本语义已由本用例承接）；`ensure_certs` 脚本真源指向 hub 仓 `scripts/cert-build/`（随版本包发布）；PG 兜底 tar 改节点本地执行现场表述（tar 是 ensure_registry_image 的离线备货源：registry-local 全量部署已将 postgres:16-alpine 备进 Harbor、pull 探针命中，无外部凭证依赖——先前「SWR 凭据 401 需恢复后迁移」为误判） | 用户裁定 env 仓完全移除不影响；代码层 env 引用清零（grep 复核），注释/文档层仅存历史溯源表述 |
