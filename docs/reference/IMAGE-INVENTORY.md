@@ -20,8 +20,6 @@
 | `harbor.sdpworkflow.com/sdp/software-distribution-platform-{hub,console,runner}:<ver>` | 三组件 Deployment | 各组件包 `images/<name>-<tag>.tar`，部署时 load→tag→push 进环境 registry | 三仓 `build/<comp>/build.sh` |
 | `harbor.sdpworkflow.com/sdp/keycloak:26.7.4` | keycloak（vendor 子 chart） | hub 包 `images/keycloak-<tag>.tar` | 子 chart `values.yaml` image 块（build.sh 解析，不写死） |
 | `harbor.sdpworkflow.com/sdp/postgres:16-alpine` | hub 内嵌 PG manifest | `ensure_registry_image`：pull 探针 miss 时 load 节点兜底 tar `/root/sdp/postgres_16-alpine.tar` → tag → push 环境 registry（2026-12-10 已备进 Harbor；**fresh 节点首次部署时该 tar 是唯一来源**） | `test_deploy_sdp.py` `PG_IMAGE_TAR` 常量 |
-| `harbor.sdpworkflow.com/sdp/busybox:1.36` | agentops exec Job | hub 包 `images/sdp/busybox-1.36.tar`（fail-closed） | runner `internal/agentops/handler.go` DefaultImage + hub `build/hub/build.sh` 双端同步 |
-| `harbor.sdpworkflow.com/sdp/kubectl:1.30` | agentops 自升级 Job + TaskRun 镜像兜底（runner `job_builder.go` DefaultKubectlImage） | hub 包 `images/sdp/kubectl-1.30.tar`（vendored 二进制本地组合，零 registry 拉取） | 同上 |
 | harbor 全家桶 ×6：`sdp-2026/bitnamilegacy/harbor-{core,jobservice,portal,registry,registryctl,adapter-trivy}:2.13.2-debian-12-r*` @ SWR | harbor chart（registry-local/remote 组合） | **环境预配置**（2026-10 装环境时备入 SWR sdp-2026），不随 SDP 包备货；`image.repository` 只写 `bitnamilegacy/<name>`，`global.imageRegistry` 统一拼 | `test_deploy_sdp.py:198-232` |
 | harbor 依赖 ×3：`sdp-2026/bitnami/{nginx:1.29.1,postgresql:17.5.0,redis:8.2.0}-debian-12-r*` @ SWR | harbor chart（ingress/自带 PG/redis） | 同上（环境预配置） | 同上 |
 
@@ -46,12 +44,15 @@
 
 ## SWR 依赖边界（2026-12-10 澄清后的真源）
 
-- **registry-local 部署链不依赖 SWR push**：组件/keycloak/busybox/kubectl 全部经包内
-  tar load 进 harbor；kubectl 镜像为 vendored 二进制本地组合（`FROM busybox` 基座 +
-  run/cp/commit，零 registry 拉取）。
+- **registry-local 部署链不依赖 SWR push**：组件/keycloak 全部经包内 tar load 进
+  harbor。agentops 执行体镜像已统一为 runner 自身镜像（chart 注入
+  `SDP_AGENT_EXEC_IMAGE` = `image.imageAddr` 单一真源；升级 op 为 client-go patch，
+  零镜像依赖）——busybox:1.36 / kubectl:1.30 双镜像及 hub 包备货块已退役
+  （2026-12-10 终态收敛），`ensure_bundle_images` 的嵌套 tar 解析保留（无 tar 自动跳过）。
 - SWR `sdp-2026` 的真实角色：① harbor 全家桶的**环境预配置镜像源**（A 类，唯一
-  硬依赖）；② canary / example / ping 的**用例镜像仓库**（C 类）；③ busybox 拉取链
-  的可选一源（2026-12-10 已推 `sdp-2026/busybox:1.36`，构建可在纯内网加速器下命中）。
+  硬依赖）；② canary / example / ping 的**用例镜像仓库**（C 类）。busybox 拉取链
+  随执行体镜像统一退役（`sdp-2026/busybox:1.36` mirror 已推、仍在 SWR，平台构建
+  链不再消费）。
 - SWR 凭据（`/root/dockerlogin.txt`，docker login 命令格式，节点无 docker 需解析后
   经 `nerdctl login` 执行）：临时令牌约 8h 过期；过期影响 = harbor 全家桶拉取（若
   节点缓存被清）+ canary/example 用例。部署用例**不接管登录**（2026-12-04 裁定：
@@ -62,3 +63,4 @@
 | 日期 | 变更 | 背景 |
 |---|---|---|
 | 2026-12-10 | 初版：基于部署节点全量实测梳理；busybox:1.36 推入 SWR sdp-2026（manifest inspect 验证通过） | 用户授权推 mirror；同时澄清 registry-local 部署与 SWR 的依赖边界 |
+| 2026-12-10 | 执行体镜像统一（终态收敛）：busybox:1.36 / kubectl:1.30 移出 A 类，hub 包备货块退役；exec 镜像 = runner 自身镜像（chart `SDP_AGENT_EXEC_IMAGE` 注入），升级 op = client-go patch 零镜像依赖 | 用户四轮收敛拍板（权限边界 = RBAC 非镜像内容；多副本下升级观察窗不保证存在；零第三方工具镜像） |
