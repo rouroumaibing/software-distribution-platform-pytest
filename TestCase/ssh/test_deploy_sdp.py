@@ -1405,6 +1405,65 @@ def align_realm_admin_password(
     return executor.execute(f"bash -s <<'REALMPW'\n{script}REALMPW\n", timeout=timeout)
 
 
+def align_sdp_backend_client_secret(
+    executor: SSHExecutor,
+    api_base_url: str,
+    admin_password: str,
+    client_secret: str,
+    timeout: float,
+) -> SSHResult:
+    """Align the sdp-backend client secret in KC to the deploy truth source.
+
+    根因（2026-12-11）：--import-realm 对已存在 realm skip，realm CM 里的 client
+    secret 只在首次导入落地；历史版本 CM 硬编码一份、.env 注入一份（双真源），
+    任一侧漂移后 hub 的 SA token / token-exchange 即 401。契约（见 docs 仓
+    shared/KEYCLOAK.md）：.env 的 SDP_BACKEND_CLIENT_SECRET = 唯一真源，每次部署
+    后本步经 Admin API 把 KC 库内 secret 幂等收敛回真源值（GitOps "配置为准"），
+    改 .env 即轮换。收敛走 GET 全量 representation → 改 secret 字段 → PUT 回写，
+    避免 PUT 部分字段被重置为默认值；最后复核读回断言。
+    """
+    root = api_base_url.rstrip("/")
+    root = root.removesuffix("/api/v1")
+    script = (
+        "set -e\n"
+        f"KC={root}/keycloak\n"
+        f"DESIRED={shlex.quote(client_secret)}\n"
+        "get_token() { curl -sk --max-time 10 -X POST "
+        '"$KC/realms/master/protocol/openid-connect/token" '
+        "-d grant_type=password -d client_id=admin-cli "
+        '-d username=admin -d password="$1" | python3 -c '
+        '"import sys,json;print(json.load(sys.stdin).get(\'access_token\',\'\'))"; }\n'
+        f'TOKEN=$(get_token "{admin_password}")\n'
+        '[ -n "$TOKEN" ] || TOKEN=$(get_token "sdp@12345")\n'
+        '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
+        'CID=$(curl -sk -H "Authorization: Bearer $TOKEN" '
+        '"$KC/admin/realms/sdp/clients?clientId=sdp-backend" | python3 -c '
+        '"import sys,json;c=json.load(sys.stdin);'
+        'print(c[0][\'id\'] if c else \'\')")\n'
+        '[ -n "$CID" ] || { echo "CLIENT-NOT-FOUND"; exit 1; }\n'
+        'REP=$(curl -sk -H "Authorization: Bearer $TOKEN" '
+        '"$KC/admin/realms/sdp/clients/$CID")\n'
+        'CUR=$(printf "%s" "$REP" | python3 -c '
+        '"import sys,json;print(json.load(sys.stdin).get(\'secret\',\'\'))")\n'
+        'if [ "$CUR" = "$DESIRED" ]; then\n'
+        '  echo "align: already-in-sync"\n'
+        "else\n"
+        '  printf "%s" "$REP" | python3 -c '
+        '"import sys,json;d=json.load(sys.stdin);d[\'secret\']=sys.argv[1];'
+        'print(json.dumps(d))" "$DESIRED" | '
+        "curl -sk -o /dev/null -w 'update: %{http_code}\\n' -X PUT "
+        '-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" '
+        '--data-binary @- "$KC/admin/realms/sdp/clients/$CID"\n'
+        "fi\n"
+        'CUR2=$(curl -sk -H "Authorization: Bearer $TOKEN" '
+        '"$KC/admin/realms/sdp/clients/$CID" | python3 -c '
+        '"import sys,json;print(json.load(sys.stdin).get(\'secret\',\'\'))")\n'
+        '[ "$CUR2" = "$DESIRED" ] || { echo "SECRET-MISMATCH"; exit 1; }\n'
+        'echo "verify: ok"\n'
+    )
+    return executor.execute(f"bash -s <<'REALMSEC'\n{script}REALMSEC\n", timeout=timeout)
+
+
 def stock_registry_images(
     executor: SSHExecutor,
     runtime: str,
@@ -3795,6 +3854,25 @@ def _run_deploy_combo(
             f"A-realm-pw: realm admin password alignment failed "
             f"(stdout={realm_pw.stdout.strip()!r}, "
             f"stderr={realm_pw.stderr.strip()[:200]!r})"
+        )
+
+    # sdp-backend client secret 对齐（A-realm-secret）：见
+    # align_sdp_backend_client_secret docstring。.env 的 SDP_BACKEND_CLIENT_SECRET
+    # = 唯一真源，KC 库内值被幂等收敛回真源（--import-realm 对已存在 realm skip，
+    # 漂移即 hub SA 401）。A-auth 预检已保证该键非空，此处空值守卫仅兜底。
+    backend_secret = _extra_sets_value(common_config, "auth.adminClientSecret")
+    if backend_secret:
+        realm_sec = align_sdp_backend_client_secret(
+            ssh_executor,
+            api_config.api_base_url,
+            api_config.password,
+            backend_secret,
+            ssh_config.wait_command_timeout,
+        )
+        assert "verify: ok" in realm_sec.stdout, (
+            f"A-realm-secret: sdp-backend client secret alignment failed "
+            f"(stdout={realm_sec.stdout.strip()!r}, "
+            f"stderr={realm_sec.stderr.strip()[:200]!r})"
         )
 
     clock.stop("post_verify")
