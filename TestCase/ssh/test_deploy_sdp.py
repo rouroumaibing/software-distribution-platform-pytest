@@ -3263,6 +3263,21 @@ def _run_deploy_combo(
             "deployment would fail at volume provisioning"
         )
 
+    # 认证必配预检（A-auth）：两端 chart 对 auth.* 必配键 fail-closed（required，
+    # 缺任一 helm install 即失败）。在清理/安装前早失败并给出可读原因，而不是
+    # 把空值一路穿透到集群上的 helm install 才爆
+    for auth_key in (
+        "auth.keycloakIssuerUrl",
+        "auth.adminClientSecret",
+        "auth.keycloakClientId",
+        "auth.keycloakRedirectUri",
+    ):
+        auth_val = _extra_sets_value(common_config, auth_key)
+        assert auth_val, (
+            f"A-auth: helm_extra_sets missing required auth key {auth_key!r} "
+            "(charts are fail-closed: helm install would fail on the cluster)"
+        )
+
     # NFS 制品盘组合（A-nfs 前置）：配置缺失 = SKIP；服务端不可达 / 部署节点
     # 缺 nfs-utils / 真实 mount 失败 = 确定性早失败。静态 PV 由 chart 渲染
     # （artifact.source=nfs），本用例只做连通与挂载能力预检；PV 由 chart 交付。
