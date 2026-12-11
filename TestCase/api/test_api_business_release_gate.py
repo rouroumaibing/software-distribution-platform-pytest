@@ -1,7 +1,6 @@
 """Business S2: release gate (approval wait/reject), one-shot fan-out, DAG skip propagation.
 
-Design truth: ``docs/design/api/test_api_business_release_gate.md``;
-scenario truth: ``docs/automation/business-scenario-plan.md`` §3.3 / §2 S2.
+Design truth: ``docs/design/api/test_api_business_release_gate.md``.
 
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - approval wait: a run whose spec contains an Approval task parks at

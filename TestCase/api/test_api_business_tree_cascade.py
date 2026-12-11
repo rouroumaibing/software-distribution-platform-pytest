@@ -1,7 +1,6 @@
 """Business cascade: cross-level parent-id consistency over the resource tree.
 
-Design truth: ``docs/design/api/test_api_business_tree_cascade.md``; scenario
-truth: ``docs/automation/business-scenario-plan.md`` §3.1 / §2 S0.
+Design truth: ``docs/design/api/test_api_business_tree_cascade.md``.
 
 The eight page-contract cases prove each tree segment is readable on its own;
 this module proves the cross-level proposition: every child resource echoes the

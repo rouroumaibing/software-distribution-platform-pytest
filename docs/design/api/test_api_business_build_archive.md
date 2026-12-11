@@ -1,7 +1,7 @@
 # test_api_business_build_archive — 构建链路：shell 命令任务、hub 制品闭环、版本回滚（S1 / P1）
 
-> 用例：`TestCase/api/test_api_business_build_archive.py`；场景真源：`docs/automation/business-scenario-plan.md` §3.2 / §2 S1；
-> 契约快照：`docs/automation/page-contract-exploration.md`；命令任务先例：`TestCase/api/test_api_page_contract_smoke.py` 的 `e2e_task`；
+> 用例：`TestCase/api/test_api_business_build_archive.py`；
+> 命令任务先例：`TestCase/api/test_api_page_contract_smoke.py` 的 `e2e_task`；
 > 前端配置入口：`console/src/components/TaskFormDrawer.vue`、`console/src/api/pipeline.ts`。
 
 ## 1. 设计目的

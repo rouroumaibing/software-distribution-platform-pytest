@@ -1,7 +1,6 @@
 """Business S4 / N6: six UI-F business flows via a real browser against the cloud console.
 
 Design truth: ``docs/design/ui/test_ui_business_flows.md``;
-scenario truth: ``docs/automation/business-scenario-plan.md`` §3.6 / §2 S4;
 criteria truth: ``common/criteria.py`` UI-F01..F06 (suite 'UI-F', 6 registered).
 
 Judging model (CASE-DESIGN): the test only produces *observations*

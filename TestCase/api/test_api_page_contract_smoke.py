@@ -1,8 +1,7 @@
 """Page-contract smoke: hub API contract translated from env/test/e2e-smoke.sh.
 
 Scenario truth source: ``env/test/e2e-smoke.sh`` (cloud PASS=15 live trace,
-records in docs ``plans/DONE.md``); exploration snapshot with request/response
-evidence: ``docs/automation/page-contract-exploration.md``.
+records in docs ``plans/DONE.md``).
 
 Structure: the module-scoped resource-tree fixture chain (org -> service-tree
 -> service -> component -> environment -> pipeline -> stage -> task, self-made

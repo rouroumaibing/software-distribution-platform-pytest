@@ -1,7 +1,6 @@
 """Business S5: artifact bytes actually persisted in the hub filesystem store.
 
-Design truth: ``docs/design/ssh/test_ssh_business_artifact_state.md``;
-scenario truth: ``docs/automation/business-scenario-plan.md`` §3.7 / §2 S5.
+Design truth: ``docs/design/ssh/test_ssh_business_artifact_state.md``.
 
 Contract truth (verified 2026-12-09):
 - Artifact store default driver is ``filesystem`` (hub config.go:374; the

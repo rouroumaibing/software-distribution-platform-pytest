@@ -1,7 +1,6 @@
 # test_api_business_tree_cascade — 资源树跨级级联一致性（S0 / P0）
 
-> 用例：`TestCase/api/test_api_business_tree_cascade.py`；场景真源：`docs/automation/business-scenario-plan.md` §3.1 / §2 S0；
-> 契约快照：`docs/automation/page-contract-exploration.md`；fixture 链先例：`TestCase/api/test_api_page_contract_smoke.py`。
+> 用例：`TestCase/api/test_api_business_tree_cascade.py`；fixture 链先例：`TestCase/api/test_api_page_contract_smoke.py`。
 
 ## 1. 设计目的
 
@@ -24,7 +23,7 @@
 
 | 用例 | 前置条件 | 操作 | 断言（期望值来源） |
 | --- | --- | --- | --- |
-| `test_service_tree_cascade_keeps_parent_ids_consistent` | `hub_client`；module fixture 链建成 org→tree→service→component→env→pipeline→stage→task；run 已由 e2e_run 触发并落库【未运行验证：run 落库需探针确认】 | 逐级 GET 子资源并反查父 id：`GET /orgs/:orgId`、`GET /service-trees/:treeId`、`GET /services/:svcId`、`GET /components/:compId`、`GET /environments/:envId`、`GET /pipelines/:pipeId`、`GET /pipelines/:pipeId/stages`、`GET /stages/:stageId/tasks`、`GET /pipelines/:pipeId/runs` | 每级 detail 回显自身 id 与 parent 字段：service.serviceTreeId == tree.id；component.serviceId == svc.id；environment.componentId == comp.id；pipeline.componentId == comp.id；stage 出现在 `/pipelines/:pipeId/stages`；task 出现在 `/stages/:stageId/tasks`；run 出现在 `/pipelines/:pipeId/runs`。**来源**：hub 数据模型外键语义 + 现有 8 段用例已证明各段可读（快照 `page-contract-exploration.md`）；本模块的新增命题是「跨级一致」，非段落可达 |
+| `test_service_tree_cascade_keeps_parent_ids_consistent` | `hub_client`；module fixture 链建成 org→tree→service→component→env→pipeline→stage→task；run 已由 e2e_run 触发并落库【未运行验证：run 落库需探针确认】 | 逐级 GET 子资源并反查父 id：`GET /orgs/:orgId`、`GET /service-trees/:treeId`、`GET /services/:svcId`、`GET /components/:compId`、`GET /environments/:envId`、`GET /pipelines/:pipeId`、`GET /pipelines/:pipeId/stages`、`GET /stages/:stageId/tasks`、`GET /pipelines/:pipeId/runs` | 每级 detail 回显自身 id 与 parent 字段：service.serviceTreeId == tree.id；component.serviceId == svc.id；environment.componentId == comp.id；pipeline.componentId == comp.id；stage 出现在 `/pipelines/:pipeId/stages`；task 出现在 `/stages/:stageId/tasks`；run 出现在 `/pipelines/:pipeId/runs`。**来源**：hub 数据模型外键语义 + 现有 8 段用例已证明各段可读；本模块的新增命题是「跨级一致」，非段落可达 |
 
 ## 4. 一致性校验
 

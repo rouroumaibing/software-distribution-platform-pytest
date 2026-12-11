@@ -1,7 +1,6 @@
 """Business S1: build pipeline terminal + run log + hub artifact closure + version diff/rollback.
 
-Design truth: ``docs/design/api/test_api_business_build_archive.md``;
-scenario truth: ``docs/automation/business-scenario-plan.md`` §3.2 / §2 S1.
+Design truth: ``docs/design/api/test_api_business_build_archive.md``.
 
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - task create: ``POST /stages/:id/tasks`` accepts ``command``/``args`` (Build type);
@@ -19,7 +18,7 @@ Endpoint truth (console api + hub handlers, verified 2026-12-09):
   ``POST /pipelines/:id/versions/:v/rollback`` -> {restoredVersion, newVersion}.
 
 Run-phase/log/artifact expectations follow the e2e smoke contract snapshot
-(docs/automation/page-contract-exploration.md); runner dispatch latency is
+(``TestCase/api/test_api_page_contract_smoke.py``); runner dispatch latency is
 environment-dependent — bounded by RUN_TERMINAL_TIMEOUT from the shared conftest.
 """
 

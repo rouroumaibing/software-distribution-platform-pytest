@@ -1,7 +1,6 @@
 # test_ui_business_flows — UI 六条业务场景（S4 / P1-P2）
 
 > 用例：`TestCase/ui/test_ui_business_flows.py`（**已落地**，缺口 N6 收口；playwright 为可选驱动，不可用整模块 SKIP）；
-> 场景真源：`docs/automation/business-scenario-plan.md` §3.6 / §2 S4；
 > 判据唯一来源：`common/criteria.py` UI-F01–F06（`SUITES` UI-F=6，`spec` 指向 `console-ui-verification-testcases.md` §六）；
 > 三段判据与 S/A/B 分类：`docs/conventions/CASE-DESIGN.md`、`common/op_harness.py`；
 > 判定权：`common/contract_runner.py`（唯一判定点）。

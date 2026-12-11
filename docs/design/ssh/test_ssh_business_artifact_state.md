@@ -1,6 +1,6 @@
 # test_ssh_business_artifact_state — 集群侧制品真实落盘状态（S5 / P2）
 
-> 用例：`TestCase/ssh/test_ssh_business_artifact_state.py`；场景真源：`docs/automation/business-scenario-plan.md` §3.7 / §2 S5；
+> 用例：`TestCase/ssh/test_ssh_business_artifact_state.py`；
 > 层次约定：`docs/conventions/CASE-DESIGN.md` 三层边界；集群访问先例：`TestCase/ssh/` canary/example-release 六文件；
 > 制品契约：hub `POST /artifacts/upload-url`、`common/clients.py` `PgClient`（kubectl exec 进 PG pod）。
 

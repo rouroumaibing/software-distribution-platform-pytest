@@ -1,7 +1,6 @@
 # test_api_page_contract_smoke — 页面契约冒烟（e2e-smoke.sh 的 pytest 转译）
 
 > 用例：`TestCase/api/test_api_page_contract_smoke.py`；场景真源：env 仓 `test/e2e-smoke.sh`（云上 PASS=15 活 trace）；
-> 探索记录（契约快照 + 踩坑）：`docs/automation/page-contract-exploration.md`。
 
 ## 1. 设计目的
 
@@ -39,7 +38,7 @@
 
 ## 5. 边界与非目标
 
-- cancel-rerun / canary / example-release / coordination 四脚本不在本文件（按依赖归层推进，见 `docs/automation/capability-migration-gap-analysis.md` §5.1）。
+- cancel-rerun / canary / example-release / coordination 四脚本不在本文件（按依赖归层推进，分层计划原文：`git show 6c31e16:docs/automation/capability-migration-gap-analysis.md` §5.1）。
 - shell 版 `e2e-smoke.sh` 的**切流点**未定：本套用例真跑稳定前，shell 版仍为 gate-cloud.sh 的编排成员；稳定后由 gate 决策收编。
 
 ## 变更历史

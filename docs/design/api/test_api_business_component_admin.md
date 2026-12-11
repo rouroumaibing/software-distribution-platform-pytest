@@ -1,9 +1,9 @@
 # test_api_business_component_admin — 组件维度管理：环境 / 配置 / 权限 / 制品（S3 / P0-P2）
 
-> 用例：`TestCase/api/test_api_business_component_admin.py`；场景真源：`docs/automation/business-scenario-plan.md` §3.3-3.5 / §2 S3；
+> 用例：`TestCase/api/test_api_business_component_admin.py`；
 > 端点真源：`console/src/api/environment.ts`、`component.ts`、`permission.ts`、`artifact.ts`、`capabilities.ts`；
 > 前端入口：`console/src/views/component/tabs/`（Environments / Config / Permissions / Artifacts）；
-> 权限模型：`docs/automation/business-scenario-plan.md` §4、缺口 N5/N7/N8。
+> 权限模型缺口 N5/N7/N8：business-scenario-plan §4（原文：`git show c50a1e9:docs/automation/business-scenario-plan.md`）。
 
 ## 1. 设计目的
 

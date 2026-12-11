@@ -1,9 +1,9 @@
 # test_api_business_release_gate — 发布链路：审批门禁、一次扇出、失败传播、灰度（S2 / P2）
 
-> 用例：`TestCase/api/test_api_business_release_gate.py`；场景真源：`docs/automation/business-scenario-plan.md` §3.3 / §2 S2；
-> 契约快照：`docs/automation/page-contract-exploration.md`；控制命令踩坑：`docs/design/api/test_api_run_cancel_and_task_rerun.md` §环境实证补充；
+> 用例：`TestCase/api/test_api_business_release_gate.py`；
+> 控制命令踩坑：`docs/design/api/test_api_run_cancel_and_task_rerun.md` §环境实证补充；
 > 阶段语义真源：`software-distribution-platform-docs/console/features/ui-04-task-flows.md` §6.0 / §6.2；
-> 端点真源：`console/src/api/run.ts`、`console/src/api/approval.ts`、`docs/automation/release-rollout-exploration.md`。
+> 端点真源：`console/src/api/run.ts`、`console/src/api/approval.ts`。
 
 ## 1. 设计目的
 

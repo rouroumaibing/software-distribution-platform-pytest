@@ -1,7 +1,6 @@
 # test_ops_scripts — 运维脚本验收（backup / cert / alerting）
 
 > 用例真源：`TestCase/ssh/test_ops_scripts.py`；脚本真源：hub 仓 `scripts/<comp>/`（随版本包发布）。
-> 缺口分析与推演：`docs/automation/capability-migration-gap-analysis.md`。
 
 ## 1. 设计目的
 

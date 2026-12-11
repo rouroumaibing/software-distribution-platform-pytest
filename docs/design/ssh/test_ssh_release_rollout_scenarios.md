@@ -1,7 +1,6 @@
 # test_ssh_release_rollout_scenarios — Release Rollout 场景验收
 
 用例文件：`TestCase/ssh/test_ssh_release_rollout_scenarios.py`
-探索真源：`docs/automation/release-rollout-exploration.md`（契约逐段 + C 类探针 + D 类假设）
 
 ## 被转译场景
 

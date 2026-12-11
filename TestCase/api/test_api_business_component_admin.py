@@ -1,7 +1,6 @@
 """Business component admin: environment / config write paths + ephemeral account.
 
-Design truth: ``docs/design/api/test_api_business_component_admin.md``;
-scenario truth: ``docs/automation/business-scenario-plan.md`` §3.3-3.5 / §2 S3.
+Design truth: ``docs/design/api/test_api_business_component_admin.md``.
 
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - environments: generic CRUD over ``/environments`` (POST create / GET detail /

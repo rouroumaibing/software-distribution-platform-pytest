@@ -4,8 +4,7 @@ Translates env-repo scenario scripts ``e2e-canary.sh`` and
 ``e2e-example-release.sh`` into the pytest suite (task #4). API orchestration
 runs locally through the jump-host tunnel (same contract channel as the api
 suite); kubectl only runs on the deploy node via ``deploy_ssh_executor``
-(the only path to the cluster). Contract derivation and probe results:
-``docs/automation/release-rollout-exploration.md``.
+(the only path to the cluster).
 
 Scenario contracts asserted (values from the shell scripts' live traces):
 - canary: rollout steps 50 -> pause 30s -> 100; at the 50% window both
