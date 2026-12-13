@@ -258,7 +258,7 @@ CRITERIA = {'UI-B01': {'suite': 'UI-B',
  'UI-P01': {'suite': 'UI-P',
             'spec': 'software-distribution-platform-docs/plans/console-ui-verification-testcases.md '
                     '§七 UI-P01',
-            'target': '非 platform-admin 打开 /admin/* 统一跳 forbidden 且不渲染管理内容',
+            'target': '非 admin 打开 /admin/* 统一跳 forbidden 且不渲染管理内容',
             'positive': [{'kind': 'url', 'value': '/forbidden'},
                          {'kind': 'flag', 'name': 'adminContentHidden'}]},
  'UI-P02': {'suite': 'UI-P',
