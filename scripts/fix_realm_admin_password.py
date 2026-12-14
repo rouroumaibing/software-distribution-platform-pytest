@@ -1,7 +1,7 @@
 """Authorized fix: reset sdp-realm admin password to SDP_E2E_PASS (truth source).
 
 根因（2026-12-09 探针确认）：realm 已存在 → helm 更新 realm CM 后 --import-realm
-skip，CM 里渲染的 adminPassword 从未导入 KC。本脚本用 master 管理员 token 把
+skip，realm Secret 里渲染的 adminPassword 从未导入 KC。本脚本用 master 管理员 token 把
 admin 密码重置回真源值（对齐「部署与 E2E 永不漂移」裁定，2026-12-09 用户授权）。
 """
 import os

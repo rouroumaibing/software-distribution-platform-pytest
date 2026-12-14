@@ -1477,6 +1477,11 @@ PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
     ("gateway-token", "base64_32", ""),
     ("backend-client-secret", "hex32", "backend"),
     ("admin-password", "hex16", "admin"),
+    # #6 收口（2026-12-14）：告警 ingestion 共享 token（base64_32——只走 Secret/
+    # tokenRef 通道，不经 helm --set/realm JSON/curl，无 URL 保留字符约束）。
+    # hub chart alertIngest.tokenRef 指向本 key；Alertmanager http_config 侧
+    # 同值接线由部署方完成（openssl rand -base64 32 等价真源）。
+    ("alert-webhook-token", "base64_32", ""),
 )
 
 
@@ -3795,10 +3800,12 @@ def _run_deploy_combo(
         if component == "hub":
             # 平台 Secret 引用（2026-12-14，生产通道）：三个明文-only 键改经
             # secretKeyRef 注入，值不进 values/PodSpec（升级继承同一 Secret，
-            # credential-encryption-key 永不轮换）。realm CM 首导字面量与
+            # credential-encryption-key 永不轮换）。realm Secret 首导字面量与
             # keycloak.adminPassword 仍需明文 effective 值（--import-realm 只读
-            # JSON，ConfigMap 无 ref 通道）；口令真源=Secret（SDP_E2E_PASS 已配置
-            # 时 ensure 已对齐回外部值），部署与 E2E 仍消费同一真源。
+            # JSON，无 ref 通道；2026-12-14 #9：realm 载体 CM→Secret）；口令
+            # 真源=Secret（SDP_E2E_PASS 已配置时 ensure 已对齐回外部值），部署
+            # 与 E2E 仍消费同一真源。alert-webhook-token 经 tokenRef 通道注入
+            # （#6 收口：值不进 values/PodSpec，Alertmanager 侧由部署方同值接线）。
             plan.helm_sets.extend(
                 (
                     "--set", f"credentialEncryptionKeyRef.name={PLATFORM_SECRET_NAME}",
@@ -3806,6 +3813,7 @@ def _run_deploy_combo(
                     "--set", f"auth.adminClientSecretRef.name={PLATFORM_SECRET_NAME}",
                     "--set", f"auth.adminClientSecret={secret_values['backend-client-secret']}",
                     "--set", f"keycloak.adminPassword={secret_values['admin-password']}",
+                    "--set", f"alertIngest.tokenRef.name={PLATFORM_SECRET_NAME}",
                 )
             )
         if component == "hub" and "runner" in prereqs.packages:
