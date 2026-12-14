@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -1370,21 +1371,35 @@ def align_realm_admin_password(
     渲染的 adminPassword 从不落地；KC 引导 master 管理员只在首次建库时生效，重启
     不更新（存量库=legacy 引导口令）。二者叠加 = 每次重部署后 E2E login 401。本步
     用 master token 把 realm admin 重置回 adminPassword 真源值（master token 先试
-    chart 值、再试 legacy 引导默认值，首装与存量库都可用），随后 hub login 闭环验证。
+    chart 值，存量库场景经 SDP_LEGACY_MASTER_PASSWORD 配置 legacy 引导口令后再试；
+    兜底口令不写死在源码），随后 hub login 闭环验证。
     """
     root = api_base_url.rstrip("/")
     root = root.removesuffix("/api/v1")
+    # 口令注入面收口：shell 单引号经 shlex.quote、JSON body 由 Python json.dumps
+    # 参数化后再整体单引号——含特殊字符的口令不再破坏命令/注入远端 shell。
+    # master 兜底口令不写死在源码：仅在 SDP_LEGACY_MASTER_PASSWORD 配置时尝试
+    # （存量库 legacy 引导口令，经 .env 注入）。
+    legacy_master = os.environ.get("SDP_LEGACY_MASTER_PASSWORD", "")
+    reset_body = json.dumps(
+        {"type": "password", "temporary": False, "value": admin_password}
+    )
+    login_body = json.dumps({"username": "admin", "password": admin_password})
     script = (
         "set -e\n"
-        f"KC={root}/keycloak\n"
+        f"KC={shlex.quote(root + '/keycloak')}\n"
         "get_token() { curl -sk --max-time 10 -X POST "
         '"$KC/realms/master/protocol/openid-connect/token" '
         "-d grant_type=password -d client_id=admin-cli "
         '-d username=admin -d password="$1" | python3 -c '
         '"import sys,json;print(json.load(sys.stdin).get(\'access_token\',\'\'))"; }\n'
-        f'TOKEN=$(get_token "{admin_password}")\n'
-        '[ -n "$TOKEN" ] || TOKEN=$(get_token "sdp@12345")\n'
-        '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
+        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
+        + (
+            f"[ -n \"$TOKEN\" ] || TOKEN=$(get_token {shlex.quote(legacy_master)})\n"
+            if legacy_master
+            else ""
+        )
+        + '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
         'UID_ADM=$(curl -sk -H "Authorization: Bearer $TOKEN" '
         '"$KC/admin/realms/sdp/users?username=admin&exact=true" | python3 -c '
         '"import sys,json;u=json.load(sys.stdin);'
@@ -1392,15 +1407,15 @@ def align_realm_admin_password(
         '[ -n "$UID_ADM" ] || { echo "ADMIN-USER-NOT-FOUND"; exit 1; }\n'
         "curl -sk -o /dev/null -w 'reset: %{http_code}\\n' -X PUT "
         '-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" '
-        f"-d '{{\"type\":\"password\",\"temporary\":false,\"value\":\"{admin_password}\"}}' "
+        f"-d {shlex.quote(reset_body)} "
         '"$KC/admin/realms/sdp/users/$UID_ADM/reset-password"\n'
         "curl -sk -o /dev/null -w 'clear-bruteforce: %{http_code}\\n' -X DELETE "
         '-H "Authorization: Bearer $TOKEN" '
         '"$KC/admin/realms/sdp/attack-detection/brute-force/users/$UID_ADM"\n'
         "curl -sk --max-time 10 -o /dev/null -w 'verify-login: %{http_code}\\n' "
         "-H 'Content-Type: application/json' "
-        f"-d '{{\"username\":\"admin\",\"password\":\"{admin_password}\"}}' "
-        f"{root}/api/v1/auth/login\n"
+        f"-d {shlex.quote(login_body)} "
+        f"{shlex.quote(root + '/api/v1/auth/login')}\n"
     )
     return executor.execute(f"bash -s <<'REALMPW'\n{script}REALMPW\n", timeout=timeout)
 
@@ -1424,18 +1439,25 @@ def align_sdp_backend_client_secret(
     """
     root = api_base_url.rstrip("/")
     root = root.removesuffix("/api/v1")
+    # master 兜底口令不写死在源码：仅在 SDP_LEGACY_MASTER_PASSWORD 配置时尝试
+    # （存量库 legacy 引导口令，经 .env 注入）。
+    legacy_master = os.environ.get("SDP_LEGACY_MASTER_PASSWORD", "")
     script = (
         "set -e\n"
-        f"KC={root}/keycloak\n"
+        f"KC={shlex.quote(root + '/keycloak')}\n"
         f"DESIRED={shlex.quote(client_secret)}\n"
         "get_token() { curl -sk --max-time 10 -X POST "
         '"$KC/realms/master/protocol/openid-connect/token" '
         "-d grant_type=password -d client_id=admin-cli "
         '-d username=admin -d password="$1" | python3 -c '
         '"import sys,json;print(json.load(sys.stdin).get(\'access_token\',\'\'))"; }\n'
-        f'TOKEN=$(get_token "{admin_password}")\n'
-        '[ -n "$TOKEN" ] || TOKEN=$(get_token "sdp@12345")\n'
-        '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
+        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
+        + (
+            f"[ -n \"$TOKEN\" ] || TOKEN=$(get_token {shlex.quote(legacy_master)})\n"
+            if legacy_master
+            else ""
+        )
+        + '[ -n "$TOKEN" ] || { echo "MASTER-TOKEN-FAIL"; exit 1; }\n'
         'CID=$(curl -sk -H "Authorization: Bearer $TOKEN" '
         '"$KC/admin/realms/sdp/clients?clientId=sdp-backend" | python3 -c '
         '"import sys,json;c=json.load(sys.stdin);'
@@ -2706,6 +2728,35 @@ def build_deploy_plan(
             f"namespace={namespace}",
         ],
     )
+
+
+SECRET_MASK = "***MASKED***"
+
+
+def mask_secrets(payload: Any, secrets: Any) -> Any:
+    """Recursively replace known secret values in an evidence payload.
+
+    记录脱敏挂点：helm --set / --env 命令串里的明文口令在落盘前按值掩码，
+    命令结构与其余字段原样保留（证据可诊断价值不变）。已知口令集合 =
+    db.password + 平台 Secret 的 admin-password / backend-client-secret。
+    """
+    tokens = [s for s in dict.fromkeys(secrets) if s]
+    if not tokens:
+        return payload
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: _walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(v) for v in node]
+        if isinstance(node, str):
+            for token in tokens:
+                if token in node:
+                    node = node.replace(token, SECRET_MASK)
+            return node
+        return node
+
+    return _walk(payload)
 
 
 def _run_step(
@@ -4054,7 +4105,8 @@ def _run_deploy_combo(
 
     evidence_writer.write_json(
         f"deploy-sdp-{combo}.json",  # 组合维度进文件名，四次运行互不覆盖
-        {
+        mask_secrets(
+            {
             "combo": combo,
             "db_mode": db_mode,
             "registry_mode": registry_mode,
@@ -4094,7 +4146,15 @@ def _run_deploy_combo(
             "steps": [asdict(step) for step in steps],
             "converge": asdict(state),
             "phases": clock.summary(),
-        },
+            },
+            # 口令落盘脱敏：db.password + 平台 Secret 的 admin-password /
+            # backend-client-secret（helm --set 命令串含明文，掩码保留其余结构）
+            secrets=(
+                db.password,
+                secret_values["admin-password"],
+                secret_values["backend-client-secret"],
+            ),
+        ),
     )
     # 收敛断言全过后记 journal，--resume 据此跳过该组合（包指纹变了记录即失效）
     _record_combo_passed(evidence_writer, combo, prereqs.packages)

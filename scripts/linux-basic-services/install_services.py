@@ -190,6 +190,16 @@ def is_ipv4(s):
     return True
 
 
+def is_ipv4_or_cidr(s):
+    """IPv4 地址或 IPv4 CIDR（a.b.c.d[/nn]）。"""
+    if "/" in s:
+        addr, _, mask = s.partition("/")
+        if not mask.isdigit() or not 0 <= int(mask) <= 32:
+            return False
+        s = addr
+    return is_ipv4(s)
+
+
 def _strip_lines(path, mark):
     """删除文件中带 mark 的行（保留用户其它配置）。"""
     if not os.path.exists(path):
@@ -344,10 +354,19 @@ def check_yum(cfg, ctx):
 
 
 def check_nfs(cfg, ctx):
-    """nfs 安全前检查：data_path 必填。"""
+    """nfs 安全前检查：data_path 必填；allow_hosts 白名单必填（fail-closed）。"""
     data_path = cfg.get("data_path", "") or ""
     if not data_path:
         raise RuntimeError("nfs 已启用但未配置 data_path")
+    allow_hosts = str(cfg.get("allow_hosts", "") or "").split()
+    if not allow_hosts:
+        raise RuntimeError(
+            "nfs 已启用但未配置 allow_hosts（导出客户端白名单，空格分隔的 "
+            "IP/CIDR）：无白名单即拒绝导出，不提供通配导出"
+        )
+    for host in allow_hosts:
+        if not is_ipv4_or_cidr(host):
+            raise RuntimeError(f"nfs.allow_hosts 含非法 IPv4 地址或 CIDR: {host}")
 
 
 def check_ntp(cfg, ctx):
@@ -630,10 +649,12 @@ def deploy_yum(cfg, ctx):
 
 
 def deploy_nfs(cfg, ctx):
-    """nfs：装 nfs-utils + rpcbind，导出 data_path，启 rpcbind + nfs。"""
+    """nfs：装 nfs-utils + rpcbind，按 allow_hosts 白名单导出 data_path（root_squash），
+    启 rpcbind + nfs。"""
     ctx.info("=== [nfs] ===")
     check_nfs(cfg, ctx)
     data_path = cfg.get("data_path", "") or ""
+    allow_hosts = str(cfg.get("allow_hosts", "") or "").split()
     exports = "/etc/exports"
 
     # 清理：停服 + 禁用自启 + 移除托管配置（不卸载 nfs-utils/rpcbind，符合清理策略）
@@ -649,13 +670,17 @@ def deploy_nfs(cfg, ctx):
     ctx.run("yum install -y nfs-utils rpcbind")
     ctx.run(f"mkdir -p {data_path}")
     ctx.run(f"chmod +x {data_path}")
-    line = f"{data_path} *(rw,no_root_squash,sync,no_subtree_check) {MARK}\n"
+    # 导出按白名单逐主机下发，root_squash 收敛 root 权限（不用 *(rw,no_root_squash) 通配）
+    export_lines = "".join(
+        f"{data_path} {host}(rw,root_squash,sync,no_subtree_check) {MARK}\n"
+        for host in allow_hosts
+    )
     if ctx.dry_run:
-        ctx.info(f"would append to {exports}: {line.strip()}")
+        ctx.info(f"would append to {exports}:\n{export_lines.strip()}")
     else:
         _strip_lines(exports, MARK)
         with open(exports, "a", encoding="utf-8") as fh:
-            fh.write(line)
+            fh.write(export_lines)
     ctx.run("exportfs -r")
     ctx.run("systemctl enable rpcbind")
     ctx.run("systemctl enable nfs")
@@ -818,16 +843,30 @@ def deploy_dns(cfg, ctx):
     _verify_dns_server(bind_ip, domain, ctx, fail_fast=True)
 
 
-def disable_firewall(ctx):
-    """关闭系统防火墙（firewalld / iptables），保证四服务的端口（80/123/53/2049）可通。
+# 各服务的最小端口放行清单（firewalld port 形态）
+SERVICE_PORTS = {
+    "yum": ("80/tcp",),
+    "nfs": ("2049/tcp", "111/tcp", "111/udp"),
+    "ntp": ("123/udp",),
+    "dns": ("53/tcp", "53/udp"),
+}
 
-    作为全局准备步骤：仅 stop + disable（不卸载），与清理策略一致；
-    对应服务不存在时静默跳过（2>/dev/null || true）。
+
+def allow_service_ports(ctx, ports):
+    """按启用服务的最小端口集合放行（firewalld permanent + reload）。
+
+    取代全局停用防火墙的准备步骤：防火墙保持运行，只放行四服务实际需要的
+    端口。firewalld 未运行时仅告警——主机无防火墙或由网络层管控属环境事实，
+    由部署方确认，脚本不越权改动。dry-run 只打印意图。
     """
-    ctx.info("=== [firewall] 关闭防火墙 ===")
-    for svc in ("firewalld", "iptables"):
-        ctx.run(f"systemctl stop {svc} 2>/dev/null || true", check=False)
-        ctx.run(f"systemctl disable {svc} 2>/dev/null || true", check=False)
+    ctx.info("=== [firewall] 最小端口放行 ===")
+    rc, _ = ctx.run("systemctl is-active firewalld", check=False)
+    if rc != 0:
+        ctx.warn("firewalld 未运行：跳过端口放行，请确认主机/网络层已按需放行服务端口")
+        return
+    for port in ports:
+        ctx.run(f"firewall-cmd --permanent --add-port={port}")
+    ctx.run("firewall-cmd --reload")
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +937,13 @@ def main(argv=None):
         return 0
 
     require_root(ctx)
-    disable_firewall(ctx)  # 全局准备：关闭防火墙，确保四服务端口可访问
+    # 全局准备：按启用服务的最小端口集合放行（防火墙保持运行，不再全局停用）
+    enabled_ports = []
+    for key in order:
+        svc_cfg = config.get(key) or {}
+        if svc_cfg.get("enable", False):
+            enabled_ports.extend(SERVICE_PORTS.get(key, ()))
+    allow_service_ports(ctx, enabled_ports)
 
     for key in order:
         fn = REGISTRY.get(key)

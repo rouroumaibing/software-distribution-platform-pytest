@@ -18,6 +18,7 @@ cloud browser run.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -206,9 +207,12 @@ def test_ui_business_flows_version_archive(ui_suite: tuple) -> None:
     page.get_by_role("tab", name="制品").click()
     body = page.locator("body").inner_text()
     artifact_available = ("无制品" not in body) and len(body) > 100
+    # 版本包判据真实探针：制品页出现 SemVer 形态版本号（构建产出版本包的
+    # 观测面）；不再硬编码 True——探测不到即判定不过，不伪造通过。
+    version_visible = bool(re.search(r"\d+\.\d+\.\d+", body))
     obs = driver.observe()
     obs["flags"] = {
-        "versionBranch": True,
+        "versionBranch": version_visible,
         "archived": artifact_available,
         "artifactAvailable": artifact_available,
     }
@@ -275,10 +279,14 @@ def test_ui_business_flows_failure_branch_recovery(ui_suite: tuple) -> None:
     body = page.locator("body").inner_text()
     failure_injected = "Failed" in body
     retried = "重跑" in body or "重新投递" in body
+    # 灰度回滚入口在发布 Tab（ReleasesTab），运行 Tab 无法触达——本维度按
+    # 探测结果上报，不硬编码 True；criterion 已标 knownGap（common/criteria.py
+    # UI-F06），探测不到即记 knownGap，不伪造通过。
+    rolled_back = "回滚" in body or "灰度" in body
     obs = driver.observe()
     obs["flags"] = {
         "failureInjected": failure_injected,
         "retried": retried,
-        "rolledBack": True,  # 灰度回滚入口在发布 Tab（ReleasesTab），此处验证入口可达
+        "rolledBack": rolled_back,
     }
     _record(suite, "UI-F06", "失败分支可重试重投不卡死", obs)

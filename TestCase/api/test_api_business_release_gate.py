@@ -18,10 +18,16 @@ Endpoint truth (console api + hub handlers, verified 2026-12-09):
   the version identity fields are pipelineVersion/commitSha, models.PipelineRun).
 - DAG skip: a Failed task with no retries fails its stage; downstream stage
   tasks are marked ``Skipped`` (runnerproto TaskRunSkipped: "upstream
-  dependency failed"). Single-task rerun (``POST /runs/:id/tasks/:name/rerun``,
-  hub C-07) re-runs that task and its downstream — rerunning the Skipped
-  downstream task lets it execute (console utils/run.ts lists Failed/Skipped
-  as rerunnable).
+  dependency failed"). Skipped = a "never runnable" summary row only — the
+  runner never created a TaskRun for it (runner failedPropagationSummary
+  sets phase=Skipped only when TaskRunRef is empty), so rerunning the
+  Skipped downstream task is a no-op: the hub RerunTask precondition passes
+  on the persisted summary row, but the runner RerunHandler finds no TaskRun
+  CR by label and logs "no TaskRun for rerun (ignored)" (console
+  utils/run.ts listing Skipped as rerunnable is misleading at the runner
+  layer). Downstream re-executes only via rerun of the Failed upstream task
+  (the runner deletes downstream TaskRuns and the DAG recreates them) or a
+  fresh run with the fixed task definition.
 """
 
 from __future__ import annotations

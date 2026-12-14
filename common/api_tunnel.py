@@ -19,6 +19,7 @@ kubectl exec 同一边界逻辑：通道可以绕行，契约断言不绕行。
 
 from __future__ import annotations
 
+import os
 import socket
 import socketserver
 import threading
@@ -29,11 +30,26 @@ import paramiko
 from common.config_models import SshConfig
 
 
+def _host_key_policy() -> paramiko.MissingHostKeyPolicy:
+    """主机密钥策略：默认 RejectPolicy（known_hosts 校验），配置可放宽为 AutoAdd。
+
+    known_hosts 集合（load_system_host_keys 加载 ~/.ssh/known_hosts）之外的主机
+    密钥一律拒绝连接，防跳板链路 MITM 截获凭据；内网临时环境无 known_hosts
+    登记时，经 .env 注入 ``SDP_SSH_AUTOADD_HOSTKEY=true`` 显式放宽为 AutoAdd。
+    """
+    if os.environ.get("SDP_SSH_AUTOADD_HOSTKEY", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        return paramiko.AutoAddPolicy()
+    return paramiko.RejectPolicy()
+
+
 def build_transport(ssh_config: SshConfig) -> paramiko.Transport:
     """按 SshConfig 建 SSH transport（testkit executor 同款直连形态）。"""
     host, port = ssh_config.target
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(_host_key_policy())
     client.connect(
         hostname=host,
         port=port,

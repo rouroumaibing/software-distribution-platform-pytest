@@ -15,14 +15,15 @@ M-3（冷/热构建）与 M-5（Job Created→Running）不在 HTTP 域：
   - M-5 用 kubectl（见本目录 README §M-5）
 
 依赖：requests、PyYAML（pytest 仓既有依赖）；认证走 config.yaml api 段
-（密码 ${VAR} 占位经 .env 注入，与 pytest 用例同源）。
+（密码 ${VAR} 占位经 .env 注入，加载复用 testkit.config.loader，与 pytest
+用例同一语义真源）。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -33,42 +34,22 @@ import requests
 import urllib3
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-_ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+from testkit.config.loader import load_env_file, substitute_placeholders
 
 
 def load_config(root: Path) -> dict[str, Any]:
-    """读 config.yaml + .env 注入（${VAR} / ${VAR:-default}），最小复刻 testkit 语义。"""
-    env: dict[str, str] = {}
-    env_file = root / ".env"
-    if env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                env[key.strip()] = value.strip()
-
-    def _subst(value: str) -> str:
-        return _ENV_PLACEHOLDER.sub(
-            lambda m: env.get(m.group(1), m.group(2) if m.group(2) is not None else ""),
-            value,
-        )
+    """读 config.yaml：.env 注入与 ${VAR}/${VAR:-default} 占位替换复用
+    testkit.config.loader（引号剥离/注释语义与 pytest 用例同一真源；
+    变量缺失且无默认值即报错，不静默吞空）。"""
+    load_env_file(root / ".env")
 
     import yaml
 
     raw = yaml.safe_load((root / "config.yaml").read_text())
-    # 深度替换 ${VAR} 占位（占位只出现在字符串叶子，整树走一遍足够）
-    def _walk(node: Any) -> Any:
-        if isinstance(node, dict):
-            return {k: _walk(v) for k, v in node.items()}
-        if isinstance(node, list):
-            return [_walk(v) for v in node]
-        if isinstance(node, str):
-            return _subst(node)
-        return node
-
-    return _walk(raw)
+    return substitute_placeholders(raw, os.environ)
 
 
 class HubSession:
