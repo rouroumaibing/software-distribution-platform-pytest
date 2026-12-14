@@ -347,6 +347,17 @@ def evidence_writer(api_config: ApiConfig) -> EvidenceWriter:
 
 @pytest.fixture(scope="session")
 def hub_client(api_config: ApiConfig, common_config: CommonConfig) -> HubClient:
+    # 口令兜底（2026-12-14）：SDP_E2E_PASS/config 未配置时经 SSH 从部署节点读回
+    # sdp-platform-secrets 的 admin-password（部署用例随机生成持久化，升级继承）。
+    # SSH 不可达 / Secret 不存在时保持空口令——login 以原错误信息失败，不新增
+    # skip/失败模式；已配置口令时零行为变化。
+    if not api_config.password:
+        from common.platform_secrets import fetch_admin_password
+
+        api_config.password = (
+            fetch_admin_password(_default_ssh_config(), api_config.namespace)
+            or api_config.password
+        )
     client = HubClient(api_config, timeout=common_config.client_timeout)
     client.login()
     return client

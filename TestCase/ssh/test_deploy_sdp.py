@@ -1464,6 +1464,144 @@ def align_sdp_backend_client_secret(
     return executor.execute(f"bash -s <<'REALMSEC'\n{script}REALMSEC\n", timeout=timeout)
 
 
+# 平台 Secret（密文持久化 + 升级继承，2026-12-14）：单 Secret 多 key，ns 同部署 ns。
+# (key, 生成算法, 外部真源标记)：算法经部署节点 openssl 独立随机生成——
+#   hex32 = 恰 32 字节（CREDENTIAL_ENCRYPTION_KEY 的 codec 契约，AES-256）；
+#   base64_32 = gateway token（只走 Secret 通道，不经命令行/values）；
+#   hex16 = admin 口令与 client secret（要过 helm --set / realm JSON / curl，
+#           避开 base64 的 URL/DSN 保留字符）。
+# 继承契约见 ensure_platform_secret docstring；资产清单=docs shared/backup-restore.md。
+PLATFORM_SECRET_NAME = "sdp-platform-secrets"
+PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
+    ("credential-encryption-key", "hex32", ""),
+    ("gateway-token", "base64_32", ""),
+    ("backend-client-secret", "hex32", "backend"),
+    ("admin-password", "hex16", "admin"),
+)
+
+
+def ensure_platform_secret(
+    executor: SSHExecutor,
+    namespace: str,
+    env_backend_secret: str,
+    env_admin_password: str,
+    timeout: float,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Idempotently ensure ``sdp-platform-secrets``; return effective values.
+
+    生成 → 密文持久化 → 升级继承契约（一次生成（uuid 随机）、升级全部继承）：
+    - Secret 不存在 → 各 key 经部署节点 openssl 独立随机生成并 kubectl create
+      （密文持久化进集群 etcd）；杜绝 sdp-token-2026/sdp@12345 类可采值上生产。
+    - 已存在 → 只补缺失 key；生成 key **永不覆写**（升级/重装继承同一值；
+      credential-encryption-key 写过凭据后不可换，列入部署资产清单）。
+    - 外部真源优先（唯一允许覆写的两类 key）：.env 的 SDP_BACKEND_CLIENT_SECRET /
+      SDP_E2E_PASS（api.password）已配置时，backend-client-secret / admin-password
+      每次部署对齐回外部值（等价既有「改 .env 即轮换」契约）；两者皆空 = 生成一次
+      终身持有。
+
+    返回 (values, actions)：values 为 key→明文（供 realm CM 首导字面量与 KC 对齐
+    步骤消费，**不进 evidence**）；actions 为 key→动作（kept/generated/filled/
+    synced-from-env，无值，是唯一进 evidence 的部分）。
+    """
+    plan = [
+        [key, alg, {"backend": env_backend_secret, "admin": env_admin_password}.get(tag, "")]
+        for key, alg, tag in PLATFORM_SECRET_PLAN
+    ]
+    # 单层 heredoc 直连 python3（⚠️ 实测两层嵌套 heredoc 经 bash -c/paramiko exec
+    # 会把内层结束符泄漏进脚本——macOS bash 3.2 复现：bash -c 'bash -s <<A\n
+    # python3 - <<B ... B\nA' 内层 B 行被执行为代码）；与 align_* 的单层
+    # bash -s 先例同型。
+    script = (
+        "import base64, json, subprocess\n"
+        f"NS = {namespace!r}\n"
+        f"NAME = {PLATFORM_SECRET_NAME!r}\n"
+        f"PLAN = json.loads({json.dumps(plan)!r})\n"
+        "ALGS = {\n"
+        "    'hex32': ['openssl', 'rand', '-hex', '32'],\n"
+        "    'base64_32': ['openssl', 'rand', '-base64', '32'],\n"
+        "    'hex16': ['openssl', 'rand', '-hex', '16'],\n"
+        "}\n"
+        "def rand(alg):\n"
+        "    return subprocess.check_output(ALGS[alg], text=True).strip()\n"
+        "try:\n"
+        "    cur = json.loads(subprocess.check_output(\n"
+        "        ['kubectl', '-n', NS, 'get', 'secret', NAME, '-o', 'json'],\n"
+        "        text=True,\n"
+        "    )).get('data', {})\n"
+        "    mode = 'update'\n"
+        "except subprocess.CalledProcessError:\n"
+        "    cur = {}\n"
+        "    mode = 'create'\n"
+        "data = dict(cur)\n"
+        "actions = {}\n"
+        "for key, alg, forced in PLAN:\n"
+        "    if forced:\n"
+        "        b64v = base64.b64encode(forced.encode()).decode()\n"
+        "        if cur.get(key) == b64v:\n"
+        "            actions[key] = 'kept'\n"
+        "        else:\n"
+        "            data[key] = b64v\n"
+        "            actions[key] = 'synced-from-env'\n"
+        "        continue\n"
+        "    if key in cur:\n"
+        "        actions[key] = 'kept'\n"
+        "        continue\n"
+        "    data[key] = base64.b64encode(rand(alg).encode()).decode()\n"
+        "    actions[key] = 'generated' if mode == 'create' else 'filled'\n"
+        "if mode == 'create':\n"
+        "    cmd = ['kubectl', '-n', NS, 'create', 'secret', 'generic', NAME]\n"
+        "    for key, b64v in sorted(data.items()):\n"
+        "        cmd.append('--from-literal=%s=%s' % (key, base64.b64decode(b64v).decode()))\n"
+        "    subprocess.check_call(cmd)\n"
+        "else:\n"
+        "    changed = {k: v for k, v in data.items() if cur.get(k) != v}\n"
+        "    if changed:\n"
+        "        subprocess.check_call(['kubectl', '-n', NS, 'patch', 'secret', NAME,\n"
+        "            '--type', 'merge', '-p', json.dumps({'data': changed})])\n"
+        "print(json.dumps({'name': NAME, 'mode': mode,\n"
+        "                  'keys': sorted(data), 'actions': actions}))\n"
+    )
+    ensure = _run_step(
+        executor,
+        # ⚠️ 定界符必须首尾一致（PENSURE/PENSURE）：实测首尾不一致时 bash 匹配不到
+        # 结束符，heredoc 吃到 EOF、结束符行被 python 当代码执行（NameError）。
+        f"python3 - <<'PENSURE'\n{script}PENSURE\n",
+        DeployEvidence(),
+        timeout,
+    )
+    summary = _parse_json(ensure.stdout)
+    if not summary or sorted(summary.get("keys", [])) != sorted(
+        key for key, _, _ in PLATFORM_SECRET_PLAN
+    ):
+        raise RuntimeError(
+            f"ensure_platform_secret failed: stdout={ensure.stdout.strip()[:200]!r}, "
+            f"stderr={ensure.stderr.strip()[:200]!r}"
+        )
+
+    # 读回 effective 值（独立执行、不经 _run_step——值不落 evidence；hex/base64
+    # 值单行 JSON，末行解析）。realm CM 字面量与 KC 对齐步骤消费。
+    # 单层 heredoc（两层嵌套经 bash -c/paramiko 会泄漏结束符，见上）。
+    read_script = (
+        "import base64, json, subprocess\n"
+        f"NS = {namespace!r}\n"
+        f"NAME = {PLATFORM_SECRET_NAME!r}\n"
+        "out = subprocess.check_output(\n"
+        "    ['kubectl', '-n', NS, 'get', 'secret', NAME, '-o', 'json'], text=True)\n"
+        "data = json.loads(out).get('data', {})\n"
+        "print(json.dumps({k: base64.b64decode(v).decode() for k, v in data.items()}))\n"
+    )
+    read = executor.execute(
+        f"python3 - <<'PSREAD'\n{read_script}PSREAD\n", timeout=timeout
+    )
+    values = _parse_json(read.stdout)
+    if sorted(values) != sorted(key for key, _, _ in PLATFORM_SECRET_PLAN):
+        raise RuntimeError(
+            f"platform secret read-back failed: "
+            f"stdout={read.stdout.strip()[:200]!r}, stderr={read.stderr.strip()[:200]!r}"
+        )
+    return values, summary.get("actions", {})
+
+
 def stock_registry_images(
     executor: SSHExecutor,
     runtime: str,
@@ -3324,10 +3462,11 @@ def _run_deploy_combo(
 
     # 认证必配预检（A-auth）：两端 chart 对 auth.* 必配键 fail-closed（required，
     # 缺任一 helm install 即失败）。在清理/安装前早失败并给出可读原因，而不是
-    # 把空值一路穿透到集群上的 helm install 才爆
+    # 把空值一路穿透到集群上的 helm install 才爆。
+    # adminClientSecret 不在必配清单（2026-12-14）：真源改「.env 优先，Secret 兜底」
+    # ——空时由 ensure_platform_secret 生成并持久化（见 PLATFORM_SECRET_PLAN）。
     for auth_key in (
         "auth.keycloakIssuerUrl",
-        "auth.adminClientSecret",
         "auth.keycloakClientId",
         "auth.keycloakRedirectUri",
     ):
@@ -3618,6 +3757,20 @@ def _run_deploy_combo(
 
     clock.stop("postgres")
 
+    clock.start("platform_secret")
+    # 平台 Secret 幂等确保（sdp-platform-secrets，2026-12-14）：生成→密文持久化→
+    # 升级继承。必须先于组件 helm install（P-9 三组件并行，hub/runner 的
+    # secretKeyRef 都指向本 Secret）。evidence 只记 key 清单与动作，不记值。
+    backend_secret_env = _extra_sets_value(common_config, "auth.adminClientSecret")
+    secret_values, secret_actions = ensure_platform_secret(
+        ssh_executor,
+        namespace,
+        backend_secret_env,
+        api_config.password,
+        ssh_config.wait_command_timeout,
+    )
+    clock.stop("platform_secret")
+
     clock.start("package_verify")
     selected: dict[str, str] = {}
     plans: list[DeployPlan] = []
@@ -3639,12 +3792,21 @@ def _run_deploy_combo(
         # 环境级附加 --set（如云上 storageClass 覆盖）：与固定两键同型追加
         for extra in common_config.helm_extra_sets.split():
             plan.helm_sets.extend(("--set", extra))
-        if component == "hub" and api_config.password:
-            # realm 管理口令单源（2026-12-09）：api.password（← SDP_E2E_PASS，环境变量
-            # 覆盖优先于 .env）经 chart keycloak.adminPassword 种进 master 引导与 realm
-            # 预置——部署与 E2E 消费同一真源。空 = 未配置，落 chart 默认（sdp@12345）。
+        if component == "hub":
+            # 平台 Secret 引用（2026-12-14，生产通道）：三个明文-only 键改经
+            # secretKeyRef 注入，值不进 values/PodSpec（升级继承同一 Secret，
+            # credential-encryption-key 永不轮换）。realm CM 首导字面量与
+            # keycloak.adminPassword 仍需明文 effective 值（--import-realm 只读
+            # JSON，ConfigMap 无 ref 通道）；口令真源=Secret（SDP_E2E_PASS 已配置
+            # 时 ensure 已对齐回外部值），部署与 E2E 仍消费同一真源。
             plan.helm_sets.extend(
-                ("--set", f"keycloak.adminPassword={api_config.password}")
+                (
+                    "--set", f"credentialEncryptionKeyRef.name={PLATFORM_SECRET_NAME}",
+                    "--set", f"gateway.tokenRef.name={PLATFORM_SECRET_NAME}",
+                    "--set", f"auth.adminClientSecretRef.name={PLATFORM_SECRET_NAME}",
+                    "--set", f"auth.adminClientSecret={secret_values['backend-client-secret']}",
+                    "--set", f"keycloak.adminPassword={secret_values['admin-password']}",
+                )
             )
         if component == "hub" and "runner" in prereqs.packages:
             # 版本矩阵 runner key = runner 实际镜像 tag（部署事实注入）：升级对账
@@ -3690,6 +3852,11 @@ def _run_deploy_combo(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
             )
         if component == "runner":
+            # gateway token 成对约束（2026-12-14）：与 hub chart gateway.tokenRef
+            # 指向同一 Secret 同一 key，经 Secret 注入，明文 value 不进 values/PodSpec。
+            plan.helm_sets.extend(
+                ("--set", f"target.authTokenRef.name={PLATFORM_SECRET_NAME}")
+            )
             # rollout 控制器动态命名空间拉取凭据：私有 registry 时 canary/stable
             # PodSpec 注入必需（缺省空 = 公开 registry，见 chart values rollout 段）
             plan.helm_sets.extend(
@@ -3842,38 +4009,38 @@ def _run_deploy_combo(
         )
 
     # realm admin 密码对齐（A-realm-pw）：见 align_realm_admin_password docstring。
-    # 空口令 = 本地开发形态无 E2E 凭据真源，跳过（对齐动作只在配置了口令时执行）。
-    if api_config.password:
-        realm_pw = align_realm_admin_password(
-            ssh_executor,
-            api_config.api_base_url,
-            api_config.password,
-            ssh_config.wait_command_timeout,
-        )
-        assert "verify-login: 200" in realm_pw.stdout, (
-            f"A-realm-pw: realm admin password alignment failed "
-            f"(stdout={realm_pw.stdout.strip()!r}, "
-            f"stderr={realm_pw.stderr.strip()[:200]!r})"
-        )
+    # 口令真源 = sdp-platform-secrets 的 admin-password（2026-12-14：纳入随机生成；
+    # SDP_E2E_PASS 已配置时 ensure 已把该 key 对齐回外部值）。对齐动作恒执行
+    # （ensure 恒产出非空口令，不再有「本地开发形态无真源」分支）。
+    realm_pw = align_realm_admin_password(
+        ssh_executor,
+        api_config.api_base_url,
+        secret_values["admin-password"],
+        ssh_config.wait_command_timeout,
+    )
+    assert "verify-login: 200" in realm_pw.stdout, (
+        f"A-realm-pw: realm admin password alignment failed "
+        f"(stdout={realm_pw.stdout.strip()!r}, "
+        f"stderr={realm_pw.stderr.strip()[:200]!r})"
+    )
 
     # sdp-backend client secret 对齐（A-realm-secret）：见
-    # align_sdp_backend_client_secret docstring。.env 的 SDP_BACKEND_CLIENT_SECRET
-    # = 唯一真源，KC 库内值被幂等收敛回真源（--import-realm 对已存在 realm skip，
-    # 漂移即 hub SA 401）。A-auth 预检已保证该键非空，此处空值守卫仅兜底。
-    backend_secret = _extra_sets_value(common_config, "auth.adminClientSecret")
-    if backend_secret:
-        realm_sec = align_sdp_backend_client_secret(
-            ssh_executor,
-            api_config.api_base_url,
-            api_config.password,
-            backend_secret,
-            ssh_config.wait_command_timeout,
-        )
-        assert "verify: ok" in realm_sec.stdout, (
-            f"A-realm-secret: sdp-backend client secret alignment failed "
-            f"(stdout={realm_sec.stdout.strip()!r}, "
-            f"stderr={realm_sec.stderr.strip()[:200]!r})"
-        )
+    # align_sdp_backend_client_secret docstring。真源 = sdp-platform-secrets 的
+    # backend-client-secret（.env 的 SDP_BACKEND_CLIENT_SECRET 已配置时 ensure 已
+    # 对齐回外部值 =「改 .env 即轮换」语义保留；空 = 生成一次终身持有）。
+    # --import-realm 对已存在 realm skip，KC 库内值被幂等收敛回真源（漂移即 hub SA 401）。
+    realm_sec = align_sdp_backend_client_secret(
+        ssh_executor,
+        api_config.api_base_url,
+        secret_values["admin-password"],
+        secret_values["backend-client-secret"],
+        ssh_config.wait_command_timeout,
+    )
+    assert "verify: ok" in realm_sec.stdout, (
+        f"A-realm-secret: sdp-backend client secret alignment failed "
+        f"(stdout={realm_sec.stdout.strip()!r}, "
+        f"stderr={realm_sec.stderr.strip()[:200]!r})"
+    )
 
     clock.stop("post_verify")
 
@@ -3896,6 +4063,12 @@ def _run_deploy_combo(
             "harbor": harbor_evidence,
             "postgres": asdict(pg_evidence) if pg_evidence is not None else None,
             "platform_gateway": gateway_evidence,
+            # 平台 Secret（sdp-platform-secrets）：只记 key 清单与动作
+            # （kept/generated/filled/synced-from-env），值永不落 evidence。
+            "platform_secret": {
+                "name": PLATFORM_SECRET_NAME,
+                "actions": secret_actions,
+            },
             "monitoring": monitoring_evidence,
             "alert_delivery": alert_delivery_evidence,
             "stock": [asdict(step) for step in stock_steps],

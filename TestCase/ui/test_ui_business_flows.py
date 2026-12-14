@@ -86,6 +86,7 @@ class ConsoleDriver:
 
 @pytest.fixture(scope="module")
 def ui_suite(
+    request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
     common_config: Any,
     api_config: Any,
@@ -106,6 +107,16 @@ def ui_suite(
     web_base_url = common_config.web_base_url
     username = api_config.user
     password = api_config.password
+    if not password:
+        # 口令兜底（2026-12-14）：SDP_E2E_PASS 未配置时经部署节点 SSH 读回
+        # sdp-platform-secrets 的 admin-password；仍不可用则维持原 SKIP 语义。
+        from common.platform_secrets import ADMIN_PASSWORD_KEY, fetch_secret_key
+
+        executor = request.getfixturevalue("deploy_ssh_executor")
+        password = (
+            fetch_secret_key(executor, api_config.namespace, ADMIN_PASSWORD_KEY)
+            or ""
+        )
     if not username or not password:
         pytest.skip("hub credentials not configured (api.user/api.password)")
     suite = ContractSuite(
