@@ -23,17 +23,28 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from testkit.config.loader import ConfigRegistry
+from testkit.config.loader import ConfigRegistry, load_env_file
 
+from common.api_tunnel import ApiTunnel
 from common.clients import HubClient
 from common.config_models import ApiConfig, CommonConfig, SshConfig
 from common.platform_secrets import fetch_admin_password
 
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+
+# .env 注入须先于 ConfigRegistry 占位替换（config.yaml 的 ${SDP_E2E_PASS:-} 从
+# os.environ 解析）；与 conftest 的 load_env_file 同一真源。
+load_env_file(PROJECT_ROOT / ".env")
+
+# --tunnel 监听端口（与 TestCase/api/conftest.py 同语义：本机 127.0.0.1:8443 →
+# 跳板机 → api 域名:443，跳板机侧 hosts 解析）。
+TUNNEL_LISTEN_PORT = 8443
+TUNNEL_REMOTE_PORT = 443
 
 PATTERNS = {
     "shared_token": re.compile(r"SDP_HUB_TOKEN"),
@@ -48,13 +59,12 @@ ARRAY_FIELDS = ("command", "args", "scriptArgs")
 SCALAR_FIELDS = ("scriptPath",)
 
 
-def load_password(api_config: ApiConfig) -> None:
-    """与 conftest hub_client 相同的口令兜底链。"""
+def load_password(api_config: ApiConfig, ssh_config: SshConfig) -> None:
+    """与 conftest hub_client 相同的口令兜底链（SDP_E2E_PASS 缺失时经 SSH 读回
+    sdp-platform-secrets 的 admin-password；ssh_config 由调用方传入——--tunnel
+    时为 TESTKIT_ENV 深合并后的目标环境凭据）。"""
     if api_config.password:
         return
-    fallback = ConfigRegistry(CONFIG_PATH, env="default")
-    fallback.register(["ssh"], SshConfig, fixture_name="ssh_config")
-    ssh_config = fallback.get("ssh_config")
     api_config.password = fetch_admin_password(ssh_config, api_config.namespace) or ""
 
 
@@ -93,6 +103,12 @@ def scan_template(template: dict) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="输出 JSON 报告")
+    parser.add_argument(
+        "--tunnel",
+        action="store_true",
+        help="经跳板机 SSH 隧道访问云上 hub（TestCase/api/conftest.py 同款语义，"
+        "ssh 凭据取 TESTKIT_ENV 对应环境段）",
+    )
     args = parser.parse_args()
 
     registry = ConfigRegistry(
@@ -100,63 +116,90 @@ def main() -> int:
     )
     registry.register(["api"], ApiConfig, fixture_name="api_config")
     registry.register(["common"], CommonConfig, fixture_name="common_config")
+    registry.register(["ssh"], SshConfig, fixture_name="ssh_config")
     api_config = registry.get("api_config")
-    load_password(api_config)
+    ssh_config = registry.get("ssh_config")
+    load_password(api_config, ssh_config)
 
-    client = HubClient(api_config)
-    client.login()
+    tunnel: ApiTunnel | None = None
+    if args.tunnel:
+        parsed = urlparse(api_config.api_base_url)
+        if not parsed.hostname:
+            print(
+                f"api_base_url has no hostname: {api_config.api_base_url}",
+                file=sys.stderr,
+            )
+            return 2
+        tunnel = ApiTunnel(
+            ssh_config,
+            remote_host=parsed.hostname,
+            listen_port=TUNNEL_LISTEN_PORT,
+            remote_port=TUNNEL_REMOTE_PORT,
+        )
+        tunnel.start()
+        api_config.api_base_url = (
+            f"{parsed.scheme}://{parsed.hostname}:{TUNNEL_LISTEN_PORT}"
+            f"{parsed.path.rstrip('/')}"
+        )
 
-    pipelines = client.get("/pipelines") or []
-    if isinstance(pipelines, dict):  # 分页包装兼容
-        pipelines = pipelines.get("items") or pipelines.get("list") or []
+    try:
+        client = HubClient(api_config)
+        client.login()
 
-    report: list[dict] = []
-    counters = {name: 0 for name in PATTERNS}
-    templates_total = 0
+        pipelines = client.get("/pipelines") or []
+        if isinstance(pipelines, dict):  # 分页包装兼容
+            pipelines = pipelines.get("items") or pipelines.get("list") or []
 
-    for pipeline in pipelines:
-        pid = pipeline.get("id")
-        pname = pipeline.get("name", "?")
-        stages = client.get(f"/pipelines/{pid}/stages") or []
-        if isinstance(stages, dict):
-            stages = stages.get("items") or stages.get("list") or []
-        for stage in stages:
-            sid = stage.get("id")
-            templates = client.get(f"/stages/{sid}/tasks") or []
-            if isinstance(templates, dict):
-                templates = templates.get("items") or templates.get("list") or []
-            for template in templates:
-                templates_total += 1
-                hits = scan_template(template)
-                if not hits:
-                    continue
-                hit_names = sorted(hits)
-                for name in hit_names:
-                    counters[name] += 1
-                report.append(
-                    {
-                        "pipeline": pname,
-                        "pipelineId": str(pid),
-                        "stage": stage.get("name", "?"),
-                        "template": template.get("name", "?"),
-                        "templateId": str(template.get("id", "?")),
-                        "hits": hit_names,
-                        "details": hits,
-                    }
-                )
+        report: list[dict] = []
+        counters = {name: 0 for name in PATTERNS}
+        templates_total = 0
 
-    summary = {
-        "pipelines": len(pipelines),
-        "templates": templates_total,
-        "templates_with_hits": len(report),
-        "counters": counters,
-        "verdict": (
-            "快线（残留少）"
-            if counters["shared_token"] <= 10
-            else "慢线（残留多/需观测）"
-        ),
-        "entries": report,
-    }
+        for pipeline in pipelines:
+            pid = pipeline.get("id")
+            pname = pipeline.get("name", "?")
+            stages = client.get(f"/pipelines/{pid}/stages") or []
+            if isinstance(stages, dict):
+                stages = stages.get("items") or stages.get("list") or []
+            for stage in stages:
+                sid = stage.get("id")
+                templates = client.get(f"/stages/{sid}/tasks") or []
+                if isinstance(templates, dict):
+                    templates = templates.get("items") or templates.get("list") or []
+                for template in templates:
+                    templates_total += 1
+                    hits = scan_template(template)
+                    if not hits:
+                        continue
+                    hit_names = sorted(hits)
+                    for name in hit_names:
+                        counters[name] += 1
+                    report.append(
+                        {
+                            "pipeline": pname,
+                            "pipelineId": str(pid),
+                            "stage": stage.get("name", "?"),
+                            "template": template.get("name", "?"),
+                            "templateId": str(template.get("id", "?")),
+                            "hits": hit_names,
+                            "details": hits,
+                        }
+                    )
+
+        summary = {
+            "pipelines": len(pipelines),
+            "templates": templates_total,
+            "templates_with_hits": len(report),
+            "counters": counters,
+            "verdict": (
+                "快线（残留少）"
+                if counters["shared_token"] <= 10
+                else "慢线（残留多/需观测）"
+            ),
+            "entries": report,
+        }
+    finally:
+        if tunnel is not None:
+            tunnel.stop()
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
