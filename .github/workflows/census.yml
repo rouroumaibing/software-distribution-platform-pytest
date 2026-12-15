@@ -1,0 +1,62 @@
+name: census-task-templates
+
+# runner-auth #29 S 步：任务模板脚本存量普查（只读）。
+# 遍历 GET /pipelines → /pipelines/:id/stages → /stages/:id/tasks，扫描模板
+# command/args/scriptArgs/scriptPath 中的 SDP_HUB_TOKEN 残留与迁移信号，
+# 报告直接打印到 job summary。命中 >0 时 job 失败（作为迁移完成门可复用）。
+# 前置：repo secret SDP_E2E_PASS（hub admin 登录口令）。
+# 触发：workflow_dispatch 手动；M 迁移期间可反复触发观察计数收敛。
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: census-task-templates
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  census:
+    name: template script census (read-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        # 与 ci.yml 同清单：脚本依赖 common/*（requests/pydantic/yaml）与
+        # testkit（config loader / platform_secrets）。
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@9afaae8b518c63c22f8cb36ffab8c661d91667c2" \
+            "requests>=2.28" "PyYAML>=6.0" "pydantic>=2.0"
+
+      - name: Run census
+        env:
+          SDP_E2E_PASS: ${{ secrets.SDP_E2E_PASS }}
+        run: |
+          python scripts/census_task_templates.py | tee census-report.txt
+
+      - name: Publish summary
+        if: always()
+        run: |
+          {
+            echo "## 任务模板存量普查报告（#29 S 步）"
+            echo '```'
+            cat census-report.txt 2>/dev/null || echo "(no report produced)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-report
+          path: census-report.txt
+          if-no-files-found: ignore
