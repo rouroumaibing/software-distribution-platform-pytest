@@ -414,6 +414,19 @@ def test_failed_run_task_rerun_starts_new_attempt(
         f"completionTime {before!r} -> {after!r})"
     )
 
+    # 代际归档：rerun 端点把旧代快照写入 task_run_attempts，历史端点可读。
+    # 当前代仍在 /tasks 行里，不进历史 —— 两列表分离（#30）。
+    def _archived() -> bool:
+        body = hub_client.get(
+            f"/runs/{run_id}/tasks/{rerun_pipeline['task_name']}/attempts"
+        )
+        attempts = body.get("attempts") if isinstance(body, dict) else None
+        return isinstance(attempts, list) and len(attempts) >= 1
+
+    WaitHelper(timeout=RERUN_ATTEMPT_TIMEOUT, interval=POLL_INTERVAL).until_true(
+        _archived
+    )
+
 
 def test_rerun_unknown_task_name_is_rejected(
     hub_client: HubClient, rerun_pipeline: dict
@@ -425,3 +438,49 @@ def test_rerun_unknown_task_name_is_rejected(
     assert resp.status_code != 200, (
         f"rerun on unknown task unexpectedly succeeded ({resp.status_code})"
     )
+
+
+def test_task_attempts_empty_before_any_rerun(
+    hub_client: HubClient, rerun_pipeline: dict
+) -> None:
+    """未重跑的任务历史为空（当前态/历史分离：当前仍在 /tasks，不在 attempts）。"""
+    run_id = _trigger_run(hub_client, rerun_pipeline["pipeline"]["id"])
+    body = hub_client.get(
+        f"/runs/{run_id}/tasks/{rerun_pipeline['task_name']}/attempts"
+    )
+    assert isinstance(body, dict) and isinstance(body.get("attempts"), list), (
+        f"attempts contract: expected {{attempts:[...]}} (got {body!r})"
+    )
+    assert body["attempts"] == [], (
+        f"fresh run should have no archived generations (got {body['attempts']!r})"
+    )
+
+
+def test_rerun_revived_run_rejects_second_rerun_with_409(
+    hub_client: HubClient, rerun_pipeline: dict
+) -> None:
+    """rerun 把 Failed/Succeeded CAS 成 Running；并发/第二次 rerun 撞 CAS → 409。"""
+    run_id = _trigger_run(hub_client, rerun_pipeline["pipeline"]["id"])
+    got = _wait_phase(hub_client, run_id, ("Failed",), RUN_FAILED_TIMEOUT)
+    assert got == "Failed", f"run never reached Failed (phase={got})"
+
+    path = f"/runs/{run_id}/tasks/{rerun_pipeline['task_name']}/rerun"
+    code, _ = _dispatch_control_command(hub_client, "POST", path)
+    assert code == 200, f"first rerun should be accepted (got {code})"
+
+    # run 已翻 Running，第二次 rerun 的 CAS(Failed/Succeeded→Running) 必失败。
+    # runner 侧可能很快又把 run 打回 Failed（必败 fixture），因此用紧邻窗口内的
+    # 立即第二次调用；若恰好被 runner 抢先落终态，则跳过（那是合法的新代失败，
+    # 不是 CAS 语义的被测路径）。
+    phase_after_first = _phase(hub_client, run_id)
+    if phase_after_first == "Running":
+        second = hub_client.request("POST", path)
+        assert second.status_code == 409, (
+            f"second rerun on revived Running run should be 409 "
+            f"(got {second.status_code}; phase={phase_after_first})"
+        )
+    else:
+        pytest.skip(
+            f"runner already moved run to {phase_after_first} before second rerun; "
+            "CAS-conflict window closed (not a contract failure)"
+        )
