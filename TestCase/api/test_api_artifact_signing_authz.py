@@ -6,7 +6,8 @@ Design truth: ``shared/runner-auth.md`` §4（授权矩阵）+ hub
 
 Endpoint truth (verified against hub working tree 2026-12-15):
 - ``POST /artifacts/upload-url`` body ``{"key": str, "runId": uuid?}`` →
-  200 ``{data: {url, expiresInSeconds}}``（默认 900s，``ARTIFACT_STORE_URL_EXPIRY``）；
+  200 ``{data: {url, expiresInSeconds}}``（默认 900s，``ARTIFACT_STORE_URL_EXPIRY``；
+  桥接路径额外带 ``deprecated``/``errorCode``/``message`` 弃用信号，#29-W）；
 - ``POST /artifacts/storage-url`` 同矩阵签 GET URL；
 - 授权谓词：runId 有效 → key ∈ 该 run 声明集（resolved produces ∪ consumes）；
   无 runId → key ∈ 全体任务模板声明集（``${PARAM}`` 占位符按段通配匹配，
@@ -42,6 +43,10 @@ pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
 
 # 403-coded authorize 拒绝的稳定 errorCode（KindArtifact module=11 + 403 + seq 5）
 AUTHZ_ERROR_CODE = "ERR.11403005"
+
+# 桥接路径弃用信号（#29-W）：签发成功 200 响应体的自描述 errorCode
+# （KindArtifact module=11 + HTTP 200 桶 + seq 1）
+DEPRECATED_SIGNING_ERROR_CODE = "ERR.11200001"
 
 # 越权 key：随机中段保证不可能命中任何已声明模板的 ${PARAM} 段通配
 UNAUTHORIZED_KEY = (
@@ -223,7 +228,8 @@ def test_upload_url_signs_declared_key_with_expiry(
 
     声明 ``components/e2e-signing-<ns>/${VERSION}/authorized-artifact.tar.gz``
     按 ${PARAM} 段通配命中具体版本段。响应契约：``{url, expiresInSeconds}``
-    （默认 900s）。hub 未配置制品存储 → 503，属环境前提缺失 → SKIP。
+    （默认 900s）+ 桥接弃用信号（``deprecated``/``errorCode``/``message``，
+    runner-auth.md §4，#29-W）。hub 未配置制品存储 → 503，属环境前提缺失 → SKIP。
     """
     response = _signing_post(
         hub_client, "/artifacts/upload-url", {"key": DECLARED_KEY_CONCRETE}
@@ -241,6 +247,14 @@ def test_upload_url_signs_declared_key_with_expiry(
         f"expiresInSeconds={expires!r} not a sane positive int "
         f"(contract: default 900s, cap {EXPIRY_UPPER_BOUND})"
     )
+    # 桥接路径（无 runId）必须带响应级弃用信号（runner-auth.md §4，#29-W）。
+    assert data.get("deprecated") is True, (
+        f"bridge signing response missing deprecation signal: {data}"
+    )
+    assert data.get("errorCode") == DEPRECATED_SIGNING_ERROR_CODE, (
+        f"deprecation errorCode must be {DEPRECATED_SIGNING_ERROR_CODE}: {data}"
+    )
+    assert data.get("message"), f"deprecation migration message missing: {data}"
 
 
 @pytest.mark.mutating
@@ -264,3 +278,10 @@ def test_storage_url_signs_declared_key_with_expiry(
     assert isinstance(expires, int) and 0 < expires <= EXPIRY_UPPER_BOUND, (
         f"expiresInSeconds={expires!r} not a sane positive int"
     )
+    assert data.get("deprecated") is True, (
+        f"bridge signing response missing deprecation signal: {data}"
+    )
+    assert data.get("errorCode") == DEPRECATED_SIGNING_ERROR_CODE, (
+        f"deprecation errorCode must be {DEPRECATED_SIGNING_ERROR_CODE}: {data}"
+    )
+    assert data.get("message"), f"deprecation migration message missing: {data}"
