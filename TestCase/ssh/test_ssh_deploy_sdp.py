@@ -1524,7 +1524,9 @@ def ensure_runner_enroll_secret(
     凭据。本步在 runner helm 段之前幂等编排四步（单层 heredoc，与
     align_realm_admin_password 同型）：
 
-    1. KC sdp realm password grant（client_id=sdp-console）取用户 JWT；
+    1. hub BFF 登录（POST /api/v1/auth/login，console 同款请求）建 hub 会话
+       —— /api/v1 的 Bearer 通道只认 azp=sdp-backend（KeycloakResourceClientID），
+       sdp-console 直发 JWT 不在其上，会话 cookie 是唯一可用的用户侧凭据形态；
     2. GET /api/v1/targets 查重——target 行不存在才 POST（已存在放行，幂等）；
     3. POST /targets/:id/join-bundle 取一次性 enrollToken（24h 单次），
        并校验 console 注册弹窗消费的字段（gatewayUrl/caFingerprint/apiBaseUrl
@@ -1533,7 +1535,8 @@ def ensure_runner_enroll_secret(
        不动其他 key；升级继承契约保留）。
 
     明文不出现在 evidence：join-bundle 响应只落节点 shell 变量与 /tmp 文件
-    （0600，用后即删），命令串与 stdout 均只含动作标记——不依赖 mask_secrets。
+    （0600，用后即删），会话 cookie jar 同为节点 /tmp 文件（curl 默认 0600，
+    trap EXIT 清理），命令串与 stdout 均只含动作标记——不依赖 mask_secrets。
     join-bundle 需要 hub HUB_PUBLIC_URL 已配置（缺配置 501 = 部署编排失败，
     fail-fast 而非静默降级）。
     """
@@ -1548,19 +1551,21 @@ def ensure_runner_enroll_secret(
         f"API={shlex.quote(root)}\n"
         f"NS={shlex.quote(namespace)}\n"
         f"SECRET={shlex.quote(PLATFORM_SECRET_NAME)}\n"
+        "JAR=/tmp/sdp-sess.jar\n"
+        "trap 'rm -f \"$JAR\" /tmp/sdp-login.json' EXIT\n"
         'pick_id() { TNAME="$TNAME" python3 -c '
         "'import sys,json,os\n"
         "d=json.load(sys.stdin).get(\"data\") or {}\n"
         "items=d.get(\"items\") or []\n"
         "print(next((t[\"id\"] for t in items if t.get(\"name\")==os.environ[\"TNAME\"]), \"\"))'; }\n"
-        "get_token() { curl -sk --max-time 10 -X POST "
-        '"$API/keycloak/realms/sdp/protocol/openid-connect/token" '
-        "-d grant_type=password -d client_id=sdp-console "
-        '-d username=admin -d password="$1" | python3 -c '
-        '\'import sys,json;print(json.load(sys.stdin).get("access_token",""))\'; }\n'
-        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
-        '[ -n "$TOKEN" ] || { echo "HUB-TOKEN-FAIL"; exit 1; }\n'
-        "LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        "hub_login() { curl -sk --max-time 10 -o /tmp/sdp-login.json -w '%{http_code}' "
+        "-c \"$JAR\" -H \"Content-Type: application/json\" "
+        "-d \"{\\\"username\\\":\\\"admin\\\",\\\"password\\\":\\\"$1\\\"}\" "
+        "\"$API/api/v1/auth/login\"; }\n"
+        f"CODE=$(hub_login {shlex.quote(admin_password)})\n"
+        '[ "$CODE" = "200" ] && grep -q sdp_sess "$JAR" || '
+        '{ echo "HUB-LOGIN-FAIL"; exit 1; }\n'
+        "LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
         '"$API/api/v1/targets?pageSize=1000")\n'
         'TID=$(printf "%s" "$LIST" | pick_id)\n'
         "if [ -z \"$TID\" ]; then\n"
@@ -1569,19 +1574,19 @@ def ensure_runner_enroll_secret(
         "\"vendor\":\"sdp\",\"region\":\"deploy\",\"targetKind\":\"k8s\","
         '"accessMode":"agent"}))\')\n'
         "  CREATE=$(curl -sk --max-time 10 -o /tmp/sdp-target-create.json "
-        "-w '%{http_code}' -X POST -H \"Authorization: Bearer $TOKEN\" "
+        "-w '%{http_code}' -X POST -b \"$JAR\" "
         "-H \"Content-Type: application/json\" -d \"$BODY\" "
         "\"$API/api/v1/targets\")\n"
         "  rm -f /tmp/sdp-target-create.json\n"
         "  [ \"$CREATE\" = \"200\" ] || [ \"$CREATE\" = \"201\" ] || "
         '{ echo "TARGET-CREATE-FAIL($CREATE)"; exit 1; }\n'
-        "  LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        "  LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
         '"$API/api/v1/targets?pageSize=1000")\n'
         '  TID=$(printf "%s" "$LIST" | pick_id)\n'
         "fi\n"
         '[ -n "$TID" ] || { echo "TARGET-ID-FAIL"; exit 1; }\n'
         "RESP=$(curl -sk --max-time 10 -X POST "
-        "-H \"Authorization: Bearer $TOKEN\" "
+        "-b \"$JAR\" "
         "\"$API/api/v1/targets/$TID/join-bundle\")\n"
         'ET=$(printf "%s" "$RESP" | python3 -c '
         "'import sys,json\n"
@@ -1612,14 +1617,17 @@ def probe_runner_online(
     """Single-shot probe: console-same API view of one target's runner liveness.
 
     A-runner-online 探针（RUNNER-ENROLL-ONLY-2026-12-16 ③段）：与 console 接入
-    管理页同款请求（GET /api/v1/targets，KC Bearer JWT），解析 target 行的
+    管理页同款请求（hub BFF 登录建 sdp_sess 会话 → GET /api/v1/targets 带
+    session cookie；/api/v1 的 Bearer 通道只认 azp=sdp-backend，sdp-console
+    直发 JWT 不在其上），解析 target 行的
     status 与 lastHeartbeatAt。期望值来源 = hub models TargetStatusOnline
     （status=="online"）+ runner 心跳 15s 节奏（client.go:327）与
     e2e-verify.sh:55 的 120s 新鲜窗口先例。轮询（重试节奏）在 pytest 侧做，
     本函数只跑一轮探针——单次 SSH 命令远小于 wait_command_timeout。
 
-    明文纪律：KC JWT 只落节点 shell 变量；stdout 只含动作标记与
-    status/age 数字，不含 token 与响应原文。
+    明文纪律：登录密码经 hub_login "$1" 传入（与全文件约定一致）；
+    cookie jar 与登录响应只落节点 /tmp 文件（0600，trap EXIT 清理）；
+    stdout 只含动作标记与 status/age 数字，不含凭据与响应原文。
     """
     root = api_base_url.rstrip("/")
     root = root.removesuffix("/api/v1")
@@ -1627,14 +1635,16 @@ def probe_runner_online(
         "set -e\n"
         f"TNAME={shlex.quote(target_name)}\n"
         f"API={shlex.quote(root)}\n"
-        "get_token() { curl -sk --max-time 10 -X POST "
-        '"$API/keycloak/realms/sdp/protocol/openid-connect/token" '
-        "-d grant_type=password -d client_id=sdp-console "
-        '-d username=admin -d password="$1" | python3 -c '
-        '\'import sys,json;print(json.load(sys.stdin).get("access_token",""))\'; }\n'
-        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
-        '[ -n "$TOKEN" ] || { echo "HUB-TOKEN-FAIL"; exit 1; }\n'
-        "LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        "JAR=/tmp/sdp-sess.jar\n"
+        "trap 'rm -f \"$JAR\" /tmp/sdp-login.json' EXIT\n"
+        "hub_login() { curl -sk --max-time 10 -o /tmp/sdp-login.json -w '%{http_code}' "
+        "-c \"$JAR\" -H \"Content-Type: application/json\" "
+        "-d \"{\\\"username\\\":\\\"admin\\\",\\\"password\\\":\\\"$1\\\"}\" "
+        "\"$API/api/v1/auth/login\"; }\n"
+        f"CODE=$(hub_login {shlex.quote(admin_password)})\n"
+        '[ "$CODE" = "200" ] && grep -q sdp_sess "$JAR" || '
+        '{ echo "HUB-LOGIN-FAIL"; exit 1; }\n'
+        "LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
         '"$API/api/v1/targets?pageSize=1000")\n'
         'RESULT=$(printf "%s" "$LIST" | TNAME="$TNAME" python3 -c '
         "'import sys,json,os,datetime\n"
@@ -1656,7 +1666,7 @@ def probe_runner_online(
     )
     r = executor.execute(f"bash -s <<'PROBE'\n{script}PROBE\n", timeout=timeout)
     out = (r.stdout or "").strip()
-    # 输出契约：RUNNER-MISSING | status=<s> age=<n> | HUB-TOKEN-FAIL（脚本 fail-fast）
+    # 输出契约：RUNNER-MISSING | status=<s> age=<n> | HUB-LOGIN-FAIL（脚本 fail-fast）
     if out == "RUNNER-MISSING":
         return "RUNNER-MISSING", -1
     if out.startswith("status="):
@@ -4306,7 +4316,7 @@ def _run_deploy_combo(
     # （commit_deployment）→ ③ GET /targets 查状态。期望值来源 = hub models
     # TargetStatusOnline（status=="online"）+ runner 心跳 15s（client.go:327）；
     # 轮询窗 120s = e2e-verify.sh:55 心跳新鲜窗口先例（D-1 默认，真集群首跑采证）。
-    # 认证类失败（HUB-TOKEN-FAIL）不会自愈 → fail-fast 不耗轮询窗。
+    # 认证类失败（HUB-LOGIN-FAIL）不会自愈 → fail-fast 不耗轮询窗。
     runner_status, hb_age = "PROBE-FAIL", -1
     probe_deadline = time.monotonic() + 120.0
     while True:
@@ -4318,7 +4328,7 @@ def _run_deploy_combo(
             ssh_config.wait_command_timeout,
         )
         runner_online = runner_status == "status=online" and 0 <= hb_age <= 120
-        if runner_online or runner_status in ("HUB-TOKEN-FAIL", "PROBE-FAIL"):
+        if runner_online or runner_status in ("HUB-LOGIN-FAIL", "PROBE-FAIL"):
             break
         if time.monotonic() >= probe_deadline:
             break
