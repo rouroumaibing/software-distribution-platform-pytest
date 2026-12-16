@@ -37,7 +37,10 @@ default:
       pv_name: sdp-artifacts-nfs
 
   api:                              # hub API 与浏览器访问
-    api_base_url: "https://www.sdpworkflow.com/api/v1"
+    # SDP_API_BASE_URL 覆盖用于本地 kind 环境（port-forward → envoy pod:
+    # 443 主路径经 cloud-provider-kind 的 LB 代理，Docker Desktop 下 TLS
+    # 握手不稳；pod 直连路径 100% 稳定）。缺省=云上域名，语义不变。
+    api_base_url: "${SDP_API_BASE_URL:-https://www.sdpworkflow.com/api/v1}"
     verify_tls: false
     user: "admin"
     # 口令真源（2026-12-14）：SDP_E2E_PASS 环境变量覆盖优先于 .env（loader 不覆盖已存在
