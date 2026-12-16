@@ -1,8 +1,8 @@
-# test_sdp_alert_rules.py 设计文档
+# test_ssh_alert_rules.py 设计文档
 
 ## 1. 目的与定位
 
-平台告警集成链路的**集群侧消费验证**（告警门控第二层）：PrometheusRule 下发 ≠ 被评估，ServiceMonitor 创建 ≠ 被抓取，告警 POST ≠ 被 Alertmanager 接收——本文件三条用例把每一步的"实际消费"落成可判定断言。第一层（规则文件语法/行为，本地 promtool）见 `test_ops_scripts.py`。
+平台告警集成链路的**集群侧消费验证**（告警门控第二层）：PrometheusRule 下发 ≠ 被评估，ServiceMonitor 创建 ≠ 被抓取，告警 POST ≠ 被 Alertmanager 接收——本文件三条用例把每一步的"实际消费"落成可判定断言。第一层（规则文件语法/行为，本地 promtool）见 `test_ssh_ops_scripts.py`。
 
 ## 2. 被测链路
 

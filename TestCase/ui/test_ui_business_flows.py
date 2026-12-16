@@ -147,7 +147,7 @@ def _record(suite: Any, case_id: str, name: str, observation: dict[str, Any]) ->
 # ------------------------------------------------------------ 六场景用例
 
 
-def test_ui_business_flows_component_env_visible(ui_suite: tuple) -> None:
+def test_component_and_env_created_via_ui_become_visible(ui_suite: tuple) -> None:
     """UI-F01：UI 建组件与对接环境后在树/列表可见可选。"""
     suite, driver = ui_suite
     suffix = uuid.uuid4().hex[:6]
@@ -170,7 +170,7 @@ def test_ui_business_flows_component_env_visible(ui_suite: tuple) -> None:
     _record(suite, "UI-F01", "组件与环境经 UI 创建后可见", obs)
 
 
-def test_ui_business_flows_daily_pipeline_green(ui_suite: tuple) -> None:
+def test_pipeline_run_reaches_succeeded_and_log_visible(ui_suite: tuple) -> None:
     """UI-F02：编排/触发/监控/日志，阶段卡全绿（knownGap 判据）。"""
     suite, driver = ui_suite
     page = driver.page
@@ -198,7 +198,7 @@ def test_ui_business_flows_daily_pipeline_green(ui_suite: tuple) -> None:
     _record(suite, "UI-F02", "日常流水线编排触发监控日志", obs)
 
 
-def test_ui_business_flows_version_archive(ui_suite: tuple) -> None:
+def test_build_output_version_package_lands_in_artifact_library(ui_suite: tuple) -> None:
     """UI-F03：构建产出版本包进入制品库可复用。"""
     suite, driver = ui_suite
     page = driver.page
@@ -219,7 +219,7 @@ def test_ui_business_flows_version_archive(ui_suite: tuple) -> None:
     _record(suite, "UI-F03", "版本归档进入制品库", obs)
 
 
-def test_ui_business_flows_version_transfer(ui_suite: tuple) -> None:
+def test_trigger_dialog_version_picker_consumes_artifact_library_version(ui_suite: tuple) -> None:
     """UI-F04：触发弹窗版本 picker 消费制品库版本包（B-20 最小版）。"""
     suite, driver = ui_suite
     page = driver.page
@@ -242,7 +242,7 @@ def test_ui_business_flows_version_transfer(ui_suite: tuple) -> None:
     _record(suite, "UI-F04", "转测消费制品库版本包", obs)
 
 
-def test_ui_business_flows_prod_gate_multi_env(ui_suite: tuple) -> None:
+def test_prod_release_multi_target_selection_fans_out_multiple_runs(ui_suite: tuple) -> None:
     """UI-F05：生产流水线审批门禁 + 多目标勾选发布（N1 新 UI 的 UI 级验收）。"""
     suite, driver = ui_suite
     page = driver.page
@@ -269,7 +269,7 @@ def test_ui_business_flows_prod_gate_multi_env(ui_suite: tuple) -> None:
     _record(suite, "UI-F05", "审批门禁后发布多套环境", obs)
 
 
-def test_ui_business_flows_failure_branch_recovery(ui_suite: tuple) -> None:
+def test_failed_run_exposes_retry_and_rollback_entries(ui_suite: tuple) -> None:
     """UI-F06：失败→重试/重投/Skipped 传播→恢复（knownGap 判据，红/绿双跑）。"""
     suite, driver = ui_suite
     page = driver.page

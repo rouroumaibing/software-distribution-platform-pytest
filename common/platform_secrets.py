@@ -1,6 +1,6 @@
 """Read-back helpers for the platform secret (sdp-platform-secrets).
 
-部署用例（TestCase/ssh/test_deploy_sdp.py::ensure_platform_secret）在部署节点
+部署用例（TestCase/ssh/test_ssh_deploy_sdp.py::ensure_platform_secret）在部署节点
 随机生成平台 Secret 并持久化进集群（升级继承、生成 key 永不覆写）；api/ui
 用例的口令兜底 = 经 SSH 在部署节点上 kubectl 读回 key 值。只读；值不落
 evidence、不进配置文件。

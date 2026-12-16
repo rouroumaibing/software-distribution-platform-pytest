@@ -1,4 +1,4 @@
-# ssh 协调框架 HA 冒烟用例（test_sdp_coordination）设计文档
+# ssh 协调框架 HA 冒烟用例（test_ssh_coordination）设计文档
 
 ## 1. 设计目的
 

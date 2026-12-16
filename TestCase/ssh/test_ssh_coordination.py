@@ -9,7 +9,6 @@ cluster 锁在位）、网关可达。自造数据一律 ``coord-smoke-`` 前缀
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import time
@@ -26,7 +25,6 @@ NS = "sdp-workflow"
 HELM_RELEASE = "hub"
 CLAIM_PATH = "/gateway/ws/claims"
 DATA_PREFIX = "coord-smoke-"
-DEFAULT_GATEWAY_TOKEN = "sdp-dev-token-2026"  # hub chart values gateway.token 默认（helm 未覆写时兜底）
 PG_USER = "postgresql"
 PG_DB = "CMDB"
 KUBECTL_TIMEOUT = 60.0
@@ -157,20 +155,20 @@ def coord(
     if not cluster_lock:
         pytest.skip("coordination not enabled: coord_leases cluster lock absent")
 
-    values = executor.execute(
-        f"helm get values {HELM_RELEASE} -n {NS} -o json",
-        timeout=KUBECTL_TIMEOUT,
-    ).stdout.strip()
-    try:
-        gw_token = (json.loads(values).get("gateway") or {}).get("token", "")
-    except json.JSONDecodeError:
-        gw_token = ""
-    token = gw_token or DEFAULT_GATEWAY_TOKEN
-
     target = _psql(executor, pg_pod, "select name from targets order by created_at limit 1;")
     cluster_id = cluster_lock  # cluster 锁 holder=ClusterID（key 是字面量 'cluster'，取 key 得 'cluster' 会让 report 全 409）
     if not target or not cluster_id:
         pytest.skip(f"no claimable target or clusterId: target={target!r} clusterId={cluster_id!r}")
+
+    # per-target 凭据是 gateway 的唯一机器身份：claim Bearer 取目标行
+    # runner_credential（运行时探测，缺一 skip（不猜），与探针原则一致）。
+    token = _psql(
+        executor,
+        pg_pod,
+        f"select runner_credential from targets where name='{target}' limit 1;",
+    )
+    if not token:
+        pytest.skip(f"target {target!r} has no per-target credential (runner never enrolled)")
 
     yield {
         "executor": executor,

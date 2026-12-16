@@ -1,4 +1,4 @@
-# test_install_k8s.py 设计文档
+# test_ssh_install_k8s.py 设计文档
 
 ## 设计目的
 

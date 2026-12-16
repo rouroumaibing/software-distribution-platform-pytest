@@ -19,8 +19,8 @@
 |---|---|---|---|
 | `harbor.sdpworkflow.com/sdp/software-distribution-platform-{hub,console,runner}:<ver>` | 三组件 Deployment | 各组件包 `images/<name>-<tag>.tar`，部署时 load→tag→push 进环境 registry | 三仓 `build/<comp>/build.sh` |
 | `harbor.sdpworkflow.com/sdp/keycloak:26.7.4` | keycloak（vendor 子 chart） | hub 包 `images/keycloak-<tag>.tar` | 子 chart `values.yaml` image 块（build.sh 解析，不写死） |
-| `harbor.sdpworkflow.com/sdp/postgres:16-alpine` | hub 内嵌 PG manifest | `ensure_registry_image`：pull 探针 miss 时 load 节点兜底 tar `/root/sdp/postgres_16-alpine.tar` → tag → push 环境 registry（2026-12-10 已备进 Harbor；**fresh 节点首次部署时该 tar 是唯一来源**） | `test_deploy_sdp.py` `PG_IMAGE_TAR` 常量 |
-| harbor 全家桶 ×6：`sdp-2026/bitnamilegacy/harbor-{core,jobservice,portal,registry,registryctl,adapter-trivy}:2.13.2-debian-12-r*` @ SWR | harbor chart（registry-local/remote 组合） | **环境预配置**（2026-10 装环境时备入 SWR sdp-2026），不随 SDP 包备货；`image.repository` 只写 `bitnamilegacy/<name>`，`global.imageRegistry` 统一拼 | `test_deploy_sdp.py:198-232` |
+| `harbor.sdpworkflow.com/sdp/postgres:16-alpine` | hub 内嵌 PG manifest | `ensure_registry_image`：pull 探针 miss 时 load 节点兜底 tar `/root/sdp/postgres_16-alpine.tar` → tag → push 环境 registry（2026-12-10 已备进 Harbor；**fresh 节点首次部署时该 tar 是唯一来源**） | `test_ssh_deploy_sdp.py` `PG_IMAGE_TAR` 常量 |
+| harbor 全家桶 ×6：`sdp-2026/bitnamilegacy/harbor-{core,jobservice,portal,registry,registryctl,adapter-trivy}:2.13.2-debian-12-r*` @ SWR | harbor chart（registry-local/remote 组合） | **环境预配置**（2026-10 装环境时备入 SWR sdp-2026），不随 SDP 包备货；`image.repository` 只写 `bitnamilegacy/<name>`，`global.imageRegistry` 统一拼 | `test_ssh_deploy_sdp.py:198-232` |
 | harbor 依赖 ×3：`sdp-2026/bitnami/{nginx:1.29.1,postgresql:17.5.0,redis:8.2.0}-debian-12-r*` @ SWR | harbor chart（ingress/自带 PG/redis） | 同上（环境预配置） | 同上 |
 
 > harbor 全家桶是当前唯一「钉死 SWR 且不入包」的部署面镜像组：换 SWR 租户或
@@ -30,7 +30,7 @@
 
 | 镜像 | 消费方 | 来源 |
 |---|---|---|
-| `docker.io/library/busybox:1.37` | 部署用例内嵌 harbor-ca-trust DaemonSet（节点信任 harbor CA 的探针容器） | `test_deploy_sdp.py:387` 内嵌 manifest；节点缓存 / SWR docker.io 加速器命中（library/*） |
+| `docker.io/library/busybox:1.37` | 部署用例内嵌 harbor-ca-trust DaemonSet（节点信任 harbor CA 的探针容器） | `test_ssh_deploy_sdp.py:387` 内嵌 manifest；节点缓存 / SWR docker.io 加速器命中（library/*） |
 
 ## C 类：测试与业务用例
 

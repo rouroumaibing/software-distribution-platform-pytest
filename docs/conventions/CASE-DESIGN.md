@@ -39,6 +39,10 @@ UI 只证明「人能走通」，组合穷举归 API 层。
 
 全链路场景用例（一个模块对应一份 `design/<层>/<同名>.md` 设计文档）以模块名承载场景，函数名允许只含对象与预期（如 `test_deploy_sdp`）；命名公式约束新增用例，存量不改名（文件名 / 设计文档 / 证据键已绑定）。
 
+### 命名 lint gate
+
+公式与词表由 `scripts/check_test_naming.py` 机械执行，CI（`.github/workflows/ci.yml`）在 ruff 步骤后挂载，本地可直接运行。规则三级：硬失败（非 snake_case ASCII / 双下划线 / 长度 >72 / 同名 `and` ≥2 / 模糊词黑名单 `green`、`works`、`ok` 等）、警告不失败（长度 >50、函数名以去层前缀后的模块特征段开头即前缀冗余、结尾不含动词词表动词）、基线豁免（`scripts/test_naming_baseline.txt` 登记存量硬违规，逐条烧名后删行；新增违规不豁免即 CI 红）。`converges` 在动词词表内保留；`local`/`remote` 是部署组合的代码值域词形（`combo_token` / journal 文件名共用），不属命名 lint 管辖。
+
 ### 动词词表
 
 全仓统一，不混用 check_ / verify_ / assert_：
@@ -94,3 +98,10 @@ gitignored 的 `.env`；字段映射与注释即权威说明）。`default.ssh` 
 且全程无任何报错提示。
 
 前置不满足时相关 fixture 明确 SKIP，不产生假绿。
+
+## 变更历史
+
+| 日期 | 变更 | 缘由 |
+|---|---|---|
+| 2026-12-16 | ssh 目录 6 个存量用例文件统一改名 `test_ssh_*`（alert_rules / coordination / deploy_sdp / install_k8s / linux_basic_services / ops_scripts），`docs/design/ssh/` 同名设计文档与全部交叉引用同步；api 用例 `test_upload_url_with_unknown_run_uuid_is_rejected` → `test_upload_url_with_unknown_run_uuid_is_403`（实际断言 403 + ERR.11403005，与同组 `is_400`/`is_403` 命名对齐）。属「存量不改名」的一次性例外裁定 | 存量文件名前缀三风格并存（`test_ssh_` / `test_sdp_` / 无前缀），命名公式在存量上失真；证据基线为运行时产物可重跑再生，绑定成本已同步清偿 |
+| 2026-12-16 | 命名 lint gate 落地：新增 `scripts/check_test_naming.py`（硬规则 + 警告 + 基线豁免 + `--emit-baseline`）与 `scripts/test_naming_baseline.txt`（存量硬违规 7 条快照），CI `ci.yml` ruff 步骤后挂载；UI 六条用例函数去文件名冗余前缀改名（判分绑定 `criteria.py` UI-Fxx ID 与函数名解耦，已核实）；deploy 矩阵函数名维持 `local`/`remote` 不改 | 用户三拍板：① lint 先行（gate 防新增劣化是根因，改名跟上）；② `converges` 保留词表；③ deploy 矩阵经 git 考古裁定——`local`/`remote` 词形系 2026-12-01 用户裁定且为 `combo_token`/journal 代码值域真源词表，parametrize→具名系 2026-12-04 配置裁撤拍板（组合排定归代码），换词将制造名字与代码 token 双词表；UI 六条旧名 `green` 命中模糊词黑名单、前缀与文件名重复 |

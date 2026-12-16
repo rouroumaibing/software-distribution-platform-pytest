@@ -56,7 +56,7 @@ def _signing_post(hub_client: HubClient, path: str, payload: dict[str, Any]) -> 
 
 
 @pytest.mark.mutating
-def test_upload_url_with_unknown_run_uuid_is_rejected(
+def test_upload_url_with_unknown_run_uuid_is_403(
     hub_client: HubClient,
 ) -> None:
     """runId 合法但 run 不存在：DeclaredKeys 报错 → 403-coded 拒签（seq 5）。

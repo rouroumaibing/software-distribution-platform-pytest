@@ -2,7 +2,7 @@
 # Install the promtool CLI used by the alerting-rules validation test.
 #
 # promtool ships with Prometheus (single static binary). The test
-# TestCase/ssh/test_ops_scripts.py::test_alerting_rules_yaml_syntax_valid_and_alerts_fire_as_expected
+# TestCase/ssh/test_ssh_ops_scripts.py::test_alerting_rules_yaml_syntax_valid_and_alerts_fire_as_expected
 # needs one of two local backends: docker (pinned prom/prometheus image) or
 # this promtool binary. This script provides the binary path.
 #

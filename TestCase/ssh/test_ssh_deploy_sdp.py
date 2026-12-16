@@ -1493,6 +1493,8 @@ def align_sdp_backend_client_secret(
 #   hex16 = admin 口令与 client secret（要过 helm --set / realm JSON / curl，
 #           避开 base64 的 URL/DSN 保留字符）。
 # 继承契约见 ensure_platform_secret docstring；资产清单=docs shared/backup-restore.md。
+# gateway-token key：存量 Secret 保留该 key 不删（升级继承契约不动存量），
+# 但 hub 不消费——per-target 凭据是唯一机器身份（RUNNER-ENROLL-ONLY-2026-12-16）。
 PLATFORM_SECRET_NAME = "sdp-platform-secrets"
 PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
     ("credential-encryption-key", "hex32", ""),
@@ -1505,6 +1507,89 @@ PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
     # 同值接线由部署方完成（openssl rand -base64 32 等价真源）。
     ("alert-webhook-token", "base64_32", ""),
 )
+
+
+def ensure_runner_enroll_secret(
+    executor: SSHExecutor,
+    api_base_url: str,
+    admin_password: str,
+    target_name: str,
+    namespace: str,
+    timeout: float,
+) -> SSHResult:
+    """Ensure the runner enroll-token Secret before the runner helm install.
+
+    RUNNER-ENROLL-ONLY-2026-12-16：runner chart 消费一次性 enroll token（
+    target.enrollTokenRef → 平台 Secret key=enroll-token），首拨换发 per-target
+    凭据。本步在 runner helm 段之前幂等编排四步（单层 heredoc，与
+    align_realm_admin_password 同型）：
+
+    1. KC sdp realm password grant（client_id=sdp-console）取用户 JWT；
+    2. GET /api/v1/targets 查重——target 行不存在才 POST（已存在放行，幂等）；
+    3. POST /targets/:id/join-bundle 取一次性 enrollToken（24h 单次）；
+    4. kubectl patch Secret 补 enroll-token key（stringData 合并语义，
+       不动其他 key；升级继承契约保留）。
+
+    明文不出现在 evidence：join-bundle 响应只落节点 shell 变量与 /tmp 文件
+    （0600，用后即删），命令串与 stdout 均只含动作标记——不依赖 mask_secrets。
+    join-bundle 需要 hub HUB_PUBLIC_URL 已配置（缺配置 501 = 部署编排失败，
+    fail-fast 而非静默降级）。
+    """
+    root = api_base_url.rstrip("/")
+    root = root.removesuffix("/api/v1")
+    # target 名经环境变量传给节点侧 python（TNAME=... cmd 形态），不经
+    # JSON 字符串插值——引号嵌套面归零；enroll token 只在节点 shell 变量与
+    # /tmp 文件（0600）中存在，命令串与 stdout 均不含明文。
+    script = (
+        "set -e\n"
+        f"TNAME={shlex.quote(target_name)}\n"
+        f"API={shlex.quote(root)}\n"
+        f"NS={shlex.quote(namespace)}\n"
+        f"SECRET={shlex.quote(PLATFORM_SECRET_NAME)}\n"
+        'pick_id() { TNAME="$TNAME" python3 -c '
+        "'import sys,json,os\n"
+        "d=json.load(sys.stdin).get(\"data\") or []\n"
+        "print(next((t[\"id\"] for t in d if t.get(\"name\")==os.environ[\"TNAME\"]), \"\"))'; }\n"
+        "get_token() { curl -sk --max-time 10 -X POST "
+        '"$API/keycloak/realms/sdp/protocol/openid-connect/token" '
+        "-d grant_type=password -d client_id=sdp-console "
+        '-d username=admin -d password="$1" | python3 -c '
+        '\'import sys,json;print(json.load(sys.stdin).get("access_token",""))\'; }\n'
+        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
+        '[ -n "$TOKEN" ] || { echo "HUB-TOKEN-FAIL"; exit 1; }\n'
+        "LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        '"$API/api/v1/targets?pageSize=1000")\n'
+        'TID=$(printf "%s" "$LIST" | pick_id)\n'
+        "if [ -z \"$TID\" ]; then\n"
+        '  BODY=$(TNAME="$TNAME" python3 -c '
+        '\'import json,os;print(json.dumps({"name":os.environ["TNAME"],'
+        "\"vendor\":\"sdp\",\"region\":\"deploy\",\"targetKind\":\"k8s\","
+        '"accessMode":"agent"}))\')\n'
+        "  CREATE=$(curl -sk --max-time 10 -o /tmp/sdp-target-create.json "
+        "-w '%{http_code}' -X POST -H \"Authorization: Bearer $TOKEN\" "
+        "-H \"Content-Type: application/json\" -d \"$BODY\" "
+        "\"$API/api/v1/targets\")\n"
+        "  rm -f /tmp/sdp-target-create.json\n"
+        "  [ \"$CREATE\" = \"200\" ] || [ \"$CREATE\" = \"201\" ] || "
+        '{ echo "TARGET-CREATE-FAIL($CREATE)"; exit 1; }\n'
+        "  LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        '"$API/api/v1/targets?pageSize=1000")\n'
+        '  TID=$(printf "%s" "$LIST" | pick_id)\n'
+        "fi\n"
+        '[ -n "$TID" ] || { echo "TARGET-ID-FAIL"; exit 1; }\n'
+        "RESP=$(curl -sk --max-time 10 -X POST "
+        "-H \"Authorization: Bearer $TOKEN\" "
+        "\"$API/api/v1/targets/$TID/join-bundle\")\n"
+        'ET=$(printf "%s" "$RESP" | python3 -c '
+        '\'import sys,json;print((json.load(sys.stdin).get("data") or {})'
+        '.get("enrollToken",""))\')\n'
+        '[ -n "$ET" ] || { echo "JOIN-BUNDLE-FAIL"; exit 1; }\n'
+        "kubectl -n \"$NS\" patch secret \"$SECRET\" --type merge "
+        "-p \"{\\\"stringData\\\":{\\\"enroll-token\\\":\\\"$ET\\\"}}\" "
+        ">/dev/null\n"
+        "echo enroll-patched\n"
+    )
+    return executor.execute(f"bash -s <<'ENROLL'\n{script}ENROLL\n", timeout=timeout)
 
 
 def ensure_platform_secret(
@@ -2611,6 +2696,10 @@ class DeployPlan:
     chart_dir: str
     namespace: str
     helm_sets: list[str]
+    # runner 专用前置（RUNNER-ENROLL-ONLY-2026-12-16）：commit_deployment 在
+    # helm 段之前消费——hub API 建 target → join-bundle 取一次性 enroll token →
+    # patch 进平台 Secret 的 enroll-token key（chart target.enrollTokenRef 指向它）。
+    enroll_prep: dict[str, str] | None = None
 
 
 @dataclass
@@ -2828,6 +2917,25 @@ def commit_deployment(
 
         helm_args = " ".join(shlex.quote(token) for token in plan.helm_sets)
         helm_args += " --set " + shlex.quote(f"image.imageAddr={evidence.image_ref}")
+        # runner 专用前置（RUNNER-ENROLL-ONLY-2026-12-16）：hub 已部署且 API 可达
+        # 后，先建 target → join-bundle 取一次性 enroll token → patch 进平台
+        # Secret 的 enroll-token key，runner chart 的 target.enrollTokenRef 指向
+        # 该 key。明文不出现在 evidence（见 ensure_runner_enroll_secret docstring）。
+        if plan.enroll_prep:
+            enroll = ensure_runner_enroll_secret(
+                executor,
+                plan.enroll_prep["api_base_url"],
+                plan.enroll_prep["admin_password"],
+                plan.enroll_prep["target_name"],
+                plan.namespace,
+                timeout,
+            )
+            evidence.steps.append(enroll)
+            assert "enroll-patched" in enroll.stdout, (
+                f"runner enroll bootstrap failed "
+                f"(stdout={enroll.stdout.strip()!r}, "
+                f"stderr={enroll.stderr.strip()[:200]!r})"
+            )
         # namespace 先于 helm 就绪（与 env 部署真源 kubectl create ns 同构，幂等化）
         _run_step(
             executor,
@@ -3860,7 +3968,6 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 (
                     "--set", f"credentialEncryptionKeyRef.name={PLATFORM_SECRET_NAME}",
-                    "--set", f"gateway.tokenRef.name={PLATFORM_SECRET_NAME}",
                     "--set", f"auth.adminClientSecretRef.name={PLATFORM_SECRET_NAME}",
                     "--set", f"auth.adminClientSecret={secret_values['backend-client-secret']}",
                     "--set", f"keycloak.adminPassword={secret_values['admin-password']}",
@@ -3911,11 +4018,21 @@ def _run_deploy_combo(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
             )
         if component == "runner":
-            # gateway token 成对约束（2026-12-14）：与 hub chart gateway.tokenRef
-            # 指向同一 Secret 同一 key，经 Secret 注入，明文 value 不进 values/PodSpec。
+            # 一次性 enroll token 注入（RUNNER-ENROLL-ONLY-2026-12-16）：hub 不再
+            # 消费共享 gateway token；runner 首拨消费 enroll token 换发 per-target
+            # 凭据。Secret key=enroll-token 由部署编排（commit_deployment 前置步骤
+            # ensure_runner_enroll_secret）经 hub API 幂等写入（建 target →
+            # join-bundle 取一次性 token → patch Secret），明文不进 values/PodSpec。
             plan.helm_sets.extend(
-                ("--set", f"target.authTokenRef.name={PLATFORM_SECRET_NAME}")
+                ("--set", f"target.enrollTokenRef.name={PLATFORM_SECRET_NAME}")
             )
+            # enroll 编排前置（commit_deployment 消费）：hub API 地址 + admin 口令
+            # 真源 + target 名（chart values target.name 默认 local-dev，部署不覆盖）。
+            plan.enroll_prep = {
+                "api_base_url": api_config.api_base_url,
+                "admin_password": secret_values["admin-password"],
+                "target_name": "local-dev",
+            }
             # rollout 控制器动态命名空间拉取凭据：私有 registry 时 canary/stable
             # PodSpec 注入必需（缺省空 = 公开 registry，见 chart values rollout 段）
             plan.helm_sets.extend(

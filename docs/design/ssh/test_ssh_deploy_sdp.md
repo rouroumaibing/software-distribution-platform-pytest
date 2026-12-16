@@ -1,10 +1,10 @@
-# ssh 部署用例（test_deploy_sdp）设计文档
+# ssh 部署用例（test_ssh_deploy_sdp）设计文档
 
 ## 1. 设计目的
 
 生产发布链「大版本软件包从跳板机工作目录取出 → 镜像推送 → helm 提交 → 集群真实 Ready」缺少用例侧独立验证时，部署正确性只能由执行方自证，无法独立回答「包是否能部署、部署后环境是否正确」。
 
-设计目标：`TestCase/ssh/test_deploy_sdp.py` 在真实跳板机环境上完整执行这条链，用 helm release 与 Pod Ready 证明部署结果；命令执行与状态收敛两阶段分离，失败可归因到具体远端命令。在此之上覆盖发布的全部四种部署形态（自建/外部 DB × 外部/自建 harbor 仓库），并支持断点续跑——重跑时不再重复部署已验证过的组合。
+设计目标：`TestCase/ssh/test_ssh_deploy_sdp.py` 在真实跳板机环境上完整执行这条链，用 helm release 与 Pod Ready 证明部署结果；命令执行与状态收敛两阶段分离，失败可归因到具体远端命令。在此之上覆盖发布的全部四种部署形态（自建/外部 DB × 外部/自建 harbor 仓库），并支持断点续跑——重跑时不再重复部署已验证过的组合。
 
 目标类型：**新功能**（用例层部署验证），复用已有 `SSHExecutor` / `WaitHelper` / conftest fixtures 与三层边界约定（`docs/conventions/CASE-DESIGN.md`）。
 
@@ -38,7 +38,7 @@
 
 ```mermaid
 sequenceDiagram
-    participant T as test_deploy_sdp
+    participant T as test_ssh_deploy_sdp
     participant C as config.yaml
     participant X as SSHExecutor（跳板机）
     participant R as Registry
@@ -423,7 +423,7 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
     {bound, volume_name, access_modes, detail}，产出 A-nfs 断言与 evidence。"""
 ```
 
-**执行链协作总结**（`test_deploy_sdp` 主体的阶段顺序）：
+**执行链协作总结**（`test_ssh_deploy_sdp` 主体的阶段顺序）：
 
 1. `resolve_db_config` / `resolve_registry_targets` 收敛生效连接信息（db_mode=local 的探针地址派生 `postgres.<ns>.svc`，对接 chart 默认 value，不进配置）。
 2. harbor 组合先过 `check_selfhosted_harbor_prerequisites` 三层 guard（bootstrap 仓库取 common 层，鸡生蛋消解）。

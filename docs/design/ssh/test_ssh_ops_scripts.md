@@ -1,6 +1,6 @@
-# test_ops_scripts — 运维脚本验收（backup / cert / alerting）
+# test_ssh_ops_scripts — 运维脚本验收（backup / cert / alerting）
 
-> 用例真源：`TestCase/ssh/test_ops_scripts.py`；脚本真源：hub 仓 `scripts/<comp>/`（随版本包发布）。
+> 用例真源：`TestCase/ssh/test_ssh_ops_scripts.py`；脚本真源：hub 仓 `scripts/<comp>/`（随版本包发布）。
 
 ## 1. 设计目的
 

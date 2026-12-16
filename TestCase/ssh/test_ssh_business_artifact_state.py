@@ -31,7 +31,7 @@ from common.config_models import ApiConfig, SshConfig
 
 pytestmark = [pytest.mark.ssh, pytest.mark.requires_cloud]
 
-SDP_NS = "sdp-workflow"  # 与 test_sdp_alert_rules.py 同真源
+SDP_NS = "sdp-workflow"  # 与 test_ssh_alert_rules.py 同真源
 HUB_TUNNEL_LISTEN_PORT = 8445
 ARTIFACT_LOCAL_ROOT = "/data/artifacts"  # hub chart values.yaml localRoot（真源）
 RUN_POLL_INTERVAL = 5.0

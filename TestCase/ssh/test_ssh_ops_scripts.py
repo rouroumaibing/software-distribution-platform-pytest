@@ -8,7 +8,7 @@ Ops-script assets live in three synchronized copies (2026-12-09 ruling):
 - execution-site copy: env repo (``cert-build/`` is where the CA key lives
   and renewal must run; ``backup/`` is the deploy-node cron site).
 
-Layered assertions (authority-first, mirroring test_linux_basic_services):
+Layered assertions (authority-first, mirroring test_ssh_linux_basic_services):
 
 - copy fidelity (independent): sha256 equality across the three repos for
   every packaged asset — copy drift is THE failure mode of this layout;
