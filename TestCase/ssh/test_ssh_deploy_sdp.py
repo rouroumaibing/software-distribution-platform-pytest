@@ -1526,7 +1526,9 @@ def ensure_runner_enroll_secret(
 
     1. KC sdp realm password grant（client_id=sdp-console）取用户 JWT；
     2. GET /api/v1/targets 查重——target 行不存在才 POST（已存在放行，幂等）；
-    3. POST /targets/:id/join-bundle 取一次性 enrollToken（24h 单次）；
+    3. POST /targets/:id/join-bundle 取一次性 enrollToken（24h 单次），
+       并校验 console 注册弹窗消费的字段（gatewayUrl/caFingerprint/apiBaseUrl
+       非空 + expiresIn=="24h"，joinbundle.go 契约）；
     4. kubectl patch Secret 补 enroll-token key（stringData 合并语义，
        不动其他 key；升级继承契约保留）。
 
@@ -1548,8 +1550,9 @@ def ensure_runner_enroll_secret(
         f"SECRET={shlex.quote(PLATFORM_SECRET_NAME)}\n"
         'pick_id() { TNAME="$TNAME" python3 -c '
         "'import sys,json,os\n"
-        "d=json.load(sys.stdin).get(\"data\") or []\n"
-        "print(next((t[\"id\"] for t in d if t.get(\"name\")==os.environ[\"TNAME\"]), \"\"))'; }\n"
+        "d=json.load(sys.stdin).get(\"data\") or {}\n"
+        "items=d.get(\"items\") or []\n"
+        "print(next((t[\"id\"] for t in items if t.get(\"name\")==os.environ[\"TNAME\"]), \"\"))'; }\n"
         "get_token() { curl -sk --max-time 10 -X POST "
         '"$API/keycloak/realms/sdp/protocol/openid-connect/token" '
         "-d grant_type=password -d client_id=sdp-console "
@@ -1581,8 +1584,15 @@ def ensure_runner_enroll_secret(
         "-H \"Authorization: Bearer $TOKEN\" "
         "\"$API/api/v1/targets/$TID/join-bundle\")\n"
         'ET=$(printf "%s" "$RESP" | python3 -c '
-        '\'import sys,json;print((json.load(sys.stdin).get("data") or {})'
-        '.get("enrollToken",""))\')\n'
+        "'import sys,json\n"
+        "d=json.load(sys.stdin).get(\"data\") or {}\n"
+        "for f in (\"enrollToken\",\"gatewayUrl\",\"caFingerprint\",\"apiBaseUrl\"):\n"
+        "    if not d.get(f):\n"
+        "        print(\"FIELD-FAIL:\"+f); sys.exit(3)\n"
+        "if d.get(\"expiresIn\")!=\"24h\":\n"
+        "    print(\"FIELD-FAIL:expiresIn\"); sys.exit(3)\n"
+        "print(d[\"enrollToken\"])\n"
+        "') || { echo \"$ET\"; exit 1; }\n"
         '[ -n "$ET" ] || { echo "JOIN-BUNDLE-FAIL"; exit 1; }\n'
         "kubectl -n \"$NS\" patch secret \"$SECRET\" --type merge "
         "-p \"{\\\"stringData\\\":{\\\"enroll-token\\\":\\\"$ET\\\"}}\" "
@@ -1590,6 +1600,78 @@ def ensure_runner_enroll_secret(
         "echo enroll-patched\n"
     )
     return executor.execute(f"bash -s <<'ENROLL'\n{script}ENROLL\n", timeout=timeout)
+
+
+def probe_runner_online(
+    executor: SSHExecutor,
+    api_base_url: str,
+    admin_password: str,
+    target_name: str,
+    timeout: float,
+) -> tuple[str, int]:
+    """Single-shot probe: console-same API view of one target's runner liveness.
+
+    A-runner-online 探针（RUNNER-ENROLL-ONLY-2026-12-16 ③段）：与 console 接入
+    管理页同款请求（GET /api/v1/targets，KC Bearer JWT），解析 target 行的
+    status 与 lastHeartbeatAt。期望值来源 = hub models TargetStatusOnline
+    （status=="online"）+ runner 心跳 15s 节奏（client.go:327）与
+    e2e-verify.sh:55 的 120s 新鲜窗口先例。轮询（重试节奏）在 pytest 侧做，
+    本函数只跑一轮探针——单次 SSH 命令远小于 wait_command_timeout。
+
+    明文纪律：KC JWT 只落节点 shell 变量；stdout 只含动作标记与
+    status/age 数字，不含 token 与响应原文。
+    """
+    root = api_base_url.rstrip("/")
+    root = root.removesuffix("/api/v1")
+    script = (
+        "set -e\n"
+        f"TNAME={shlex.quote(target_name)}\n"
+        f"API={shlex.quote(root)}\n"
+        "get_token() { curl -sk --max-time 10 -X POST "
+        '"$API/keycloak/realms/sdp/protocol/openid-connect/token" '
+        "-d grant_type=password -d client_id=sdp-console "
+        '-d username=admin -d password="$1" | python3 -c '
+        '\'import sys,json;print(json.load(sys.stdin).get("access_token",""))\'; }\n'
+        f"TOKEN=$(get_token {shlex.quote(admin_password)})\n"
+        '[ -n "$TOKEN" ] || { echo "HUB-TOKEN-FAIL"; exit 1; }\n'
+        "LIST=$(curl -sk --max-time 10 -H \"Authorization: Bearer $TOKEN\" "
+        '"$API/api/v1/targets?pageSize=1000")\n'
+        'RESULT=$(printf "%s" "$LIST" | TNAME="$TNAME" python3 -c '
+        "'import sys,json,os,datetime\n"
+        "d=json.load(sys.stdin).get(\"data\") or {}\n"
+        "items=d.get(\"items\") or []\n"
+        "t=next((x for x in items if x.get(\"name\")==os.environ[\"TNAME\"]), None)\n"
+        "if not t:\n"
+        "    print(\"RUNNER-MISSING\"); sys.exit(0)\n"
+        "hb=t.get(\"lastHeartbeatAt\") or \"\"\n"
+        "age=-1\n"
+        "try:\n"
+        "    dt=datetime.datetime.fromisoformat(hb.replace(\"Z\",\"+00:00\"))\n"
+        "    age=int((datetime.datetime.now(datetime.timezone.utc)-dt).total_seconds())\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print(\"status=\"+str(t.get(\"status\",\"\"))+\" age=\"+str(age))\n"
+        "')\n"
+        'echo "$RESULT"\n'
+    )
+    r = executor.execute(f"bash -s <<'PROBE'\n{script}PROBE\n", timeout=timeout)
+    out = (r.stdout or "").strip()
+    # 输出契约：RUNNER-MISSING | status=<s> age=<n> | HUB-TOKEN-FAIL（脚本 fail-fast）
+    if out == "RUNNER-MISSING":
+        return "RUNNER-MISSING", -1
+    if out.startswith("status="):
+        status = ""
+        age = -1
+        for part in out.split():
+            if part.startswith("status="):
+                status = part[len("status="):]
+            elif part.startswith("age="):
+                try:
+                    age = int(part[len("age="):])
+                except ValueError:
+                    age = -1
+        return f"status={status}", age
+    return (out or "PROBE-FAIL"), -1
 
 
 def ensure_platform_secret(
@@ -4216,6 +4298,37 @@ def _run_deploy_combo(
         f"A-realm-secret: sdp-backend client secret alignment failed "
         f"(stdout={realm_sec.stdout.strip()!r}, "
         f"stderr={realm_sec.stderr.strip()[:200]!r})"
+    )
+
+    # runner 注册链路端到端验证（A-runner-online，RUNNER-ENROLL-ONLY-2026-12-16
+    # ③段）：console 同款 API 全链路——① join-bundle 取凭证/注册地址
+    # （ensure_runner_enroll_secret，helm 前置）→ ② runner helm 部署消费
+    # （commit_deployment）→ ③ GET /targets 查状态。期望值来源 = hub models
+    # TargetStatusOnline（status=="online"）+ runner 心跳 15s（client.go:327）；
+    # 轮询窗 120s = e2e-verify.sh:55 心跳新鲜窗口先例（D-1 默认，真集群首跑采证）。
+    # 认证类失败（HUB-TOKEN-FAIL）不会自愈 → fail-fast 不耗轮询窗。
+    runner_status, hb_age = "PROBE-FAIL", -1
+    probe_deadline = time.monotonic() + 120.0
+    while True:
+        runner_status, hb_age = probe_runner_online(
+            ssh_executor,
+            api_config.api_base_url,
+            secret_values["admin-password"],
+            plan.enroll_prep["target_name"],
+            ssh_config.wait_command_timeout,
+        )
+        runner_online = runner_status == "status=online" and 0 <= hb_age <= 120
+        if runner_online or runner_status in ("HUB-TOKEN-FAIL", "PROBE-FAIL"):
+            break
+        if time.monotonic() >= probe_deadline:
+            break
+        time.sleep(15.0)
+    assert runner_online, (
+        f"A-runner-online: runner not online via console API "
+        f"(target={plan.enroll_prep['target_name']!r} probe={runner_status!r} "
+        f"heartbeat_age={hb_age}s; chain: join-bundle(secret patch) -> runner "
+        f"dial -> WS heartbeat -> GET /targets; runner pod readiness is "
+        f"asserted separately by A6)"
     )
 
     clock.stop("post_verify")
