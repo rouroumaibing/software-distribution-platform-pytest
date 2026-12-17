@@ -1,7 +1,7 @@
 #!/bin/bash
-# 三仓组件并行构建器（节点侧执行）。
+# 组件并行构建器（节点侧执行）。
 #
-# 与旧串行 build_all.sh 的差异：三仓 build.sh 互不依赖（各自打 buildkitd），
+# 与旧串行 build_all.sh 的差异：各组件 build.sh 互不依赖（各自打 buildkitd），
 # 并行后冷路径墙钟 = 最慢单仓（hub ~61s），不再串行累加（~111s）。
 # 构建完成后把 output/ 产物搬运到包目录（部署用例只认 /root/sdp/*.tar.gz——
 # 历史坑：build.sh 产物落在 <repo>/output/，不搬运则用例永远选不到新包）。
@@ -49,7 +49,14 @@ mkdir -p "${LOGDIR}" "${PACKAGE_DIR}"
 PIDS=()
 NAMES=()
 for comp in "${COMPONENTS[@]}"; do
-  repo="software-distribution-platform-${comp}"
+  # issue #38：runner 执行镜像的构建资产已迁入 hub 仓 build/runner/
+  # （源码 internal/runnerexec + cmd/runner），runner 仓退役；组件名保留
+  # runner（交付包名 / EXEC_IMAGE 契约不变），目录映射到 hub 仓。
+  if [[ "${comp}" == "runner" ]]; then
+    repo="software-distribution-platform-hub"
+  else
+    repo="software-distribution-platform-${comp}"
+  fi
   builddir="${WORKROOT}/${repo}/build/${comp}"
   if [[ ! -f "${builddir}/build.sh" ]]; then
     echo "SKIP: ${builddir}/build.sh 不存在（节点快照缺该仓？）" >&2
@@ -91,7 +98,11 @@ fi
 # 搬运段：产物 cp 进包目录（部署用例的取包路径）
 echo "[copy]  ${PACKAGE_DIR}/"
 for comp in "${COMPONENTS[@]}"; do
-  outdir="${WORKROOT}/software-distribution-platform-${comp}/output"
+  if [[ "${comp}" == "runner" ]]; then
+    outdir="${WORKROOT}/software-distribution-platform-hub/output"
+  else
+    outdir="${WORKROOT}/software-distribution-platform-${comp}/output"
+  fi
   ls "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.gz >/dev/null 2>&1 || {
     echo "产物缺失: ${outdir}/${comp}_${VERSION}_${ARCH}_*.tar.gz" >&2; exit 1; }
   cp -f "${outdir}"/"${comp}"_"${VERSION}"_"${ARCH}"_*.tar.gz "${PACKAGE_DIR}/"

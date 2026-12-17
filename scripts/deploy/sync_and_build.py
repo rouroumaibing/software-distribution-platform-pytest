@@ -3,7 +3,7 @@
 
 固化此前每轮人工执行的链条（format-patch → 上传 → git apply → build →
 cp 产物到 /root/sdp），把「改码 → 云上验证」的机械耗时从分钟级压到一条命令。
-节点侧构建走 scripts/deploy/build_all.sh（三仓并行）。
+节点侧构建走 scripts/deploy/build_all.sh（组件并行）。
 
 凭据与部署用例同源：config.yaml default.ssh + .env 注入（SDP_SSH_CLOUD_PASSWORD）。
 
@@ -31,6 +31,10 @@ from testkit.config.loader import load_env_file
 from testkit.ssh.executor import SSHExecutor
 
 REPO_PREFIX = "software-distribution-platform-"
+
+# issue #38：runner 执行镜像的构建资产与补丁都已迁入 hub 仓，组件名
+# 保留 runner（交付包名 / EXEC_IMAGE 契约不变），补丁与构建目录映射到 hub 仓。
+COMPONENT_REPO = {"runner": "hub"}
 
 
 def _expand(value: str) -> str:
@@ -61,7 +65,7 @@ def format_patches(repos_root: Path, components: list[str], git_range: str,
     """本地各仓 git format-patch；返回 组件 -> 补丁文件列表。"""
     patches: dict[str, list[Path]] = {}
     for comp in components:
-        repo = repos_root / f"{REPO_PREFIX}{comp}"
+        repo = repos_root / f"{REPO_PREFIX}{COMPONENT_REPO.get(comp, comp)}"
         if not (repo / ".git").is_dir():
             raise SystemExit(f"本地仓不存在或非 git 仓: {repo}")
         comp_dir = out_dir / comp
@@ -132,7 +136,7 @@ def main() -> int:
         #    三态幂等检测：正检通过=新补丁 → 应用；反检通过=已应用 → 跳过；
         #    都不通=冲突真失败）
         for comp, files in patches.items():
-            repo_dir = f"{workroot}/{REPO_PREFIX}{comp}"
+            repo_dir = f"{workroot}/{REPO_PREFIX}{COMPONENT_REPO.get(comp, comp)}"
             for patch_file in files:
                 remote = f"{remote_sync}/{comp}-{patch_file.name}"
                 probe = (f"cd {repo_dir} && "

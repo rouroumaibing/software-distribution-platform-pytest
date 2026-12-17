@@ -1509,181 +1509,6 @@ PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def ensure_runner_enroll_secret(
-    executor: SSHExecutor,
-    api_base_url: str,
-    admin_password: str,
-    target_name: str,
-    namespace: str,
-    timeout: float,
-) -> SSHResult:
-    """Ensure the runner enroll-token Secret before the runner helm install.
-
-    RUNNER-ENROLL-ONLY-2026-12-16：runner chart 消费一次性 enroll token（
-    target.enrollTokenRef → 平台 Secret key=enroll-token），首拨换发 per-target
-    凭据。本步在 runner helm 段之前幂等编排四步（单层 heredoc，与
-    align_realm_admin_password 同型）：
-
-    1. hub BFF 登录（POST /api/v1/auth/login，console 同款请求）建 hub 会话
-       —— /api/v1 的 Bearer 通道只认 azp=sdp-backend（KeycloakResourceClientID），
-       sdp-console 直发 JWT 不在其上，会话 cookie 是唯一可用的用户侧凭据形态；
-    2. GET /api/v1/targets 查重——target 行不存在才 POST（已存在放行，幂等）；
-    3. POST /targets/:id/join-bundle 取一次性 enrollToken（24h 单次），
-       并校验 console 注册弹窗消费的字段（gatewayUrl/caFingerprint/apiBaseUrl
-       非空 + expiresIn=="24h"，joinbundle.go 契约）；
-    4. kubectl patch Secret 补 enroll-token key（stringData 合并语义，
-       不动其他 key；升级继承契约保留）。
-
-    明文不出现在 evidence：join-bundle 响应只落节点 shell 变量与 /tmp 文件
-    （0600，用后即删），会话 cookie jar 同为节点 /tmp 文件（curl 默认 0600，
-    trap EXIT 清理），命令串与 stdout 均只含动作标记——不依赖 mask_secrets。
-    join-bundle 需要 hub HUB_PUBLIC_URL 已配置（缺配置 501 = 部署编排失败，
-    fail-fast 而非静默降级）。
-    """
-    root = api_base_url.rstrip("/")
-    root = root.removesuffix("/api/v1")
-    # target 名经环境变量传给节点侧 python（TNAME=... cmd 形态），不经
-    # JSON 字符串插值——引号嵌套面归零；enroll token 只在节点 shell 变量与
-    # /tmp 文件（0600）中存在，命令串与 stdout 均不含明文。
-    script = (
-        "set -e\n"
-        f"TNAME={shlex.quote(target_name)}\n"
-        f"API={shlex.quote(root)}\n"
-        f"NS={shlex.quote(namespace)}\n"
-        f"SECRET={shlex.quote(PLATFORM_SECRET_NAME)}\n"
-        "JAR=/tmp/sdp-sess.jar\n"
-        "trap 'rm -f \"$JAR\" /tmp/sdp-login.json' EXIT\n"
-        'pick_id() { TNAME="$TNAME" python3 -c '
-        "'import sys,json,os\n"
-        "d=json.load(sys.stdin).get(\"data\") or {}\n"
-        "items=d.get(\"items\") or []\n"
-        "print(next((t[\"id\"] for t in items if t.get(\"name\")==os.environ[\"TNAME\"]), \"\"))'; }\n"
-        "hub_login() { curl -sk --max-time 10 -o /tmp/sdp-login.json -w '%{http_code}' "
-        "-c \"$JAR\" -H \"Content-Type: application/json\" "
-        "-d \"{\\\"username\\\":\\\"admin\\\",\\\"password\\\":\\\"$1\\\"}\" "
-        "\"$API/api/v1/auth/login\"; }\n"
-        f"CODE=$(hub_login {shlex.quote(admin_password)})\n"
-        '[ "$CODE" = "200" ] && grep -q sdp_sess "$JAR" || '
-        '{ echo "HUB-LOGIN-FAIL"; exit 1; }\n'
-        "LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
-        '"$API/api/v1/targets?pageSize=1000")\n'
-        'TID=$(printf "%s" "$LIST" | pick_id)\n'
-        "if [ -z \"$TID\" ]; then\n"
-        '  BODY=$(TNAME="$TNAME" python3 -c '
-        '\'import json,os;print(json.dumps({"name":os.environ["TNAME"],'
-        "\"vendor\":\"sdp\",\"region\":\"deploy\",\"targetKind\":\"k8s\","
-        '"accessMode":"agent"}))\')\n'
-        "  CREATE=$(curl -sk --max-time 10 -o /tmp/sdp-target-create.json "
-        "-w '%{http_code}' -X POST -b \"$JAR\" "
-        "-H \"Content-Type: application/json\" -d \"$BODY\" "
-        "\"$API/api/v1/targets\")\n"
-        "  rm -f /tmp/sdp-target-create.json\n"
-        "  [ \"$CREATE\" = \"200\" ] || [ \"$CREATE\" = \"201\" ] || "
-        '{ echo "TARGET-CREATE-FAIL($CREATE)"; exit 1; }\n'
-        "  LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
-        '"$API/api/v1/targets?pageSize=1000")\n'
-        '  TID=$(printf "%s" "$LIST" | pick_id)\n'
-        "fi\n"
-        '[ -n "$TID" ] || { echo "TARGET-ID-FAIL"; exit 1; }\n'
-        "RESP=$(curl -sk --max-time 10 -X POST "
-        "-b \"$JAR\" "
-        "\"$API/api/v1/targets/$TID/join-bundle\")\n"
-        'ET=$(printf "%s" "$RESP" | python3 -c '
-        "'import sys,json\n"
-        "d=json.load(sys.stdin).get(\"data\") or {}\n"
-        "for f in (\"enrollToken\",\"gatewayUrl\",\"caFingerprint\",\"apiBaseUrl\"):\n"
-        "    if not d.get(f):\n"
-        "        print(\"FIELD-FAIL:\"+f); sys.exit(3)\n"
-        "if d.get(\"expiresIn\")!=\"24h\":\n"
-        "    print(\"FIELD-FAIL:expiresIn\"); sys.exit(3)\n"
-        "print(d[\"enrollToken\"])\n"
-        "') || { echo \"$ET\"; exit 1; }\n"
-        '[ -n "$ET" ] || { echo "JOIN-BUNDLE-FAIL"; exit 1; }\n'
-        "kubectl -n \"$NS\" patch secret \"$SECRET\" --type merge "
-        "-p \"{\\\"stringData\\\":{\\\"enroll-token\\\":\\\"$ET\\\"}}\" "
-        ">/dev/null\n"
-        "echo enroll-patched\n"
-    )
-    return executor.execute(f"bash -s <<'ENROLL'\n{script}ENROLL\n", timeout=timeout)
-
-
-def probe_runner_online(
-    executor: SSHExecutor,
-    api_base_url: str,
-    admin_password: str,
-    target_name: str,
-    timeout: float,
-) -> tuple[str, int]:
-    """Single-shot probe: console-same API view of one target's runner liveness.
-
-    A-runner-online 探针（RUNNER-ENROLL-ONLY-2026-12-16 ③段）：与 console 接入
-    管理页同款请求（hub BFF 登录建 sdp_sess 会话 → GET /api/v1/targets 带
-    session cookie；/api/v1 的 Bearer 通道只认 azp=sdp-backend，sdp-console
-    直发 JWT 不在其上），解析 target 行的
-    status 与 lastHeartbeatAt。期望值来源 = hub models TargetStatusOnline
-    （status=="online"）+ runner 心跳 15s 节奏（client.go:327）与
-    e2e-verify.sh:55 的 120s 新鲜窗口先例。轮询（重试节奏）在 pytest 侧做，
-    本函数只跑一轮探针——单次 SSH 命令远小于 wait_command_timeout。
-
-    明文纪律：登录密码经 hub_login "$1" 传入（与全文件约定一致）；
-    cookie jar 与登录响应只落节点 /tmp 文件（0600，trap EXIT 清理）；
-    stdout 只含动作标记与 status/age 数字，不含凭据与响应原文。
-    """
-    root = api_base_url.rstrip("/")
-    root = root.removesuffix("/api/v1")
-    script = (
-        "set -e\n"
-        f"TNAME={shlex.quote(target_name)}\n"
-        f"API={shlex.quote(root)}\n"
-        "JAR=/tmp/sdp-sess.jar\n"
-        "trap 'rm -f \"$JAR\" /tmp/sdp-login.json' EXIT\n"
-        "hub_login() { curl -sk --max-time 10 -o /tmp/sdp-login.json -w '%{http_code}' "
-        "-c \"$JAR\" -H \"Content-Type: application/json\" "
-        "-d \"{\\\"username\\\":\\\"admin\\\",\\\"password\\\":\\\"$1\\\"}\" "
-        "\"$API/api/v1/auth/login\"; }\n"
-        f"CODE=$(hub_login {shlex.quote(admin_password)})\n"
-        '[ "$CODE" = "200" ] && grep -q sdp_sess "$JAR" || '
-        '{ echo "HUB-LOGIN-FAIL"; exit 1; }\n'
-        "LIST=$(curl -sk --max-time 10 -b \"$JAR\" "
-        '"$API/api/v1/targets?pageSize=1000")\n'
-        'RESULT=$(printf "%s" "$LIST" | TNAME="$TNAME" python3 -c '
-        "'import sys,json,os,datetime\n"
-        "d=json.load(sys.stdin).get(\"data\") or {}\n"
-        "items=d.get(\"items\") or []\n"
-        "t=next((x for x in items if x.get(\"name\")==os.environ[\"TNAME\"]), None)\n"
-        "if not t:\n"
-        "    print(\"RUNNER-MISSING\"); sys.exit(0)\n"
-        "hb=t.get(\"lastHeartbeatAt\") or \"\"\n"
-        "age=-1\n"
-        "try:\n"
-        "    dt=datetime.datetime.fromisoformat(hb.replace(\"Z\",\"+00:00\"))\n"
-        "    age=int((datetime.datetime.now(datetime.timezone.utc)-dt).total_seconds())\n"
-        "except Exception:\n"
-        "    pass\n"
-        "print(\"status=\"+str(t.get(\"status\",\"\"))+\" age=\"+str(age))\n"
-        "')\n"
-        'echo "$RESULT"\n'
-    )
-    r = executor.execute(f"bash -s <<'PROBE'\n{script}PROBE\n", timeout=timeout)
-    out = (r.stdout or "").strip()
-    # 输出契约：RUNNER-MISSING | status=<s> age=<n> | HUB-LOGIN-FAIL（脚本 fail-fast）
-    if out == "RUNNER-MISSING":
-        return "RUNNER-MISSING", -1
-    if out.startswith("status="):
-        status = ""
-        age = -1
-        for part in out.split():
-            if part.startswith("status="):
-                status = part[len("status="):]
-            elif part.startswith("age="):
-                try:
-                    age = int(part[len("age="):])
-                except ValueError:
-                    age = -1
-        return f"status={status}", age
-    return (out or "PROBE-FAIL"), -1
-
-
 def ensure_platform_secret(
     executor: SSHExecutor,
     namespace: str,
@@ -2788,10 +2613,10 @@ class DeployPlan:
     chart_dir: str
     namespace: str
     helm_sets: list[str]
-    # runner 专用前置（RUNNER-ENROLL-ONLY-2026-12-16）：commit_deployment 在
-    # helm 段之前消费——hub API 建 target → join-bundle 取一次性 enroll token →
-    # patch 进平台 Secret 的 enroll-token key（chart target.enrollTokenRef 指向它）。
-    enroll_prep: dict[str, str] | None = None
+    # hub 专用（issue #38）：commit_deployment 解包后解析 runner 执行镜像的
+    # 不可变 tag，经 helm --set execImage=... 注入 hub（EXEC_IMAGE，exec 唯一
+    # 通道的部署前提；hub 起的 task Job 拉此镜像）。
+    exec_image: str | None = None
 
 
 @dataclass
@@ -3009,24 +2834,12 @@ def commit_deployment(
 
         helm_args = " ".join(shlex.quote(token) for token in plan.helm_sets)
         helm_args += " --set " + shlex.quote(f"image.imageAddr={evidence.image_ref}")
-        # runner 专用前置（RUNNER-ENROLL-ONLY-2026-12-16）：hub 已部署且 API 可达
-        # 后，先建 target → join-bundle 取一次性 enroll token → patch 进平台
-        # Secret 的 enroll-token key，runner chart 的 target.enrollTokenRef 指向
-        # 该 key。明文不出现在 evidence（见 ensure_runner_enroll_secret docstring）。
-        if plan.enroll_prep:
-            enroll = ensure_runner_enroll_secret(
-                executor,
-                plan.enroll_prep["api_base_url"],
-                plan.enroll_prep["admin_password"],
-                plan.enroll_prep["target_name"],
-                plan.namespace,
-                timeout,
-            )
-            evidence.steps.append(enroll)
-            assert "enroll-patched" in enroll.stdout, (
-                f"runner enroll bootstrap failed "
-                f"(stdout={enroll.stdout.strip()!r}, "
-                f"stderr={enroll.stderr.strip()[:200]!r})"
+        # hub 专用（issue #38）：EXEC_IMAGE = runner 执行镜像不可变 tag（exec 唯一
+        # 通道的部署前提，hub 起 task Job 拉此镜像）。registry 前缀与 hub 自身
+        # 镜像同源（evidence.image_ref 已带 registry/project）。
+        if plan.exec_image:
+            helm_args += " --set " + shlex.quote(
+                f"execImage={plan.registry}/software-distribution-platform-runner:{plan.exec_image}"
             )
         # namespace 先于 helm 就绪（与 env 部署真源 kubectl create ns 同构，幂等化）
         _run_step(
@@ -4039,7 +3852,10 @@ def _run_deploy_combo(
         longname = f"software-distribution-platform-{component}"
         listing = verify_package(ssh_executor, pkg, longname, prereqs.version)
         assert listing.ok, f"A2: tar -tzf failed for {pkg.path}: {listing.stderr.strip()}"
-        assert f"charts/{longname}/" in listing.stdout, f"A2: chart missing in {pkg.path}"
+        # runner 包无 chart（常驻 chart 随出站回连通道退役，issue #38）：
+        # 交付包只含 images/（二进制 tar.gz + 运行时镜像 tar）。
+        if component != "runner":
+            assert f"charts/{longname}/" in listing.stdout, f"A2: chart missing in {pkg.path}"
         assert (
             f"images/{longname}-" in listing.stdout
         ), f"A2: component image tar missing in {pkg.path}"
@@ -4067,19 +3883,17 @@ def _run_deploy_combo(
                 )
             )
         if component == "hub" and "runner" in prereqs.packages:
-            # 版本矩阵 runner key = runner 实际镜像 tag（部署事实注入）：升级对账
-            # 两端（op.Detail=PACKAGE_VERSION_RUNNER ← 本键 / agent_version=镜像
-            # tag ← ldflags）必须同为 imageTag——chart 默认的裸 SemVer 与不可变
-            # tag 是两个版本命名空间（docs install-upgrade-executor-design §2/§6
-            # 缺口裁定，2026-12-10）。解析失败不阻塞部署（CM 落 chart 默认，
-            # 真实升级用例按门控 SKIP）。
+            # execImage = runner 执行镜像的不可变 tag（部署事实注入，issue #38）：
+            # hub 启动强制要求 EXEC_IMAGE（exec 唯一通道），task Job 拉此镜像。
+            # 解析失败即部署断言失败（不再有静默降级路径）。
             runner_tag = resolve_runner_image_tag(
                 ssh_executor, prereqs.packages["runner"], ssh_config.timeout
             )
-            if runner_tag:
-                plan.helm_sets.extend(
-                    ("--set", f"packageVersions.runner={runner_tag}")
-                )
+            assert runner_tag, (
+                "A2: cannot resolve runner exec image tag from package "
+                f"{prereqs.packages['runner'].path} (EXEC_IMAGE would be empty)"
+            )
+            plan.exec_image = runner_tag
         if component == "hub" and common_config.alerting_rules_enabled:
             # 平台告警规则下发按集群形态分两路（两个函数，共用 wire 参数组装）：
             # a) 已有 prometheus-operator（CCE 监控插件/既有栈）→ 只 wire 规则；
@@ -4109,46 +3923,6 @@ def _run_deploy_combo(
             plan.helm_sets.extend(
                 ("--set", f"keycloak.image.repository={registry_base}/keycloak")
             )
-        if component == "runner":
-            # 一次性 enroll token 注入（RUNNER-ENROLL-ONLY-2026-12-16）：hub 不再
-            # 消费共享 gateway token；runner 首拨消费 enroll token 换发 per-target
-            # 凭据。Secret key=enroll-token 由部署编排（commit_deployment 前置步骤
-            # ensure_runner_enroll_secret）经 hub API 幂等写入（建 target →
-            # join-bundle 取一次性 token → patch Secret），明文不进 values/PodSpec。
-            plan.helm_sets.extend(
-                ("--set", f"target.enrollTokenRef.name={PLATFORM_SECRET_NAME}")
-            )
-            # enroll 编排前置（commit_deployment 消费）：hub API 地址 + admin 口令
-            # 真源 + target 名（chart values target.name 默认 local-dev，部署不覆盖）。
-            plan.enroll_prep = {
-                "api_base_url": api_config.api_base_url,
-                "admin_password": secret_values["admin-password"],
-                "target_name": "local-dev",
-            }
-            # rollout 控制器动态命名空间拉取凭据：私有 registry 时 canary/stable
-            # PodSpec 注入必需（缺省空 = 公开 registry，见 chart values rollout 段）
-            plan.helm_sets.extend(
-                ("--set", f"rollout.imagePullSecret={PULL_SECRET_NAME}")
-            )
-            if common_config.runner_self_upgrade_enabled:
-                # 自升级开关（chart runner.selfUpgrade.enabled，默认 off）：开启时
-                # chart 注入 patch 自身 Deployment 的 RBAC + 升级 env 组，不再注入
-                # SDP_UPGRADE_DISABLED——真实升级对账用例（api 层 Tier B）的部署前提
-                plan.helm_sets.extend(("--set", "selfUpgrade.enabled=true"))
-            # rollout 流量面 <workload>-sdp 的 targetPort：controller 生成的
-            # canary/stable 容器不声明 ports，缺省推断取不到 → 兜底 8080；测试
-            # 镜像（nginx-canary/example）监听 80，不显式覆盖则健康探测与流量
-            # 采样全部拒连（2026-11-24 gate 即经 --rollout-target-port 传入）
-            plan.helm_sets.extend(
-                ("--set", "rollout.serviceTargetPort=80")
-            )
-            # runner /metrics 抓取（metrics svc + ServiceMonitor 随 chart 渲染）：
-            # 前提=集群最终存在 prometheus-operator（hub 分支探测或自装），与
-            # alerting_rules_enabled 的 CRD 前提同源，故不再独立配置键
-            if prometheus_stack_present:
-                plan.helm_sets.extend(
-                    ("--set", "metrics.enabled=true")
-                )
         if artifact_nfs and component == "hub":
             # NFS 制品盘组合：静态 PV/PVC 由 chart 渲染——artifact.source=nfs
             # （server/path/pvName 对齐 config.artifact_nfs，volumeName 绑定断言
@@ -4310,37 +4084,8 @@ def _run_deploy_combo(
         f"stderr={realm_sec.stderr.strip()[:200]!r})"
     )
 
-    # runner 注册链路端到端验证（A-runner-online，RUNNER-ENROLL-ONLY-2026-12-16
-    # ③段）：console 同款 API 全链路——① join-bundle 取凭证/注册地址
-    # （ensure_runner_enroll_secret，helm 前置）→ ② runner helm 部署消费
-    # （commit_deployment）→ ③ GET /targets 查状态。期望值来源 = hub models
-    # TargetStatusOnline（status=="online"）+ runner 心跳 15s（client.go:327）；
-    # 轮询窗 120s = e2e-verify.sh:55 心跳新鲜窗口先例（D-1 默认，真集群首跑采证）。
-    # 认证类失败（HUB-LOGIN-FAIL）不会自愈 → fail-fast 不耗轮询窗。
-    runner_status, hb_age = "PROBE-FAIL", -1
-    probe_deadline = time.monotonic() + 120.0
-    while True:
-        runner_status, hb_age = probe_runner_online(
-            ssh_executor,
-            api_config.api_base_url,
-            secret_values["admin-password"],
-            plan.enroll_prep["target_name"],
-            ssh_config.wait_command_timeout,
-        )
-        runner_online = runner_status == "status=online" and 0 <= hb_age <= 120
-        if runner_online or runner_status in ("HUB-LOGIN-FAIL", "PROBE-FAIL"):
-            break
-        if time.monotonic() >= probe_deadline:
-            break
-        time.sleep(15.0)
-    assert runner_online, (
-        f"A-runner-online: runner not online via console API "
-        f"(target={plan.enroll_prep['target_name']!r} probe={runner_status!r} "
-        f"heartbeat_age={hb_age}s; chain: join-bundle(secret patch) -> runner "
-        f"dial -> WS heartbeat -> GET /targets; runner pod readiness is "
-        f"asserted separately by A6)"
-    )
-
+    # A-runner-online 探针随 runner 常驻通道退役摘除（issue #38）：exec 架构下
+    # 无常驻 runner WS 心跳，目标 liveness 由 task Job 执行结果直接体现。
     clock.stop("post_verify")
 
     evidence_writer.write_json(
