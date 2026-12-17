@@ -76,7 +76,7 @@ def admin_env(
             "componentId": e2e_component["id"],
             "key": admin_env_key,
             "name": "组件管理契约环境",
-            "envType": "dev",
+            "type": "test",
             "targetId": e2e_online_target_id,
             "namespace": "biz-admin",
         },
@@ -205,7 +205,7 @@ def test_env_crud_binds_target_and_env_type(
             "componentId": e2e_component["id"],
             "key": _unique("biz-admin-crud-env"),
             "name": "环境CRUD契约环境",
-            "envType": "dev",
+            "type": "test",
             "targetId": e2e_online_target_id,
             "namespace": "biz-admin-crud",
         },
@@ -224,8 +224,8 @@ def test_env_crud_binds_target_and_env_type(
         )
         detail = hub_client.get(f"/environments/{env_id}")
         # 回显字段名按 create payload 的 echo 约定，首跑校【未运行验证】
-        assert detail.get("envType") == "dev", (
-            f"env detail envType={detail.get('envType')!r} != created 'dev' "
+        assert detail.get("type") == "test", (
+            f"env detail type={detail.get('type')!r} != created 'test' "
             f"(keys: {sorted(detail.keys())})"
         )
         assert detail.get("targetId") == e2e_online_target_id, (
@@ -237,7 +237,7 @@ def test_env_crud_binds_target_and_env_type(
                 "componentId": e2e_component["id"],
                 "key": detail.get("key"),
                 "name": "环境CRUD契约环境-v2",
-                "envType": "dev",
+                "type": "test",
                 "targetId": e2e_online_target_id,
                 "namespace": "biz-admin-crud",
             },

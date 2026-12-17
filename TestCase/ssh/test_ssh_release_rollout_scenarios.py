@@ -282,7 +282,7 @@ def _build_release_tree(
             "componentId": comp["id"],
             "key": f"{prefix}-env-{ts}",
             "name": f"{cn_name}环境",
-            "envType": "dev",
+            "type": "test",
             "targetId": online[0],
             "namespace": "sdp-workflow",
         },

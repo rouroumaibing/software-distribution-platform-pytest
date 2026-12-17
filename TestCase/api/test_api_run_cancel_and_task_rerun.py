@@ -146,7 +146,7 @@ def cancel_environment(
             "componentId": cancel_component["id"],
             "key": "e2e-cancel-env",
             "name": "取消重跑契约环境",
-            "envType": "dev",
+            "type": "test",
             "targetId": cancel_online_target_id,
             "namespace": _unique("e2e-cancel"),
         },

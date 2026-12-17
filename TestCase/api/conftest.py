@@ -168,7 +168,7 @@ def e2e_environment(
         "componentId": e2e_component["id"],
         "key": "e2e-page-env",
         "name": "E2E页面契约环境",
-        "envType": "dev",
+        "type": "test",
         "targetId": e2e_online_target_id,
         "namespace": "e2e-page",
     })
