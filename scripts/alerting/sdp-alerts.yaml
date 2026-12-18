@@ -6,36 +6,17 @@
 # 不影响分级；分级启用通过 Alertmanager route 或按环境裁剪本文件实现）。
 #
 # 指标来源（与代码同源，勿在此臆造）：
-#   hub  internal/metrics   : sdp_hub_gateway_connected_targets{target}（1=在线,0=离线，
-#                             gateway 连接/断开时写）、sdp_hub_http_requests_total{method,status_class}
-#   runner pkg/metrics      : sdp_runner_connector_reconnects_total（含首连）、
-#                             sdp_runner_alert_failures_total{kind}
-#   Prometheus 抓取器        : up{job="sdp-runner"}（抓取失败的兜底信号）
+#   hub  internal/metrics   : sdp_hub_http_requests_total{method,status_class}
+#                             sdp_hub_exec_launch_failures_total      （executor.launch 失败）
+#                             sdp_hub_exec_reaped_stale_total          （executor.ReapTimedOut 收割）
+#                             sdp_hub_approval_timeout_rejects_total   （审批超时自动判负）
+#
+# 旧 runner 常驻指标告警（RunnerOffline/TargetDown/RunnerFlapping/PipelineFailBurst）
+# 已随出站回连通道退役摘除：exec Job 为一次性短任务，无 WS 长连与 /metrics 抓取面，
+# 执行结果经 exec-callback 直接落 task_runs 状态；其失败信号改由下方 exec 规则承载。
 groups:
   - name: sdp-critical
     rules:
-      # target 级 WS 离线：hub 侧权威视角（连接断开写 0），持续 2m 才 fire，
-      # 避免滚动重启/抖动误报。恢复（重新握手写 1）后自动 resolve。
-      - alert: RunnerOffline
-        expr: sdp_hub_gateway_connected_targets == 0
-        for: 2m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Runner 离线：target {{ $labels.target }} 的 WS 连接已断开超过 2 分钟"
-          runbook: "检查 target 侧 runner 进程/网络；若为计划内停机，忽略本次告警。hub 视角：GET /api/v1/targets 看 lastHeartbeatAt。"
-
-      # Prometheus 抓取失败的兜底：RunnerOffline 依赖 hub 进程活着；
-      # hub 自身挂了 / runner /metrics 不可抓时由本规则兜住（双保险）。
-      - alert: TargetDown
-        expr: up{job="sdp-runner"} == 0
-        for: 3m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Prometheus 抓取 runner 失败：{{ $labels.instance }} 持续 3 分钟不可达"
-          runbook: "区分两种情况：runner 进程死（TargetDown 且 RunnerOffline 同时 fire）或仅 /metrics 端口异常。先 kubectl get pod 看 runner 状态。"
-
       # hub 5xx 比例激增：5 分钟窗口内 5xx 占比 > 5%。分母为零时结果是 NaN，
       # 比较不成立 —— 低流量时段不会误报，符合「激增」语义。
       - alert: HubErrorSpike
@@ -50,24 +31,37 @@ groups:
           summary: "hub 5xx 占比超过 5% 持续 5 分钟（当前 {{ $value | humanizePercentage }}）"
           runbook: "看 hub 日志 ERROR 段与最近发布；5xx 按路由分布查 GET /api/v1/audit-logs。"
 
+      # exec Job 拉起失败：hub 无法把执行 Job 提交到集群（token 铸造、目标连接
+      # 解析或 Job create 任一环节失败）。单次失败会退避重试，但持续失败意味着
+      # 目标凭据 / 镜像 / RBAC 坏了，流水线会静默卡在 pending。
+      - alert: ExecLaunchFailing
+        expr: increase(sdp_hub_exec_launch_failures_total[10m]) >= 3
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "exec Job 拉起失败：10 分钟内 {{ $value | printf \"%.0f\" }} 次"
+          runbook: "看 hub 日志 'executor: launch failed' 行取原因（mint callback token / resolve target connection / Job create）；按原因分别查 run-token 配置、target credentialRef、hub SA 的 batch+jobs RBAC（hub#43）。"
+
+      # 执行轮丢失：hub 在 launch 两步 API 调用之间崩溃或 API server 不可达，
+      # dispatch 行卡在 dispatching 被 reaper 回收。偶发 1 次可能是滚动发布；
+      # 连续出现说明 hub 不稳或 API server 有问题。
+      - alert: ExecRoundsLost
+        expr: increase(sdp_hub_exec_reaped_stale_total[30m]) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "exec 执行轮丢失：30 分钟内 {{ $value | printf \"%.0f\" }} 次 dispatch 行被 reaper 回收"
+          runbook: "对照 hub Pod 重启时间（kubectl get pods -n sdp-workflow）与 API server 事件；若与发布重叠可忽略，否则查 EXEC_TIMEOUT 配置是否过短。"
+
   - name: sdp-warning
     rules:
-      # WS 抖动：15 分钟内重连超过 3 次（首连也计入 reconnects_total，正常稳态
-      # 15m ≤ 1 次）。用于发现网络不稳 / hub 滚动重启过频。
-      - alert: RunnerFlapping
-        expr: increase(sdp_runner_connector_reconnects_total[15m]) > 3
+      # 审批超时自动判负：说明审批人没在任务声明的时限内处理，或时限设置过短。
+      # 这是流程信号而非故障，归 warning。
+      - alert: ApprovalTimeouts
+        expr: increase(sdp_hub_approval_timeout_rejects_total[1h]) >= 1
         labels:
           severity: warning
         annotations:
-          summary: "runner 与 hub 的连接 15 分钟内重连超过 3 次（当前 {{ $value | printf \"%.0f\" }} 次）"
-          runbook: "检查 runner↔hub 网络路径（kind 环境:宿主代理/NAT 超时）；偶发 2-3 次可忽略。"
-
-      # 流水线连环失败：10 分钟内 runner 上报的 pipelinerun 级失败 > 3 次。
-      # kind 标签取值: pipelinerun | taskrun | rollout（runner pkg/metrics.Alert）。
-      - alert: PipelineFailBurst
-        expr: increase(sdp_runner_alert_failures_total{kind="pipelinerun"}[10m]) > 3
-        labels:
-          severity: warning
-        annotations:
-          summary: "10 分钟内流水线失败超过 3 次（当前 {{ $value | printf \"%.0f\" }} 次）"
-          runbook: "运行中心按 phase=Failed 过滤定位失败运行；常见为镜像拉取失败或构建脚本退出。"
+          summary: "过去 1 小时有 {{ $value | printf \"%.0f\" }} 个审批因超时被自动拒绝"
+          runbook: "运行中心按 approver=system:approval-timeout 过滤；核对审批人是否收到通知（通知中心 / 邮件订阅），必要时调整任务 approvalConfig.timeoutSeconds。"

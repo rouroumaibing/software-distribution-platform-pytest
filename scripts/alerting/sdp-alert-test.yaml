@@ -1,94 +1,13 @@
 # promtool test rules 用例（alerting-rules-design §2.3）。
 # 跑法：promtool test rules sdp-alert-test.yaml（CI 可跑；本机无 promtool 时用
 #   docker run --rm -v "$PWD":/w --workdir /w prom/prometheus:v3.4.1 promtool test rules sdp-alert-test.yaml）
-# 覆盖：每条规则的「不触发 → 触发 →（for 类）恢复」完整生命周期。
+# 覆盖：每条规则的「不触发 → 触发」生命周期（for 类规则在 for 窗口前断言不触发）。
 rule_files:
   - sdp-alerts.yaml
 
 evaluation_interval: 1m
 
 tests:
-  # ---- RunnerOffline：gauge 1→0 持续 2m fire，回 1 恢复 ----
-  - interval: 1m
-    input_series:
-      - series: 'sdp_hub_gateway_connected_targets{target="local-dev"}'
-        values: '1+0x3 0+0x5 1+0x4'
-    alert_rule_test:
-      - eval_time: 3m
-        alertname: RunnerOffline
-        exp_alerts: []
-      - eval_time: 6m
-        alertname: RunnerOffline
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              target: local-dev
-            exp_annotations:
-              summary: "Runner 离线：target local-dev 的 WS 连接已断开超过 2 分钟"
-              runbook: "检查 target 侧 runner 进程/网络；若为计划内停机，忽略本次告警。hub 视角：GET /api/v1/targets 看 lastHeartbeatAt。"
-      - eval_time: 12m
-        alertname: RunnerOffline
-        exp_alerts: []
-
-  # ---- TargetDown：抓取 up=0 持续 3m fire ----
-  - interval: 1m
-    input_series:
-      - series: 'up{job="sdp-runner", instance="runner-1:9100"}'
-        values: '1+0x3 0+0x6'
-    alert_rule_test:
-      - eval_time: 4m
-        alertname: TargetDown
-        exp_alerts: []
-      - eval_time: 7m
-        alertname: TargetDown
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              job: sdp-runner
-              instance: runner-1:9100
-            exp_annotations:
-              summary: "Prometheus 抓取 runner 失败：runner-1:9100 持续 3 分钟不可达"
-              runbook: "区分两种情况：runner 进程死（TargetDown 且 RunnerOffline 同时 fire）或仅 /metrics 端口异常。先 kubectl get pod 看 runner 状态。"
-
-  # ---- RunnerFlapping：15m 窗口重连 >3 次 ----
-  - interval: 1m
-    input_series:
-      - series: 'sdp_runner_connector_reconnects_total'
-        values: '0+1x2 1+0x13 2+1x10'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: RunnerFlapping
-        exp_alerts: []
-      - eval_time: 20m
-        alertname: RunnerFlapping
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-            exp_annotations:
-              summary: "runner 与 hub 的连接 15 分钟内重连超过 3 次（当前 4 次）"
-              runbook: "检查 runner↔hub 网络路径（kind 环境:宿主代理/NAT 超时）；偶发 2-3 次可忽略。"
-
-  # ---- PipelineFailBurst：10m 窗口 pipelinerun 失败 >3 次；taskrun 维度不触发 ----
-  - interval: 1m
-    input_series:
-      - series: 'sdp_runner_alert_failures_total{kind="pipelinerun"}'
-        values: '0+0x5 0+1x10'
-      - series: 'sdp_runner_alert_failures_total{kind="taskrun"}'
-        values: '0+1x15'
-    alert_rule_test:
-      - eval_time: 6m
-        alertname: PipelineFailBurst
-        exp_alerts: []
-      - eval_time: 12m
-        alertname: PipelineFailBurst
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              kind: pipelinerun
-            exp_annotations:
-              summary: "10 分钟内流水线失败超过 3 次（当前 6 次）"
-              runbook: "运行中心按 phase=Failed 过滤定位失败运行；常见为镜像拉取失败或构建脚本退出。"
-
   # ---- HubErrorSpike：5xx 占比 >5% 持续 5m fire；低流量比例 0 不触发 ----
   - interval: 1m
     input_series:
@@ -110,3 +29,87 @@ tests:
             exp_annotations:
               summary: "hub 5xx 占比超过 5% 持续 5 分钟（当前 16.67%）"
               runbook: "看 hub 日志 ERROR 段与最近发布；5xx 按路由分布查 GET /api/v1/audit-logs。"
+
+  # ---- ExecLaunchFailing：10m 内 launch 失败 <3 不触发；≥3 持续 5m fire ----
+  # 前 10 分钟平稳每分钟 1 次（10m increase=10 ≥3）不足以断言"不触发"，
+  # 所以不触发段用零增长，触发段用每分钟 +1。
+  - interval: 1m
+    input_series:
+      - series: 'sdp_hub_exec_launch_failures_total'
+        values: '0+0x5 0+1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ExecLaunchFailing
+        exp_alerts: []
+      # t=6m 开始增长；到 t=9m 时 10m 窗口内 increase≈3，条件首次成立，
+      # for=5m 后在 t≈14m fire。
+      - eval_time: 9m
+        alertname: ExecLaunchFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ExecLaunchFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "exec Job 拉起失败：10 分钟内 10 次"
+              runbook: "看 hub 日志 'executor: launch failed' 行取原因（mint callback token / resolve target connection / Job create）；按原因分别查 run-token 配置、target credentialRef、hub SA 的 batch+jobs RBAC（hub#43）。"
+
+  # ---- ExecRoundsLost：30m 内 reaper 收割 <2 不触发；≥2 fire ----
+  # 序列在跳跃后立即走平：promtool 的 increase() 会向窗口末端外推，
+  # 末尾仍在增长的序列会被多算，走平后增量才等于真实值。
+  - interval: 1m
+    input_series:
+      - series: 'sdp_hub_exec_reaped_stale_total'
+        values: '0+0x20 2+0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ExecRoundsLost
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ExecRoundsLost
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "exec 执行轮丢失：30 分钟内 2 次 dispatch 行被 reaper 回收"
+              runbook: "对照 hub Pod 重启时间（kubectl get pods -n sdp-workflow）与 API server 事件；若与发布重叠可忽略，否则查 EXEC_TIMEOUT 配置是否过短。"
+
+  # ---- ApprovalTimeouts：1h 内自动判负 ≥1 即 fire（无 for） ----
+  - interval: 1m
+    input_series:
+      - series: 'sdp_hub_approval_timeout_rejects_total'
+        values: '0+0x30 1+0x32'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ApprovalTimeouts
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ApprovalTimeouts
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "过去 1 小时有 1 个审批因超时被自动拒绝"
+              runbook: "运行中心按 approver=system:approval-timeout 过滤；核对审批人是否收到通知（通知中心 / 邮件订阅），必要时调整任务 approvalConfig.timeoutSeconds。"
+
+  # ---- 已退役规则必须不存在：任何残留定义都会让本用例 FAIL ----
+  - interval: 1m
+    input_series:
+      - series: 'sdp_hub_gateway_connected_targets{target="x"}'
+        values: '0+0x10'
+      - series: 'up{job="sdp-runner"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RunnerOffline
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TargetDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: RunnerFlapping
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PipelineFailBurst
+        exp_alerts: []
