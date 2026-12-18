@@ -6,12 +6,12 @@
   同名内 `and` 出现 >=2 次（多断言信号，应拆分或参数化）、命中模糊词黑名单。
 - 警告（exit 0）：长度 >50（CASE-DESIGN「50 即信号」）、函数名以模块特征段
   为前缀（与文件名重复）、结尾 token 不含动词词表动词。
-- 基线豁免：scripts/test_naming_baseline.txt 登记的存量硬违规逐条放行，
+- 基线豁免：scripts/check_test_naming/test_naming_baseline.txt 登记的存量硬违规逐条放行，
   供烧名进度跟踪；文件不存在视为空基线（新仓直接全严）。
 
 用法：
-  python3 scripts/check_test_naming.py              # 全量检查
-  python3 scripts/check_test_naming.py --emit-baseline
+  python3 scripts/check_test_naming/check_test_naming.py              # 全量检查
+  python3 scripts/check_test_naming/check_test_naming.py --emit-baseline
       # 把当前全部硬违规打印成基线行（供人工审核后写入 baseline 文件）
 """
 
@@ -23,7 +23,7 @@ import re
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TEST_ROOT = REPO_ROOT / "TestCase"
 BASELINE_PATH = Path(__file__).resolve().parent / "test_naming_baseline.txt"
 

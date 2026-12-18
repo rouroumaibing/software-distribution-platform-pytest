@@ -36,7 +36,7 @@
 
 | 镜像 | 消费方 | 重建/恢复机制 |
 |---|---|---|
-| `sdp-2026/nginx-canary:v0.0.1 / v0.0.2` @ SWR | canary 发布场景用例（`test_ssh_release_rollout_scenarios.py`） | `scripts/rebuild_canary_images.py`（仓内构建源现建现推；SWR 凭据过期/租户变更后用它重建） |
+| `sdp-2026/nginx-canary:v0.0.1 / v0.0.2` @ SWR | canary 发布场景用例（`test_ssh_release_rollout_scenarios.py`） | `scripts/rebuild_canary_images/rebuild_canary_images.py`（仓内构建源现建现推；SWR 凭据过期/租户变更后用它重建） |
 | `sdp-2026/busybox:1.36` / `sdp-2026/postgres:16-alpine` @ SWR | pipeline ping 探活 TaskRun（sdp-run ns，运行时数据：TaskRun spec 存库钉死引用，**不在任何代码仓**） | 节点本地已有缓存；如需更换为受控引用需改运行时任务定义 |
 | `sdp-2026/<example 产物镜像>` @ SWR | example 软件「构建+发布」E2E（push 目标 = config `registry_addr/registry_project`） | 用例自建现推 |
 | `curlimages/curl:8.8.0` | canary-sample 用例 pod | 节点缓存；公网可达 |

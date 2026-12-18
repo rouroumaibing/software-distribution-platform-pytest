@@ -37,6 +37,6 @@
 ## 复核
 
 ```bash
-SDP_E2E_API_TUNNEL=1 .venv/bin/python scripts/run_pytest.py \
+SDP_E2E_API_TUNNEL=1 .venv/bin/python scripts/run_pytest/run_pytest.py \
   TestCase/ssh/test_ssh_release_rollout_scenarios.py -q
 ```

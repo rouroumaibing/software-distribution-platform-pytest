@@ -10,7 +10,7 @@ command / args / scriptArgs / scriptPath 四字段中全部字符串项，统计
 
 命中即打印 模板标识 + 字段 + 片段；末尾汇总计数。退出码：命中 >0 为 1，便于 CI 门。
 用法：
-    .venv/bin/python scripts/census_task_templates.py [--json]
+    .venv/bin/python scripts/census_task_templates/census_task_templates.py [--json]
 环境：复用 config.yaml + TESTKIT_ENV + SDP_E2E_PASS（未配置时经 SSH 读回
 sdp-platform-secrets admin-password，与 conftest hub_client 同一兜底链）。
 """
@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from testkit.config.loader import ConfigRegistry, load_env_file

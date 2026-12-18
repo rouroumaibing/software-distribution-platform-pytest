@@ -41,7 +41,7 @@ jobs:
         env:
           SDP_E2E_PASS: ${{ secrets.SDP_E2E_PASS }}
         run: |
-          python scripts/census_task_templates.py | tee census-report.txt
+          python scripts/census_task_templates/census_task_templates.py | tee census-report.txt
 
       - name: Publish summary
         if: always()

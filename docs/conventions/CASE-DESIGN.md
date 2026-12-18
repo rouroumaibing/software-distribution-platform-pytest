@@ -41,7 +41,7 @@ UI 只证明「人能走通」，组合穷举归 API 层。
 
 ### 命名 lint gate
 
-公式与词表由 `scripts/check_test_naming.py` 机械执行，CI（`.github/workflows/ci.yml`）在 ruff 步骤后挂载，本地可直接运行。规则三级：硬失败（非 snake_case ASCII / 双下划线 / 长度 >72 / 同名 `and` ≥2 / 模糊词黑名单 `green`、`works`、`ok` 等）、警告不失败（长度 >50、函数名以去层前缀后的模块特征段开头即前缀冗余、结尾不含动词词表动词）、基线豁免（`scripts/test_naming_baseline.txt` 登记存量硬违规，逐条烧名后删行；新增违规不豁免即 CI 红）。`converges` 在动词词表内保留；`local`/`remote` 是部署组合的代码值域词形（`combo_token` / journal 文件名共用），不属命名 lint 管辖。
+公式与词表由 `scripts/check_test_naming/check_test_naming.py` 机械执行，CI（`.github/workflows/ci.yml`）在 ruff 步骤后挂载，本地可直接运行。规则三级：硬失败（非 snake_case ASCII / 双下划线 / 长度 >72 / 同名 `and` ≥2 / 模糊词黑名单 `green`、`works`、`ok` 等）、警告不失败（长度 >50、函数名以去层前缀后的模块特征段开头即前缀冗余、结尾不含动词词表动词）、基线豁免（`scripts/check_test_naming/test_naming_baseline.txt` 登记存量硬违规，逐条烧名后删行；新增违规不豁免即 CI 红）。`converges` 在动词词表内保留；`local`/`remote` 是部署组合的代码值域词形（`combo_token` / journal 文件名共用），不属命名 lint 管辖。
 
 ### 动词词表
 

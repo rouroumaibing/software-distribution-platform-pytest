@@ -2,7 +2,7 @@ name: ci
 
 # L0 验证层 —— 纯检查、零产物、不触发发布。
 # 触发: push main + 任意 PR；文档/设计类改动不排队。
-# 命令: ruff 格式/规则检查 -> 测试命名 lint（scripts/check_test_naming.py）
+# 命令: ruff 格式/规则检查 -> 测试命名 lint（scripts/check_test_naming/check_test_naming.py）
 #       -> pytest 用例收集（conftest/fixture 导入链 + 标记
 #       契约即验证对象；testpaths=TestCase，当前用例陆续生成，空仓不失败）
 #       -> 配置加载冒烟（config.yaml 四段注册 + version_registry + node_pool.yaml 环境覆盖深合并）。
@@ -49,9 +49,9 @@ jobs:
 
       - name: Test naming lint
         # CASE-DESIGN §命名约定的机械执行：公式句式 / 模糊词黑名单 / 长度 /
-        # and 计数；存量硬违规走 scripts/test_naming_baseline.txt 豁免，
+        # and 计数；存量硬违规走 scripts/check_test_naming/test_naming_baseline.txt 豁免，
         # 新增违规即红。stdlib only，无额外依赖。
-        run: python scripts/check_test_naming.py
+        run: python scripts/check_test_naming/check_test_naming.py
 
       - name: Collect test cases
         # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证。

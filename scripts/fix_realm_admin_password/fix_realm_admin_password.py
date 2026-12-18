@@ -16,12 +16,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import yaml
 from testkit.config.loader import load_env_file, substitute_placeholders
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 load_env_file(ROOT / ".env")
 from testkit.ssh.executor import SSHExecutor
