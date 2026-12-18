@@ -24,7 +24,7 @@
   `runs.ComponentOfRun` 解析），而**不是**规划期假设的「`POST /artifacts/upload-url` 预签名 PUT」——后者只铸 URL 不登记 DB 行。
   用例直接驱动 runner 本应调用的上传端点验证 hub 闭环。
 - **缺口 N9（新立）**：runner 侧**没有任何 artifact 收集/上传实现**（runner 仓 grep artifact 零命中；
-  `produces` 只透传到 runnerproto）。即「`produces` 声明 → runner 收集上传 → 制品行落库」的整条腿是**产品缺口**，
+  `produces` 只透传到 runner）。即「`produces` 声明 → runner 收集上传 → 制品行落库」的整条腿是**产品缺口**，
   不是「未运行验证」。归档因果断言（produces→制品）在 N9 落地前无法成立，本模块不做假绿占位；
   N9 落地后补「Succeeded run + produces 声明 → GET /artifacts 命中」的因果用例。
 - **版本语义按真源校正**：版本在 pipeline create / stage / task 每次结构变更后自动 `Publish`

@@ -4,7 +4,7 @@ Design truth: ``docs/design/api/test_api_business_release_gate.md``.
 
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - approval wait: a run whose spec contains an Approval task parks at
-  ``WaitingApproval`` (runnerproto phase) until ``POST /pipelines/:id/runs/:runId/
+  ``WaitingApproval`` (runner phase) until ``POST /pipelines/:id/runs/:runId/
   tasks/:taskName/decision`` (permission gate ``approval:approve`` at the
   middleware — cmd/hub/main.go). Pending approvals are visible at
   ``GET /approvals?view=pending`` (approval center, subject = 登录态).
@@ -17,7 +17,7 @@ Endpoint truth (console api + hub handlers, verified 2026-12-09):
   → same ``pipelineVersion`` (build-once evidence; runs carry no artifactRef —
   the version identity fields are pipelineVersion/commitSha, models.PipelineRun).
 - DAG skip: a Failed task with no retries fails its stage; downstream stage
-  tasks are marked ``Skipped`` (runnerproto TaskRunSkipped: "upstream
+  tasks are marked ``Skipped`` (runner TaskRunSkipped: "upstream
   dependency failed"). Skipped = a "never runnable" summary row only — the
   runner never created a TaskRun for it (runner failedPropagationSummary
   sets phase=Skipped only when TaskRunRef is empty), so rerunning the
@@ -297,7 +297,7 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
     rerun 下游任务后它离开 Skipped 并执行（人工恢复路径）。
 
     期望值来源：ui-04-task-flows.md §6.0/§6.2（阶段完成条件、失败不调度下游）
-    + runnerproto TaskRunSkipped（upstream dependency failed）+ console
+    + runner TaskRunSkipped（upstream dependency failed）+ console
     utils/run.ts（Failed/Skipped 可重跑）+ hub C-07 rerun 语义（该任务及其下游）。
     """
     pipe = hub_client.create(
