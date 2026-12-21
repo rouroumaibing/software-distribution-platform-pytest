@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M-5 采集：sdp-run 里窗口期创建的任务 Job Created→Running 时间差。
+"""M-5 采集：目标集群 default 命名空间里窗口期创建的任务 Job Created→Running 时间差。
 用法: m5_collect.py <since_iso8601> <out_json>
 输出 per-job: created / pod_created / scheduled / running(startedAt)，各段差值 ms。
 镜像拉取段近似 = pod_created → startedAt（无 node 级 crictl 时的近似口径，README 已注明）。
@@ -13,7 +13,7 @@ since, out_path = sys.argv[1], sys.argv[2]
 
 def kget(kind):
     r = subprocess.run(
-        ["kubectl", "-n", "sdp-run", "get", kind, "-o", "json"],
+        ["kubectl", "-n", "default", "get", kind, "-o", "json"],
         capture_output=True, text=True, check=False)
     return json.loads(r.stdout)["items"]
 
