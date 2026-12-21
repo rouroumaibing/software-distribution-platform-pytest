@@ -169,6 +169,7 @@ def e2e_environment(
         "key": "e2e-page-env",
         "name": "E2E页面契约环境",
         "type": "test",
+        "access": "kubeconfig",
         "targetId": e2e_online_target_id,
         "namespace": "e2e-page",
     })

@@ -147,6 +147,7 @@ def cancel_environment(
             "key": "e2e-cancel-env",
             "name": "取消重跑契约环境",
             "type": "test",
+            "access": "kubeconfig",
             "targetId": cancel_online_target_id,
             "namespace": _unique("e2e-cancel"),
         },

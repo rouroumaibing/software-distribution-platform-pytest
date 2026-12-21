@@ -59,9 +59,14 @@ def test_test_type_is_accepted_and_echoed(
             f"created task must echo type=Test, got {created.get('type')!r}"
         )
 
-        detail = hub_client.get(f"/tasks/{created['id']}")
-        assert detail.get("type") == "Test", (
-            f"GET must return the stored type Test, got {detail.get('type')!r}"
+        # /tasks/:id only registers PUT and DELETE; a single task is read back
+        # through its stage's task list.
+        tasks = hub_client.get(f"/stages/{stage_id}/tasks")
+        items = tasks if isinstance(tasks, list) else (tasks.get("items") or [])
+        stored = next((t for t in items if t.get("id") == created["id"]), None)
+        assert stored is not None, f"created task {created['id']} not listed under stage {stage_id}"
+        assert stored.get("type") == "Test", (
+            f"stage task list must return the stored type Test, got {stored.get('type')!r}"
         )
     finally:
         # Cleanup failure must not mask the assertion above.
