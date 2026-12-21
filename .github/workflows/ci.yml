@@ -34,24 +34,31 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install dependencies
-        # pip install -e . 对本仓无意义（packages=[]，不发布包），按清单直装依赖
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies from the lock file
+        # 依赖真源 = pyproject.toml + uv.lock，不再手抄清单。
+        # --frozen：严格按锁文件安装，锁文件与 pyproject 不同步即失败，不现场重新解析。
+        # --extra dev：ruff / pytest-xdist 在 [project.optional-dependencies].dev，
+        #   uv 用 --extra 读 optional-dependencies；--group 读的是 PEP 735
+        #   [dependency-groups]，本仓没有那张表。
+        # --no-install-project：本仓 packages=[]、不发布，setuptools 的 editable
+        #   构建在本仓形态下会失败；只装依赖即可。
+        # 后续步骤直接调 .venv/bin/ 下的可执行文件，不用 uv run：uv run 没有跳过
+        #   项目自身安装的开关，会重复触发同一个 editable 构建失败。
         run: |
-          python -m pip install --upgrade pip
-          pip install \
-            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@9afaae8b518c63c22f8cb36ffab8c661d91667c2" \
-            "pytest>=7.4" "pytest-playwright>=0.5" "requests>=2.28" \
-            "PyYAML>=6.0" "pydantic>=2.0" "Pillow>=10.0" "hypothesis>=6.100"
-          pip install "ruff>=0.4"
+          uv lock --check
+          uv sync --frozen --extra dev --no-install-project
 
       - name: Lint (ruff)
-        run: ruff check .
+        run: .venv/bin/ruff check .
 
       - name: Test naming lint
         # CASE-DESIGN §命名约定的机械执行：公式句式 / 模糊词黑名单 / 长度 /
         # and 计数；存量硬违规走 scripts/check_test_naming/test_naming_baseline.txt 豁免，
         # 新增违规即红。stdlib only，无额外依赖。
-        run: python scripts/check_test_naming/check_test_naming.py
+        run: .venv/bin/python scripts/check_test_naming/check_test_naming.py
 
       - name: Collect test cases
         # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证。
@@ -59,7 +66,7 @@ jobs:
         # 其余非零退出码（导入错误/配置错误等）仍使 CI 失败。
         run: |
           set +e
-          output=$(pytest --collect-only -q 2>&1)
+          output=$(.venv/bin/pytest --collect-only -q 2>&1)
           code=$?
           printf '%s\n' "$output"
           if [ "$code" -eq 5 ]; then
@@ -77,7 +84,7 @@ jobs:
         #   ④ 环境稀疏 ssh 覆盖深合并（镜像 conftest._merge_ssh_overlay）。
         # 改动写入临时副本，不弄脏工作区
         run: |
-          python - <<'EOF'
+          .venv/bin/python - <<'EOF'
           import os, pathlib, tempfile, yaml
           from testkit import ConfigRegistry
           from testkit.config.loader import load_env_file, substitute_placeholders

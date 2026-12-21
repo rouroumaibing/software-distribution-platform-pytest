@@ -28,20 +28,20 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install dependencies
-        # 与 ci.yml 同清单：脚本依赖 common/*（requests/pydantic/yaml）与
-        # testkit（config loader / platform_secrets）。
-        run: |
-          python -m pip install --upgrade pip
-          pip install \
-            "testkit @ git+https://github.com/rouroumaibing/Pytest.git@9afaae8b518c63c22f8cb36ffab8c661d91667c2" \
-            "requests>=2.28" "PyYAML>=6.0" "pydantic>=2.0"
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies from the lock file
+        # 与 ci.yml 同一依赖真源（pyproject.toml + uv.lock），不再维护子集清单：
+        # 脚本用到的 requests / pydantic / yaml / testkit 都在主依赖里。
+        # 不需要 dev extra；--frozen / --no-install-project 的理由见 ci.yml。
+        run: uv sync --frozen --no-install-project
 
       - name: Run census
         env:
           SDP_E2E_PASS: ${{ secrets.SDP_E2E_PASS }}
         run: |
-          python scripts/census_task_templates/census_task_templates.py | tee census-report.txt
+          .venv/bin/python scripts/census_task_templates/census_task_templates.py | tee census-report.txt
 
       - name: Publish summary
         if: always()
