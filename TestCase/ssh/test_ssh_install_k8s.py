@@ -63,9 +63,12 @@ CONFIG_PATH = Path(__file__).parents[2] / "config.yaml"
 SCRIPTS_DIR = Path(__file__).parents[2] / "scripts" / "k8s-install"
 MASTER_SCRIPT = SCRIPTS_DIR / "install_master.sh"
 NODE_SCRIPT = SCRIPTS_DIR / "install_node.sh"
+# Both installers source this file from their own directory on the target.
+COMMON_SCRIPT = SCRIPTS_DIR / "_common.sh"
 REMOTE_DIR = "/root/sdp/k8s-install"
 REMOTE_MASTER = f"{REMOTE_DIR}/install_master.sh"
 REMOTE_NODE = f"{REMOTE_DIR}/install_node.sh"
+REMOTE_COMMON = f"{REMOTE_DIR}/_common.sh"
 
 INSTALL_TIMEOUT = 1800.0
 READY_TIMEOUT = 420.0
@@ -208,11 +211,15 @@ def _require_centos_stream9(executor: SSHExecutor) -> None:
 def _upload_script(executor: SSHExecutor, local: Path, remote: str) -> None:
     if not local.is_file():
         raise RuntimeError(f"local installer asset missing: {local}")
+    if not COMMON_SCRIPT.is_file():
+        raise RuntimeError(f"local installer asset missing: {COMMON_SCRIPT}")
     mkdir = executor.execute(
         f"mkdir -p {shlex.quote(REMOTE_DIR)}", timeout=PROBE_TIMEOUT
     )
     if not mkdir.ok:
         raise RuntimeError(f"mkdir {REMOTE_DIR} failed: {mkdir.stderr.strip()}")
+    # _common.sh must land before the installer that sources it.
+    executor.scp_via_jump(str(COMMON_SCRIPT), REMOTE_COMMON)
     executor.scp_via_jump(str(local), remote)
     chmod = executor.execute(f"chmod +x {shlex.quote(remote)}", timeout=PROBE_TIMEOUT)
     if not chmod.ok:
