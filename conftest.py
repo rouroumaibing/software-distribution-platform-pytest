@@ -33,7 +33,6 @@ from common.config_models import (
     VersionRegistry,
 )
 from common.evidence import EvidenceWriter
-from common.seed_fixtures import seed_fixtures
 
 _PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 _REGISTRIES: dict[str, ConfigRegistry] = {}
@@ -415,13 +414,6 @@ def pg_client(
     )
     yield client
     client.close()
-
-
-@pytest.fixture(scope="session")
-def seed_data(
-    hub_client: HubClient, pg_client: PgClient, stable_evidence_dir: Path
-) -> dict[str, Any]:
-    return seed_fixtures(hub_client, pg_client, stable_evidence_dir / "e2e-fixtures.json")
 
 
 @pytest.fixture

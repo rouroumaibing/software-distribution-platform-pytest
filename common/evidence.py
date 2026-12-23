@@ -42,13 +42,13 @@ class EvidenceWriter:
         page: Any,
         name: str,
         *,
-        baseline: dict[str, Any] | None = None,
         stable: bool = False,
     ) -> dict[str, Any]:
         """Capture a screenshot and return its evidence metadata.
 
-        ``baseline`` 是可选的比对结果字典（含基线引用与 diff 指标）；
-        未比对时两者保持 None，不可冒充已判卷。
+        referenceSha256 / confirmedBy / diffMetric are left None: no visual
+        baseline comparison is wired in yet (see VISUAL-BASELINE.md), and an
+        uncompared screenshot must not look like a judged one.
         """
         kwargs: dict[str, Any] = {"full_page": True}
         if stable:
@@ -64,11 +64,4 @@ class EvidenceWriter:
             "confirmedBy": None,
             "diffMetric": None,
         }
-        if baseline:
-            meta.update(
-                {
-                    "referenceSha256": baseline.get("referenceSha256"),
-                    "diffMetric": baseline.get("diffMetric"),
-                }
-            )
         return meta

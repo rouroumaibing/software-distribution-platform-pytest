@@ -35,7 +35,6 @@ class Ctx:
     def __init__(self, dry_run=False, silent=False):
         self.dry_run = dry_run
         self.silent = silent
-        self.actions = []
 
     def _emit(self, level, msg):
         if self.silent and level != "ERROR":
@@ -62,7 +61,6 @@ class Ctx:
             shell = True
         if self.dry_run:
             self.info(f"would run: {cmd_str}")
-            self.actions.append(("run", cmd_str))
             return 0, ""
         self.info(f"run: {cmd_str}")
         try:
@@ -75,7 +73,6 @@ class Ctx:
         if check and proc.returncode != 0:
             err = proc.stderr if capture else ""
             raise RuntimeError(f"命令失败 rc={proc.returncode}: {cmd_str}\n{err}")
-        self.actions.append(("run", cmd_str))
         return proc.returncode, out
 
 

@@ -180,7 +180,6 @@ class NodeConfig(BaseModel):
     """
 
     remote_work: str
-    gate_evidence_glob: str = "gate-evidence/*/summary.txt"
 
 
 class PackagePaths(BaseModel):
@@ -212,7 +211,6 @@ class NodeEntry(BaseModel):
     type: str = ""
     os: str = ""
     arch: str = ""
-    vip: str = ""
     status: str = "free"
 
 

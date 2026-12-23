@@ -311,9 +311,6 @@ EVIDENCE_KEYS: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] = {
         if "value" in p
         else (c.get("meta") or {}).get(p.get("name")) != p.get("notValue")
     ),
-    "shaRef": lambda p, c: bool((c.get("meta") or {}).get("sha256"))
-    and (c.get("meta") or {}).get("sha256")
-    == (c.get("meta") or {}).get("referenceSha256"),
 }
 
 
