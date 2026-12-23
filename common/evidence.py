@@ -47,8 +47,8 @@ class EvidenceWriter:
     ) -> dict[str, Any]:
         """Capture a screenshot and return its evidence metadata.
 
-        ``baseline`` 传入 visual_baseline.DiffResult.as_fields() 时补全
-        基线引用与 diff 指标；未比对时两者保持 None，不可冒充已判卷。
+        ``baseline`` 是可选的比对结果字典（含基线引用与 diff 指标）；
+        未比对时两者保持 None，不可冒充已判卷。
         """
         kwargs: dict[str, Any] = {"full_page": True}
         if stable:
