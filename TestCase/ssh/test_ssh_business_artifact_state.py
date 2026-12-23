@@ -23,8 +23,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+import requests
 from testkit.ssh.executor import SSHExecutor
-from testkit.utils.wait import WaitHelper
+from testkit.utils.wait import WaitHelper, WaitTimeout
 
 from common.clients import HubClient
 from common.config_models import ApiConfig, SshConfig
@@ -162,8 +163,23 @@ def artifact_run(
             WaitHelper(
                 timeout=RUN_TERMINAL_TIMEOUT, interval=RUN_POLL_INTERVAL
             ).until_true(_dispatched)
-        except Exception as exc:  # noqa: BLE001 - 派发不动属 runner 离线，见用例 SKIP
-            pytest.skip(f"S5 run not dispatched (runner offline?): {exc}")
+        except WaitTimeout:
+            # WaitHelper swallows transient errors while polling, so a timeout
+            # alone cannot tell "runner offline" from "hub broken". Re-probe once
+            # and classify on what the hub says now (#17):
+            #   - network unreachable        -> environment, SKIP
+            #   - hub 5xx / non-200          -> defect, FAIL
+            #   - reachable, still Pending   -> runner offline, SKIP
+            #   - reachable, moved on        -> predicate is wrong, FAIL
+            try:
+                phase = hub.get(f"/runs/{run_id}").get("phase")
+            except requests.RequestException as exc:
+                pytest.skip(f"S5 hub unreachable: {exc}")
+            if phase == "Pending":
+                pytest.skip("S5 run stayed Pending: runner offline")
+            raise AssertionError(
+                f"S5 run phase is {phase!r} but _dispatched never returned true"
+            )
         yield {"id": run_id, "pipeline_id": pipe["id"]}
     finally:
         for path in (
