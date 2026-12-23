@@ -15,7 +15,7 @@
 #
 # 前置：证书必须覆盖当前入口域名（--check-domain 自动核对 SAN）。
 
-set -e
+set -eu
 
 WORKPATH="$(cd "$(dirname "$0")" && pwd)"
 NAMESPACE="${NAMESPACE:-sdp-workflow}"
@@ -31,14 +31,14 @@ usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --ingress-cert)   INGRESS_CERT="$2"; shift 2 ;;
-        --ingress-chain)  INGRESS_CHAIN="$2"; shift 2 ;;
-        --ingress-key)    INGRESS_KEY="$2"; shift 2 ;;
-        --harbor-cert)    HARBOR_CERT="$2"; DO_HARBOR=1; shift 2 ;;
-        --harbor-key)     HARBOR_KEY="$2"; shift 2 ;;
-        --harbor-secret)  HARBOR_SECRET="$2"; shift 2 ;;
-        --namespace)      NAMESPACE="$2"; shift 2 ;;
-        -h|--help)        usage ;;
+        --ingress-cert)   INGRESS_CERT="${2:?--ingress-cert 缺值}"; shift 2 ;;
+        --ingress-chain)  INGRESS_CHAIN="${2:?--ingress-chain 缺值}"; shift 2 ;;
+        --ingress-key)    INGRESS_KEY="${2:?--ingress-key 缺值}"; shift 2 ;;
+        --harbor-cert)    HARBOR_CERT="${2:?--harbor-cert 缺值}"; DO_HARBOR=1; shift 2 ;;
+        --harbor-key)     HARBOR_KEY="${2:?--harbor-key 缺值}"; shift 2 ;;
+        --harbor-secret)  HARBOR_SECRET="${2:?--harbor-secret 缺值}"; shift 2 ;;
+        --namespace)      NAMESPACE="${2:?--namespace 缺值}"; shift 2 ;;
+        -h|--help) usage ;;
         *) echo "未知参数: $1" >&2; usage ;;
     esac
 done

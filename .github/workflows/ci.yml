@@ -3,6 +3,7 @@ name: ci
 # L0 验证层 —— 纯检查、零产物、不触发发布。
 # 触发: push main + 任意 PR；文档/设计类改动不排队。
 # 命令: ruff 格式/规则检查 -> 测试命名 lint（scripts/check_test_naming/check_test_naming.py）
+#       -> Shell 骨架 lint（scripts/check_shell_skeleton/check_shell_skeleton.py）
 #       -> pytest 用例收集（conftest/fixture 导入链 + 标记
 #       契约即验证对象；testpaths=TestCase，当前用例陆续生成，空仓不失败）
 #       -> 配置加载冒烟（config.yaml 四段注册 + version_registry + node_pool.yaml 环境覆盖深合并）。
@@ -59,6 +60,13 @@ jobs:
         # and 计数；存量硬违规走 scripts/check_test_naming/test_naming_baseline.txt 豁免，
         # 新增违规即红。stdlib only，无额外依赖。
         run: .venv/bin/python scripts/check_test_naming/check_test_naming.py
+
+      - name: Shell skeleton lint
+        # scripts/ 下带 flag 解析的运维脚本的不变量：set -e/-u、usage()、--help 与 *)
+        # 兜底、flag 取值必 ${2:?…}、依赖检查报错到 stderr。这些脚本逐文件 scp 到
+        # 远端执行，抽 source 共享库会把每个上传点变成契约变更，因此以 gate 钉住
+        # 同构而非重构。stdlib only。
+        run: .venv/bin/python scripts/check_shell_skeleton/check_shell_skeleton.py
 
       - name: Collect test cases
         # 用例收集即契约：conftest 导入链、pytest.ini 标记、参数化定义都在这一步验证。

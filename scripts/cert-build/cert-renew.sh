@@ -19,7 +19,7 @@
 # cron 示例（每周一 08:00 检查，降级到告警通道）：
 #   0 8 * * 1 /root/sdp/cert-build/cert-renew.sh --check-only >> /var/log/sdp-cert-check.log 2>&1
 
-set -e
+set -eu
 
 WORKPATH="$(cd "$(dirname "$0")" && pwd)"
 # 产物目录可由 CERTPATH 环境变量覆盖（用例/调用方传入），默认 <脚本目录>/certs；
@@ -35,9 +35,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --check-only) MODE="check"; shift ;;
         --renew)      MODE="renew"; shift ;;
-        --threshold)  THRESHOLD="$2"; shift 2 ;;
-        --namespace)  NAMESPACE="$2"; shift 2 ;;
-        -h|--help)    usage ;;
+        --threshold)  THRESHOLD="${2:?--threshold 缺值}"; shift 2 ;;
+        --namespace)  NAMESPACE="${2:?--namespace 缺值}"; shift 2 ;;
+        -h|--help) usage ;;
         *) echo "未知参数: $1" >&2; usage ;;
     esac
 done

@@ -33,8 +33,8 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version)     PROMTOOL_VERSION="$2"; shift 2 ;;
-        --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+        --version)     PROMTOOL_VERSION="${2:?--version 缺值}"; shift 2 ;;
+        --install-dir) INSTALL_DIR="${2:?--install-dir 缺值}"; shift 2 ;;
         --via-brew)    VIA_BREW=1; shift ;;
         --force)       FORCE=1; shift ;;
         -h|--help)     usage 0 ;;

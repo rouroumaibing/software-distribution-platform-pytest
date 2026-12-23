@@ -31,12 +31,12 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)     VERSION="$2"; shift 2 ;;
-    --arch)        ARCH="$2"; shift 2 ;;
+    --version)     VERSION="${2:?--version 缺值}"; shift 2 ;;
+    --arch)        ARCH="${2:?--arch 缺值}"; shift 2 ;;
     --components)  IFS=',' read -r -a COMPONENTS <<< "$2"; shift 2 ;;
     --serial)      SERIAL=1; shift ;;
-    --workroot)    WORKROOT="$2"; shift 2 ;;
-    --package-dir) PACKAGE_DIR="$2"; shift 2 ;;
+    --workroot)    WORKROOT="${2:?--workroot 缺值}"; shift 2 ;;
+    --package-dir) PACKAGE_DIR="${2:?--package-dir 缺值}"; shift 2 ;;
     -h|--help)     usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 1 ;;
   esac

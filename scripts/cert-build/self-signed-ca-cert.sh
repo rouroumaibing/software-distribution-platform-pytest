@@ -8,7 +8,13 @@ TMPPATH=${CERTPATH}/tmp
 
 mkdir -p ${TMPPATH}
 
-set -ex
+set -eu
+
+# Defaults are declared before the parser so `set -u` never trips on an unset flag.
+service=""
+namespace=""
+domainname=""
+ip=""
 
 usage() {
     cat <<EOF
@@ -27,33 +33,19 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case ${1} in
-        --service)
-            service="$2"
-            shift
-            ;;
-        --namespace)
-            namespace="$2"
-            shift
-            ;;
-        --domainname)
-            domainname="$2"
-            shift
-            ;;
-        --ip)
-            ip="$2"
-            shift
-            ;;
-        *)
-            usage
-            ;;
+        --service) service="${2:?--service 缺值}"; shift 2 ;;
+        --namespace) namespace="${2:?--namespace 缺值}"; shift 2 ;;
+        --domainname) domainname="${2:?--domainname 缺值}"; shift 2 ;;
+        --ip) ip="${2:?--ip 缺值}"; shift 2 ;;
+        -h|--help) usage ;;
+        *) echo "ERROR: unknown option: $1" >&2; usage ;;
     esac
-    shift
 done
 
-[ -z ${service} ] && echo "ERROR: --service flag is required" && exit 1
-[ -z ${namespace} ] && namespace=default
-[ -z ${domainname} ] && domainname="${service}.com" 
-[ -z ${ip} ] && ip=127.0.0.1
+[[ -n "${service}" ]] || { echo "ERROR: --service flag is required" >&2; exit 1; }
+namespace="${namespace:-default}"
+domainname="${domainname:-${service}.com}"
+ip="${ip:-127.0.0.1}"
 
 if [ ! -x "$(command -v openssl)" ]; then
     echo "openssl not found"
