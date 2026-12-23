@@ -803,7 +803,7 @@ spec:
 
 
 def ensure_cluster_monitoring_stack(
-    executor: SSHExecutor, timeout: float, chart_version: str = ""
+    executor: SSHExecutor, chart_version: str = ""
 ) -> dict[str, Any]:
     """路径二：集群无 prometheus 时自装 kube-prometheus-stack 全栈（评估+Alertmanager）。
 
@@ -3942,7 +3942,6 @@ def _run_deploy_combo(
         clock.start("monitoring_setup")
         monitoring_evidence = ensure_cluster_monitoring_stack(
             ssh_executor,
-            ssh_config.wait_resources_timeout,
             common_config.monitoring_stack_chart_version,
         )
         clock.stop("monitoring_setup")

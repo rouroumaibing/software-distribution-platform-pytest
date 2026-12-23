@@ -190,7 +190,3 @@ class ContractSuite:
         )
         return manifest
 
-
-def create_suite(**kwargs: Any) -> ContractSuite:
-    """Compatibility alias for createSuite in the JavaScript runner."""
-    return ContractSuite(**kwargs)

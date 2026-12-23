@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from common.clients import ApiCapture, HubClient, PgClient
+from common.clients import HubClient
 from common.config_models import (
     ApiConfig,
     BasicServicesConfig,
@@ -200,11 +200,6 @@ def version_registry() -> VersionRegistry:
     return VersionRegistry.model_validate(section)
 
 
-@pytest.fixture(scope="session")
-def node_pool_config() -> NodePoolConfig:
-    """Top-level ``node_pool.yaml``: machine pool and release environments."""
-    return _read_node_pool()
-
 
 @pytest.fixture(scope="session")
 def ssh_config(request: pytest.FixtureRequest) -> SshConfig:
@@ -242,16 +237,6 @@ def basic_services_config(request: pytest.FixtureRequest) -> BasicServicesConfig
 def node_config(request: pytest.FixtureRequest) -> NodeConfig:
     return _registry(request).get("node_config")
 
-
-@pytest.fixture(scope="session")
-def node_runtime(ssh_executor: SSHExecutor, ssh_config: SshConfig) -> str:
-    """远端节点容器运行时（docker/nerdctl），按节点实际安装情况探测。
-
-    探测结果缓存于会话级 fixture，同一连接只探测一次；节点两者皆无时报错。
-    """
-    from common.clients import detect_runtime
-
-    return detect_runtime(ssh_executor, timeout=ssh_config.timeout)
 
 
 def _ssh_session(config: SshConfig, unconfigured_reason: str) -> Iterator[SSHExecutor]:
@@ -362,21 +347,6 @@ def hub_client(api_config: ApiConfig, common_config: CommonConfig) -> HubClient:
     return client
 
 
-@pytest.fixture(scope="session")
-def viewer_cookie(api_config: ApiConfig) -> str:
-    if not api_config.viewer_user or not api_config.viewer_password:
-        pytest.skip("viewer credentials are not configured")
-    client = HubClient(api_config)
-    return client.login(api_config.viewer_user, api_config.viewer_password)
-
-
-@pytest.fixture(scope="session")
-def normal_cookie(api_config: ApiConfig) -> str:
-    """普通用户档（非 admin 权限路径用例）；凭据未配置时明确 SKIP。"""
-    if not api_config.normal_username or not api_config.normal_password:
-        pytest.skip("normal-user credentials are not configured")
-    client = HubClient(api_config)
-    return client.login(api_config.normal_username, api_config.normal_password)
 
 
 @dataclass(frozen=True)
@@ -394,28 +364,3 @@ def wait_timing(common_config: CommonConfig) -> WaitTiming:
     )
 
 
-@pytest.fixture(scope="session")
-def pg_client(
-    deploy_ssh_executor: SSHExecutor,
-    api_config: ApiConfig,
-    common_config: CommonConfig,
-) -> Iterator[PgClient]:
-    """PG 直查通道：SSH 到 SDP 部署节点执行 kubectl exec 进 PG pod 跑 psql。
-
-    恒绑 default.ssh（deploy_ssh_executor）：api_base_url 恒为 default 域名，
-    PG 核对必须对同一部署的库。节点没装 kubectl 时命令报错（不 skip）；
-    部署节点 SSH 未配置时 skip。
-    """
-    client = PgClient(
-        executor=deploy_ssh_executor,
-        namespace=api_config.namespace,
-        pod_name=api_config.pg_pod,
-        timeout=common_config.client_timeout,
-    )
-    yield client
-    client.close()
-
-
-@pytest.fixture
-def api_capture() -> ApiCapture:
-    return ApiCapture()

@@ -88,7 +88,6 @@ class ConsoleDriver:
 @pytest.fixture(scope="module")
 def ui_suite(
     request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
     common_config: Any,
     api_config: Any,
     stable_evidence_dir: Path,
