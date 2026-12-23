@@ -421,7 +421,7 @@ def _verify_ntp_server(target, ctx):
     if ctx.dry_run:
         ctx.info(f"would verify ntp server via: ntpdate -q {target}")
         return True
-    rc, _ = ctx.run(f"ntpdate -q {target}", check=False)
+    rc, _ = ctx.run(["ntpdate", "-q", target], check=False)
     if rc != 0:
         ctx.warn(f"ntp 自检未通过：ntpdate -q {target} 返回 rc={rc}；"
                  f"本地时钟刚启动可能短时不可用，请稍后人工复核")
@@ -465,7 +465,7 @@ def _verify_dns_server(bind_ip, domain, ctx, fail_fast=False):
     # 2) 应答验证：dig 可用时再确认 domain 端到端可解析（缺 dig 则跳过此步）。
     rc_dig, _ = ctx.run("command -v dig >/dev/null 2>&1", check=False)
     if rc_dig == 0:
-        _, ans = ctx.run(f"dig +short @{probe_ip} {domain}", check=False)
+        _, ans = ctx.run(["dig", "+short", f"@{probe_ip}", domain], check=False)
         if not (ans or "").strip():
             ctx.warn(f"dns 自检未通过：dig @{probe_ip} {domain} 无应答；"
                      f"请确认 domain/map_ip 及上游转发配置")
@@ -517,28 +517,28 @@ def deploy_yum(cfg, ctx):
     httpd_conf = "/etc/httpd/conf.d/linux_basic_services_repo.conf"
 
     # ---- 清理：停服 + 禁用自启 + 移除托管配置 + 清理残留（不恢复 .bk 备份）----
-    ctx.run(f"umount -l {mp} 2>/dev/null || true", check=False)
+    ctx.run(["umount", "-l", mp], check=False)
     ctx.run("systemctl stop httpd 2>/dev/null || true", check=False)
     ctx.run("systemctl disable httpd 2>/dev/null || true", check=False)
-    ctx.run(f"rm -f {temp_repo}", check=False)
-    ctx.run(f"rm -f {httpd_conf}", check=False)
+    ctx.run(["rm", "-f", temp_repo], check=False)
+    ctx.run(["rm", "-f", httpd_conf], check=False)
     # 移除上次遗留的 fstab 托管记录与 /mnt/iso 拷贝（幂等可重复）
     if ctx.dry_run:
         ctx.info(f"would remove fstab lines marked '{MARK}' and stale iso copy {iso_copy}")
     else:
         _strip_lines(fstab, MARK)
         if iso_copy and os.path.exists(iso_copy):
-            ctx.run(f"rm -f {iso_copy}", check=False)
+            ctx.run(["rm", "-f", iso_copy], check=False)
 
     # ---- 安装：以 ISO 为离线源装构建仓库所需的包（ISO 存在性已由 check_yum 保证）----
     # 离线安装前：把既有网络源 .repo 移入 .bk（创建若需），确保 yum install 仅用 ISO 离线源
     _move_repo_to_bak(ctx)
     # 1) cp ISO 到 /mnt/iso（保留原文件；目录不存在则创建）
-    ctx.run(f"mkdir -p {iso_copy_dir}")
-    ctx.run(f"cp -a {iso} {iso_copy}")
+    ctx.run(["mkdir", "-p", iso_copy_dir])
+    ctx.run(["cp", "-a", iso, iso_copy])
     # 2) 挂载拷贝后的 ISO（loop）
-    ctx.run(f"mkdir -p {mp}")
-    ctx.run(f"mount -o loop {iso_copy} {mp}")
+    ctx.run(["mkdir", "-p", mp])
+    ctx.run(["mount", "-o", "loop", iso_copy, mp])
     # 3) 临时固化挂载关系到 /etc/fstab（校验成功后移除）
     fstab_line = f"{iso_copy} {mp} iso9660 loop,ro 0 0 {MARK}\n"
     if ctx.dry_run:
@@ -565,13 +565,13 @@ def deploy_yum(cfg, ctx):
     # ---- 构建持久仓库：把 ISO 内 RPM 拷到 repo_dir，生成元数据 ----
     # 幂等：若 repo_dir 已存在有效仓库元数据（repodata/repomd.xml），说明此前已构建，
     # 跳过 cp + createrepo，避免重复拷贝（对应"ISO 内容已在目标目录则无需 cp"的诉求）。
-    ctx.run(f"mkdir -p {repo_dir}")
+    ctx.run(["mkdir", "-p", repo_dir])
     repo_ready = os.path.exists(os.path.join(repo_dir, "repodata", "repomd.xml"))
     if repo_ready:
         ctx.info(f"repo_dir 已存在有效仓库元数据，跳过 cp + createrepo：{repo_dir}")
     else:
-        ctx.run(f"cp -a {mp}/. {repo_dir}/")  # 拷贝 RPM（cp 而非 mv，源 ISO 保持不动）
-        ctx.run(f"createrepo {repo_dir}")
+        ctx.run(["cp", "-a", f"{mp}/.", f"{repo_dir}/"])  # 拷贝 RPM（cp 而非 mv，源 ISO 保持不动）
+        ctx.run(["createrepo", repo_dir])
 
     # ---- 配置 httpd 对外服务 ----
     # 关闭 httpd.conf 中的全局 Listen（默认 Listen 80），改由本工具托管 Listen，
@@ -612,12 +612,12 @@ def deploy_yum(cfg, ctx):
 
     # ---- 校验成功：写 Base.repo 切本机回网络源，删除本地源 + fstab 记录 ----
     # 0) 删除本地 ISO .repo（本机离线源移除）
-    ctx.run(f"rm -f {temp_repo}", check=False)
+    ctx.run(["rm", "-f", temp_repo], check=False)
     # 1) 覆盖写 Base.repo 指向本机网络源（http://<本机IP>/repo/）；原网络源 .bk 不恢复
     _write_base_repo(ctx, advertise)
     # 2) 删除本地源：卸载 /mnt/cdrom 并删除 /mnt/iso 拷贝
-    ctx.run(f"umount -l {mp} 2>/dev/null || true", check=False)
-    ctx.run(f"rm -f {iso_copy}", check=False)
+    ctx.run(["umount", "-l", mp], check=False)
+    ctx.run(["rm", "-f", iso_copy], check=False)
     # 3) 移除 fstab 托管记录
     if ctx.dry_run:
         ctx.info(f"would remove fstab lines marked '{MARK}'")
@@ -665,8 +665,8 @@ def deploy_nfs(cfg, ctx):
     ctx.run("systemctl disable rpcbind 2>/dev/null || true", check=False)
     # 安装
     ctx.run("yum install -y nfs-utils rpcbind")
-    ctx.run(f"mkdir -p {data_path}")
-    ctx.run(f"chmod +x {data_path}")
+    ctx.run(["mkdir", "-p", data_path])
+    ctx.run(["chmod", "+x", data_path])
     # 导出按白名单逐主机下发，root_squash 收敛 root 权限（不用 *(rw,no_root_squash) 通配）
     export_lines = "".join(
         f"{data_path} {host}(rw,root_squash,sync,no_subtree_check) {MARK}\n"
@@ -771,8 +771,8 @@ def deploy_dns(cfg, ctx):
     # 本服务不触碰 /etc/resolv.conf；systemd drop-in 由安装段重写并在其后 daemon-reload。
     ctx.run("systemctl stop dnsmasq 2>/dev/null || true", check=False)
     ctx.run("systemctl disable dnsmasq 2>/dev/null || true", check=False)
-    ctx.run(f"rm -f {old_conf}", check=False)
-    ctx.run(f"rm -f {dropin}", check=False)
+    ctx.run(["rm", "-f", old_conf], check=False)
+    ctx.run(["rm", "-f", dropin], check=False)
     if ctx.dry_run:
         ctx.info(f"would remove managed block from {conf}")
     else:
@@ -862,7 +862,7 @@ def allow_service_ports(ctx, ports):
         ctx.warn("firewalld 未运行：跳过端口放行，请确认主机/网络层已按需放行服务端口")
         return
     for port in ports:
-        ctx.run(f"firewall-cmd --permanent --add-port={port}")
+        ctx.run(["firewall-cmd", "--permanent", f"--add-port={port}"])
     ctx.run("firewall-cmd --reload")
 
 
