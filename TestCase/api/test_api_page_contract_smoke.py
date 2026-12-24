@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from common.build_package import build_package_args
 from common.clients import HubClient
 
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
@@ -87,7 +88,7 @@ def test_pipeline_stage_task_pages_full_crud_contract(
     assert items is not None, "stage tasks list shape unexpected"
     updated = hub_client.update(f"/tasks/{e2e_task['task']['id']}", {
         "name": "echo-task", "type": "Build", "image": "busybox",
-        "command": ["echo"], "args": ["e2e-page-v2"], "displayOrder": 1,
+        "command": ["sh"], "args": build_package_args("e2e-page-v2"), "displayOrder": 1,
     })
     assert updated.get("id") == e2e_task["task"]["id"], "task update returned no/mismatched id"
 

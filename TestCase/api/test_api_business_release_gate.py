@@ -16,18 +16,11 @@ Endpoint truth (console api + hub handlers, verified 2026-12-09):
   delivers when the runner reconnects). Every run shares the same spec snapshot
   → same ``pipelineVersion`` (build-once evidence; runs carry no artifactRef —
   the version identity fields are pipelineVersion/commitSha, models.PipelineRun).
-- DAG skip: a Failed task with no retries fails its stage; downstream stage
-  tasks are marked ``Skipped`` (runner TaskRunSkipped: "upstream
-  dependency failed"). Skipped = a "never runnable" summary row only — the
-  runner never created a TaskRun for it (runner failedPropagationSummary
-  sets phase=Skipped only when TaskRunRef is empty), so rerunning the
-  Skipped downstream task is a no-op: the hub RerunTask precondition passes
-  on the persisted summary row, but the runner RerunHandler finds no TaskRun
-  CR by label and logs "no TaskRun for rerun (ignored)" (console
-  utils/run.ts listing Skipped as rerunnable is misleading at the runner
-  layer). Downstream re-executes only via rerun of the Failed upstream task
-  (the runner deletes downstream TaskRuns and the DAG recreates them) or a
-  fresh run with the fixed task definition.
+- DAG failure propagation: a Failed task with exhausted retries makes
+  ``Decide`` return ``ActionFail`` (hub ``exec-architecture.md`` §3.2, no
+  partial-failure semantics); the whole run reaches Failed and downstream
+  tasks are never dispatched, staying ``Pending``. Recovery is a fresh run
+  after fixing the task definition.
 """
 
 from __future__ import annotations
@@ -39,6 +32,7 @@ from typing import Any
 import pytest
 from testkit.utils.wait import WaitHelper
 
+from common.build_package import build_package_args
 from common.clients import HubClient
 from common.control_retry import control_action_with_retry
 
@@ -107,7 +101,7 @@ def gate_pipeline(hub_client: HubClient, e2e_component: dict) -> Iterator[dict]:
                 "type": "Build",
                 "image": "busybox",
                 "command": ["sh"],
-                "args": ["-c", "echo deploy-ok"],
+                "args": build_package_args("deploy-ok"),
                 "displayOrder": 1,
                 "timeoutSeconds": 600,
                 "retryPolicy": {"maxRetries": 0},
@@ -290,15 +284,15 @@ def test_one_version_package_fans_out_to_multiple_environments(
 
 
 @pytest.mark.mutating
-def test_failed_task_propagates_skipped_to_downstream_and_recovers(
+def test_failed_task_blocks_downstream_and_recovers(
     hub_client: HubClient, e2e_component: dict
 ) -> None:
-    """DAG 失败传播：stage1 必败（exit 1, 无重试）→ 下游 stage 任务 Skipped；
-    rerun 下游任务后它离开 Skipped 并执行（人工恢复路径）。
+    """DAG 失败传播：stage1 必败（exit 1, 无重试）→ run 终态 Failed 且下游
+    从未调度（保持 Pending）；修复任务定义后触发新 run 恢复。
 
-    期望值来源：ui-04-task-flows.md §6.0/§6.2（阶段完成条件、失败不调度下游）
-    + runner TaskRunSkipped（upstream dependency failed）+ console
-    utils/run.ts（Failed/Skipped 可重跑）+ hub C-07 rerun 语义（该任务及其下游）。
+    期望值来源：docs/hub/features/exec-architecture.md §3.2（fail = 整 run
+    终态 Failed，无部分失败语义）+ internal/run/service/orchestrator.go::Decide
+    （重试耗尽直接 ActionFail，不拉起下游 segment）。
     """
     pipe = hub_client.create(
         "/pipelines",
@@ -348,7 +342,7 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
                 "type": "Build",
                 "image": "busybox",
                 "command": ["sh"],
-                "args": ["-c", "echo after-ok"],
+                "args": build_package_args("after-ok"),
                 "displayOrder": 1,
                 "timeoutSeconds": 600,
             },
@@ -366,15 +360,14 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
         )
         phases = _task_phases(hub_client, run_id)
         assert phases.get("boom") == "Failed", f"boom task not Failed: {phases}"
-        assert phases.get("after") == "Skipped", (
-            f"downstream task not Skipped after upstream failure (DAG propagation "
-            f"broken): {phases}"
+        assert phases.get("after") == "Pending", (
+            f"downstream task was dispatched despite upstream failure "
+            f"(DAG propagation broken): {phases}"
         )
 
-        # 人工恢复（真实运维语义）：PipelineRun CR 固化派发 spec，rerun 无法
-        # 改变必然失败的 command（boom 固定 exit 1，rerun 它只会再失败一次；
-        # Skipped 任务从未创建 TaskRun，rerun handler 对其 no-op）——恢复必须
-        # 修复任务定义后触发新 run，spec 从模板重新生成。
+        # 人工恢复（真实运维语义）：run 的 spec 快照已固化，重跑无法改变必然
+        # 失败的 command，且下游未创建过 TaskRun——恢复必须修复任务定义后触发
+        # 新 run，spec 从模板重新生成。
         fixed = hub_client.request(
             "PUT",
             f"/tasks/{t1['id']}",
@@ -382,7 +375,8 @@ def test_failed_task_propagates_skipped_to_downstream_and_recovers(
                 "name": "boom",
                 "type": "Build",
                 "image": "busybox",
-                "command": ["true"],
+                "command": ["sh"],
+                "args": build_package_args("boom-fixed-ok"),
                 "displayOrder": 1,
                 "timeoutSeconds": 300,
             },

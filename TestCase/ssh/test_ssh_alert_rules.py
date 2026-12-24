@@ -202,30 +202,29 @@ def test_sdp_alert_rules_present_and_healthily_evaluated_by_prometheus(monitorin
 
 
 def test_sdp_service_metrics_scraped_with_up_targets_and_hub_series(monitoring) -> None:
-    """hub/runner 指标面被 Prometheus 抓取：targets up 且 hub 业务指标入库。
+    """hub 指标面被 Prometheus 抓取：target up 且 hub 业务指标入库。
 
     ServiceMonitor 存在 ≠ 抓取成立（svc selector 错配/端点空/targetPort 拒连
     都会让 target 不出现或 down），故断言直接落在查询面：up=1 + sdp_hub_* 序列
-    非空。runner 侧旧镜像仅暴露 controller-runtime 基础指标（sdp_runner_* 需
-    指标 registry 修复随版本包发车），故 runner 只断言 up、不断言业务序列。
+    非空。ServiceMonitor 真源为 hub chart 的 <component>-metrics，runner 退役后
+    仅渲染 hub-metrics。
     """
     executor, ids = monitoring
     r = executor.execute(
-        f"kubectl get servicemonitor hub-metrics runner-metrics -n {SDP_NS} -o name",
+        f"kubectl get servicemonitor hub-metrics -n {SDP_NS} -o name",
         timeout=KUBECTL_TIMEOUT,
     )
-    assert "servicemonitor.monitoring.coreos.com/hub-metrics" in r.stdout and (
-        "servicemonitor.monitoring.coreos.com/runner-metrics" in r.stdout
-    ), f"platform ServiceMonitors not deployed:\n{r.stdout}\n{r.stderr}"
+    assert "servicemonitor.monitoring.coreos.com/hub-metrics" in r.stdout, (
+        f"platform ServiceMonitor not deployed:\n{r.stdout}\n{r.stderr}"
+    )
 
     up = _prom_api(executor, ids, "/api/v1/query?query=up")
     health = {
         s["metric"].get("job"): s["value"][1]
         for s in up["data"]["result"]
-        if s["metric"].get("job") in ("hub", "runner-metrics")
+        if s["metric"].get("job") == "hub"
     }
     assert health.get("hub") == "1", f"hub metrics target not up: {health}"
-    assert health.get("runner-metrics") == "1", f"runner metrics target not up: {health}"
 
     series = _prom_api(
         executor, ids, "/api/v1/query?query=sdp_hub_http_requests_total"

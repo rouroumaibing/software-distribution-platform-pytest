@@ -21,6 +21,7 @@ rather than reporting a false pass when kubectl/PG is unreachable.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import time
 import uuid
 from collections.abc import Iterator
@@ -30,6 +31,7 @@ from typing import Any
 
 import pytest
 
+from common.build_package import build_package_args
 from common.clients import HubClient
 
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
@@ -107,7 +109,7 @@ def perf_pipeline(hub_client: HubClient) -> Iterator[dict[str, Any]]:
             f"/stages/{stage['id']}/tasks",
             {
                 "name": "echo-task", "type": "Build", "image": "busybox",
-                "command": ["echo"], "args": ["perf"], "displayOrder": 1,
+                "command": ["sh"], "args": build_package_args("perf"), "displayOrder": 1,
             },
             "task",
         )
@@ -129,7 +131,7 @@ def perf_local_ready(api_config: Any, t_metrics: ModuleType) -> None:
     """
     try:
         t_metrics._pg_pod(api_config.namespace)
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         pytest.skip(f"local kind only; cloud path unverified ({exc})")
 
 

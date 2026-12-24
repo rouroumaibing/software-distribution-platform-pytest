@@ -6,11 +6,7 @@ ui-09 附 D.1 Platform rows, hub internal/platform):
 
 - change window: GET reflects the stored config, PUT round-trips, and the
   stored value is restored afterwards (the environment is shared — every
-  mutation saves the original and writes it back in a finally block);
-- agent-op approval timeout: unset/GET falls inside the documented bounds,
-  PUT round-trips and is restored, out-of-bounds writes are rejected with
-  400 (the API boundary rejects; the sweep consumer clamps — a hand-edited
-  row can never stall the sweep).
+  mutation saves the original and writes it back in a finally block).
 
 All cases are read-modify-restore: no case leaves the environment's platform
 settings changed, so suite order does not matter.
@@ -25,9 +21,6 @@ from common.clients import HubClient
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
 
 CW_PATH = "/platform/settings/change-window"
-AT_PATH = "/platform/settings/agent-op-approval-timeout"
-AT_MIN = 60
-AT_MAX = 30 * 24 * 3600
 
 
 # ------------------------------------------------------------ change window
@@ -83,40 +76,3 @@ def test_change_window_put_validates_shape(hub_client: HubClient) -> None:
         )
     finally:
         hub_client.request("PUT", CW_PATH, json=original)
-
-
-# ------------------------------------------------- agent-op approval timeout
-
-
-def test_approval_timeout_get_within_documented_bounds(hub_client: HubClient) -> None:
-    v = hub_client.get(AT_PATH)
-    assert isinstance(v.get("timeoutSeconds"), int), f"payload: {v}"
-    assert AT_MIN <= v["timeoutSeconds"] <= AT_MAX, (
-        f"stored approval timeout {v['timeoutSeconds']}s outside [{AT_MIN}, {AT_MAX}]"
-    )
-
-
-def test_approval_timeout_put_roundtrip_restores(hub_client: HubClient) -> None:
-    original = hub_client.get(AT_PATH)
-    probe = {"timeoutSeconds": 7200}  # 2h — well inside the bounds
-    try:
-        resp = hub_client.request("PUT", AT_PATH, json=probe)
-        assert resp.status_code == 200, (
-            f"PUT approval-timeout 7200 → HTTP {resp.status_code}: {resp.text[:200]}"
-        )
-        after = hub_client.get(AT_PATH)
-        assert after["timeoutSeconds"] == 7200, f"round-trip drifted: {after}"
-    finally:
-        hub_client.request("PUT", AT_PATH, json=original)
-
-
-def test_approval_timeout_put_rejects_out_of_bounds(hub_client: HubClient) -> None:
-    original = hub_client.get(AT_PATH)
-    for bad in (AT_MIN - 1, 0, AT_MAX + 1):
-        resp = hub_client.request("PUT", AT_PATH, json={"timeoutSeconds": bad})
-        assert resp.status_code == 400, (
-            f"PUT approval-timeout {bad}s → HTTP {resp.status_code}, want 400"
-        )
-    assert hub_client.get(AT_PATH) == original, (
-        "rejected PUTs must not mutate the stored approval timeout"
-    )

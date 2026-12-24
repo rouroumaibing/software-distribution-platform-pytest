@@ -29,6 +29,7 @@ import pytest
 from testkit.utils.wait import WaitHelper
 
 from common.api_tunnel import ApiTunnel
+from common.build_package import build_package_args
 from common.clients import HubClient
 from common.config_models import ApiConfig, SshConfig
 
@@ -209,7 +210,8 @@ def e2e_task(hub_client: HubClient, e2e_pipeline: dict) -> Iterator[dict[str, An
     assert stage.get("id"), "stage create returned no data.id"
     task = hub_client.create(f"/stages/{stage['id']}/tasks", {
         "name": "echo-task", "type": "Build", "image": "busybox",
-        "command": ["echo"], "args": ["e2e-page"], "displayOrder": 1,
+        "command": ["sh"], "args": build_package_args("e2e-page"),
+        "displayOrder": 1,
     })
     assert task.get("id"), "task create returned no data.id"
     try:

@@ -5,17 +5,14 @@ Design truth: ``docs/design/api/test_api_business_component_admin.md``.
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - environments: generic CRUD over ``/environments`` (POST create / GET detail /
   PUT update / DELETE), payload = ``models.Environment`` echo convention.
-- configs: ``GET /components/:id/configs?environmentId=`` (filter param is
-  ``environmentId`` — the design doc's earlier ``envFilter`` guess was wrong),
-  ``PUT /components/:id/configs/:key`` upserts ``models.ComponentConfig`` JSON
-  (``environmentId`` in body = env-scoped override row; absent = global row),
-  ``DELETE /components/:id/configs/:key[?environmentId=]`` (no query = global
-  row; with query = override row).
+- configs: ``PUT /components/:id/env-configs/:envId`` saves the per-environment
+  values document (``ActionConfigUpdate`` gate); full contract in
+  ``test_api_env_config_contract.py``.
 - directory user: ``POST /keycloak/users {username,email,initialPassword?}``
   -> ``{id, temporaryPassword, requiredActions}``; first login returns 400
   (UPDATE_PASSWORD) until ``POST /auth/password {username,oldPassword,newPassword}``.
 
-P0 scope: environment CRUD, config dual-scope upsert, ephemeral account
+P0 scope: environment CRUD, config write gate, ephemeral account
 fixture chain (create -> forced password change -> usable session -> hard
 delete with 404 idempotency). Role-binding / artifact cases are P1/P2.
 """
@@ -41,16 +38,6 @@ TEMP_PASSWORD_MIN = 12  # hub CreateUser: < 12 chars rejected (keycloak_director
 
 def _unique(key: str) -> str:
     return f"{key}-{uuid.uuid4().hex[:8]}"
-
-
-def _config_keys(
-    hub_client: HubClient, comp_id: str, environment_id: str | None = None
-) -> list[str]:
-    params: dict[str, Any] = {"page": 1, "pageSize": 100}
-    if environment_id:
-        params["environmentId"] = environment_id
-    rows = hub_client.get(f"/components/{comp_id}/configs", params=params)
-    return [r.get("key") for r in (rows.get("items") or [])]
 
 
 # ------------------------------------------------------------ 资源夹具
@@ -261,97 +248,6 @@ def test_env_crud_binds_target_and_env_type(
 
 
 @pytest.mark.mutating
-def test_config_upsert_scoped_by_environment(
-    hub_client: HubClient, e2e_component: dict, admin_env: dict
-) -> None:
-    """配置双作用域（全局默认 + 环境覆盖）：upsert / 过滤 / secret 不回显 / 删除。
-
-    期望值来源：console ``component.ts``（listConfigs 的 environmentId 过滤、
-    upsertConfig 的 PUT 到具体 key）+ hub ``config.go``（DELETE 带环境删覆盖行、
-    不传删全局行）；两查询命中集合不同的分层断言不绑定具体合并语义【未运行验证】。
-    """
-    comp_id = e2e_component["id"]
-    global_key = _unique("biz-admin-cfg")
-    secret_key = _unique("biz-admin-secret")
-    try:
-        # 全局默认行
-        upserted = hub_client.update(
-            f"/components/{comp_id}/configs/{global_key}",
-            {
-                "value": "global-value",
-                "isSecret": False,
-                "description": "business admin config case",
-            },
-        )
-        assert upserted.get("key") == global_key, "global config upsert key mismatch"
-
-        # 同 key 环境级覆盖行（environmentId 在 body：namespace overlay 语义）
-        override = hub_client.update(
-            f"/components/{comp_id}/configs/{global_key}",
-            {
-                "environmentId": admin_env["id"],
-                "value": "env-override-value",
-                "isSecret": False,
-            },
-        )
-        assert override.get("environmentId") == admin_env["id"], (
-            f"override row environmentId={override.get('environmentId')!r} "
-            f"!= {admin_env['id']}"
-        )
-
-        # 不带过滤：全局 + 覆盖行并存；带 environmentId 过滤：命中集合不同
-        assert global_key in _config_keys(hub_client, comp_id), (
-            "global row missing from unfiltered list"
-        )
-        assert global_key in _config_keys(hub_client, comp_id, admin_env["id"]), (
-            "override row not visible under its environment filter"
-        )
-
-        # secret 行：只断言明文不回显（effect not mechanism），不假设脱敏串形态
-        hub_client.update(
-            f"/components/{comp_id}/configs/{secret_key}",
-            {
-                "value": "s3cret-plaintext-do-not-echo",
-                "isSecret": True,
-            },
-        )
-        refreshed = hub_client.get(
-            f"/components/{comp_id}/configs", params={"page": 1, "pageSize": 100}
-        )
-        secret_row = next(
-            (r for r in (refreshed.get("items") or []) if r.get("key") == secret_key),
-            None,
-        )
-        assert secret_row is not None, "secret row missing from config list"
-        assert secret_row.get("isSecret") is True, "secret flag not persisted"
-        assert secret_row.get("value") != "s3cret-plaintext-do-not-echo", (
-            "secret plaintext echoed back in list (isSecret row leaks value)"
-        )
-
-        # 删除语义：带 environmentId 删覆盖行，不传删全局行
-        hub_client.request(
-            "DELETE",
-            f"/components/{comp_id}/configs/{global_key}",
-            params={
-                "environmentId": admin_env["id"],
-            },
-        )
-        assert global_key in _config_keys(hub_client, comp_id), (
-            "global row wrongly removed by env-scoped delete"
-        )
-        hub_client.delete(f"/components/{comp_id}/configs/{global_key}")
-        assert global_key not in _config_keys(hub_client, comp_id), (
-            "global row survived unscoped delete"
-        )
-    finally:
-        for key in (global_key, secret_key):
-            try:
-                hub_client.delete(f"/components/{comp_id}/configs/{key}")
-            except RuntimeError as exc:
-                print(f"[cleanup] config {key} delete tolerated failure: {exc}")
-
-
-@pytest.mark.mutating
 def test_autotest_account_first_login_requires_password_change(
     autotest_user: dict[str, Any],
 ) -> None:
@@ -378,9 +274,9 @@ def test_autotest_account_first_login_requires_password_change(
 # 契约真源（2026-12-09 核实）：
 # - decision 端点 POST /pipelines/:id/runs/:runId/tasks/:taskName/decision 的
 #   权限门在中间件（hub cmd/hub/main.go: wrap(..., permmodels.ActionApprovalApprove,
-#   ...)）—— 无 approval:approve 的调用方收到 403，到不了 handler。
+#   ...)）—— 无 pipeline:approval:approve 的调用方收到 403，到不了 handler。
 # - 内置角色动作集（hub internal/permission/service/bootstrap.go）：仅
-#   component-approver / component-admin 持有 approval:approve；component-viewer
+#   component-approver / component-admin 持有 pipeline:approval:approve；component-viewer
 #   只读四动作、component-editor 含 pipeline:trigger 但无审批权。
 # - capabilities = GET /components/:id/capabilities，返回「当前主体」有效动作集
 #   （console capabilities.ts：解析复用强制中间件 ResolveComponentActions）。
@@ -447,10 +343,10 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
     autotest_user: dict[str, Any],
 ) -> None:
     """能力集反查（铁律 4：绑定 API 2xx ≠ 授权生效）：绑 approver 后该用户
-    capabilities 出现 approval:approve，解绑后消失。
+    capabilities 出现 pipeline:approval:approve，解绑后消失。
 
     期望值来源：bootstrap.go 内置 component-approver 动作集
-    (component:read/pipeline:read/approval:approve/artifact:read)；
+    (component:component:read/pipeline:pipeline:read/pipeline:approval:approve/artifact:artifact:read)；
     subjectId 用 KC id（= token sub），不是用户名。
     """
     comp_id = e2e_component["id"]
@@ -459,7 +355,7 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
     _unbind_all_for_subject(hub_client, comp_id, user["id"])  # 基线归零（幂等）
 
     # capabilities 是 autotest_user 自己的会话查询的（subject = 该用户 token）
-    # capabilities 端点本身要求 component:read（ResourceComponent 门）——未绑定
+    # capabilities 端点本身要求 component:component:read（ResourceComponent 门）——未绑定
     # 用户连端点都进不去（403），这正是「绑定 API 2xx ≠ 授权生效」的反向印证。
     # 2026-12-09 云上探针证实：未绑定 GET capabilities 403。
     before_user = user["client"].request("GET", f"/components/{comp_id}/capabilities")
@@ -475,11 +371,11 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
             f"bound user capabilities read failed: HTTP {caps.status_code}"
         )
         actions = (caps.json().get("data") or {}).get("actions") or []
-        assert "approval:approve" in actions, (
-            f"bound approver capabilities missing approval:approve: {actions}"
+        assert "pipeline:approval:approve" in actions, (
+            f"bound approver capabilities missing pipeline:approval:approve: {actions}"
         )
-        assert "component:read" in actions, (
-            f"bound approver capabilities missing component:read: {actions}"
+        assert "component:component:read" in actions, (
+            f"bound approver capabilities missing component:component:read: {actions}"
         )
     finally:
         hub_client.delete(f"/role-bindings/{binding_id}")
@@ -495,13 +391,13 @@ def test_component_role_binding_create_and_remove_changes_capabilities(
 def test_component_access_denied_for_unbound_user(
     hub_client: HubClient,
     e2e_component: dict,
+    admin_env: dict,
     autotest_user: dict[str, Any],
 ) -> None:
     """未绑定主体：受控写操作被权限中间件拒绝（403），写动作不在能力集。
 
     期望值来源：hub 权限模型（组件动作默认拒绝，绑定授予）；写端点选
-    config upsert（component-editor 级动作 config:update，viewer/无绑定均无）。
-    精确拒绝码 403 按中间件 fail 语义【未运行验证】。
+    env-configs save（component-editor 级动作 config:config:update，viewer/无绑定均无）。
     """
     comp_id = e2e_component["id"]
     user = autotest_user
@@ -509,8 +405,8 @@ def test_component_access_denied_for_unbound_user(
 
     denied = user["client"].request(
         "PUT",
-        f"/components/{comp_id}/configs/{_unique('biz-deny-cfg')}",
-        json={"value": "should-be-denied", "isSecret": False},
+        f"/components/{comp_id}/env-configs/{admin_env['id']}",
+        json={"overrides": {_unique("biz-deny-cfg"): "should-be-denied"}},
     )
     assert denied.status_code == 403, (
         f"unbound user config write not denied as expected: HTTP {denied.status_code} "
@@ -519,8 +415,8 @@ def test_component_access_denied_for_unbound_user(
 
     caps = user["client"].request("GET", f"/components/{comp_id}/capabilities")
     actions = (caps.json().get("data") or {}).get("actions") or []
-    assert "config:update" not in actions, (
-        f"unbound user capabilities still grant config:update: {actions}"
+    assert "config:config:update" not in actions, (
+        f"unbound user capabilities still grant config:config:update: {actions}"
     )
 
 
@@ -532,7 +428,7 @@ def test_approval_decision_gate_and_self_review_allowed(
     autotest_user: dict[str, Any],
 ) -> None:
     """审批门 + 自审放行（§4.4 反转语义）：
-    ① 无 approval:approve 的用户 decision → 403（中间件拒绝）；
+    ① 无 pipeline:approval:approve 的用户 decision → 403（中间件拒绝）；
     ② 触发者本人（平台管理员，§4.4 豁免范围）decision 自己的 run → 200 且
        run 离开 WaitingApproval。
     runner 不在线（run 停在 Pending/Running）属环境前提缺失 → SKIP。
@@ -605,7 +501,7 @@ def test_approval_decision_gate_and_self_review_allowed(
             json={"approved": True},
         )
         assert denied.status_code == 403, (
-            f"decision without approval:approve not denied: HTTP {denied.status_code} "
+            f"decision without pipeline:approval:approve not denied: HTTP {denied.status_code} "
             f"(body: {denied.text[:200]})"
         )
 

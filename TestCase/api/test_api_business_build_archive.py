@@ -31,6 +31,7 @@ from typing import Any
 
 import pytest
 
+from common.build_package import build_package_args
 from common.clients import HubClient
 
 pytestmark = [pytest.mark.api, pytest.mark.requires_cloud]
@@ -92,7 +93,7 @@ def build_task(hub_client: HubClient, build_pipeline: dict) -> Iterator[dict[str
             "type": "Build",
             "image": "busybox",
             "command": ["sh"],
-            "args": ["-c", "echo build-ok"],
+            "args": build_package_args("build-ok"),
             "displayOrder": 1,
             "timeoutSeconds": 600,
         },
@@ -270,7 +271,7 @@ def test_pipeline_version_diff_and_rollback_restores_stage_definition(
             "type": "Build",
             "image": "busybox",
             "command": ["sh"],
-            "args": ["-c", "echo build-ok-v2"],
+            "args": build_package_args("build-ok-v2"),
             "displayOrder": task.get("displayOrder") or 1,
             "timeoutSeconds": task.get("timeoutSeconds") or 600,
         },
@@ -323,6 +324,6 @@ def test_pipeline_version_diff_and_rollback_restores_stage_definition(
     task_items = tasks.get("items") if isinstance(tasks, dict) else tasks
     current = next((t for t in (task_items or []) if t.get("name") == "build"), None)
     assert current is not None, "rolled-back task 'build' missing from stage definition"
-    assert current.get("args") == ["-c", "echo build-ok"], (
+    assert current.get("args") == build_package_args("build-ok"), (
         f"rollback did not restore task args: {current.get('args')!r}"
     )

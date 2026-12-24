@@ -27,6 +27,7 @@ import requests
 from testkit.ssh.executor import SSHExecutor
 from testkit.utils.wait import WaitHelper, WaitTimeout
 
+from common.build_package import build_package_args
 from common.clients import HubClient
 from common.config_models import ApiConfig, SshConfig
 
@@ -144,7 +145,8 @@ def artifact_run(
                 "name": "noop",
                 "type": "Build",
                 "image": "busybox",
-                "command": ["true"],
+                "command": ["sh"],
+                "args": build_package_args("s5-noop"),
                 "displayOrder": 1,
                 "timeoutSeconds": 300,
             },
