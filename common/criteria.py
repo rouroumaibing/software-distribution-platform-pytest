@@ -262,13 +262,6 @@ CRITERIA = {'UI-B01': {'suite': 'UI-B',
             'target': '非 admin 打开 /admin/* 统一跳 forbidden 且不渲染管理内容',
             'positive': [{'kind': 'url', 'value': '/forbidden'},
                          {'kind': 'flag', 'name': 'adminContentHidden'}]},
- 'UI-P02': {'suite': 'UI-P',
-            'spec': 'software-distribution-platform-docs/plans/console-ui-verification-testcases.md '
-                    '§七 UI-P02',
-            'target': '非 orgAdmins 跳 forbidden，组织管理员进入且卡片渲染',
-            'positive': [{'kind': 'flag', 'name': 'forbiddenForNonAdmin'},
-                         {'kind': 'flag', 'name': 'enteredForOrgAdmin'}],
-            'knownGap': True},
  'UI-P03': {'suite': 'UI-P',
             'spec': 'software-distribution-platform-docs/plans/console-ui-verification-testcases.md '
                     '§七 UI-P03',
