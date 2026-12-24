@@ -139,6 +139,7 @@ class NfsServiceConfig(BaseModel):
 
     enable: bool = True
     data_path: str = "/data/nfs"  # nfs 导出目录
+    allow_hosts: str = ""  # 导出客户端白名单（空格分隔 IPv4/CIDR；空 = 安装器拒绝导出）
 
 
 class NtpServiceConfig(BaseModel):

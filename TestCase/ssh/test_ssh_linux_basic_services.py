@@ -45,6 +45,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+import yaml
 from testkit.ssh.executor import SSHExecutor, SSHResult
 from testkit.utils.wait import WaitHelper, WaitTimeout
 
@@ -72,21 +73,16 @@ def _render_installer_config(cfg: BasicServicesConfig) -> str:
     fields verbatim (plus ``node_ip`` for the connection); the rendered file
     is a deployment input generated at runtime — never a committed artifact.
     """
-    return (
-        "yum:\n"
-        f"  enable: {str(cfg.yum.enable).lower()}\n"
-        f"  iso_path: {cfg.yum.iso_path}\n"
-        f"  repo_dir: {cfg.yum.repo_dir}\n"
-        "nfs:\n"
-        f"  enable: {str(cfg.nfs.enable).lower()}\n"
-        f"  data_path: {cfg.nfs.data_path}\n"
-        "ntp:\n"
-        f"  enable: {str(cfg.ntp.enable).lower()}\n"
-        "dns:\n"
-        f"  enable: {str(cfg.dns.enable).lower()}\n"
-        f"  domain: {cfg.dns.domain}\n"
-        f"  map_ip: {cfg.dns.map_ip}\n"
-    )
+    # Serialize from the Pydantic sections so installer config stays a single
+    # source of truth: adding a field to the model automatically reaches the
+    # rendered config instead of silently drifting behind the installer.
+    sections = {
+        "yum": cfg.yum.model_dump(),
+        "nfs": cfg.nfs.model_dump(),
+        "ntp": cfg.ntp.model_dump(),
+        "dns": cfg.dns.model_dump(),
+    }
+    return yaml.safe_dump(sections, sort_keys=False, allow_unicode=True)
 
 
 def _precheck_effective_config(
