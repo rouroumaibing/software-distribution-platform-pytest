@@ -18,6 +18,7 @@ cloud browser run.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import uuid
@@ -29,13 +30,16 @@ import pytest
 
 pytestmark = [pytest.mark.ui, pytest.mark.requires_cloud, pytest.mark.mutating]
 
+# UI 隧道本地端口（与 api 层 8443 错开，两个隧道可同时存活）
+UI_TUNNEL_LISTEN_PORT = 8444
+
 FLOW_IDS = [
-    "component_env",  # UI-F01 UI 建组件与对接环境后可见
-    "daily_pipeline",  # UI-F02 日常流水线编排/触发/监控/日志
-    "version_archive",  # UI-F03 版本归档产出版本包进制品库
-    "version_transfer",  # UI-F04 转测消费制品库版本包
-    "prod_gate",  # UI-F05 审批门禁后发布多套环境
-    "failure_branch",  # UI-F06 失败→重试/重投/跳过→灰度回滚
+    "UI-F01",  # UI 建组件与对接环境后可见
+    "UI-F02",  # 日常流水线编排/触发/监控/日志
+    "UI-F03",  # 版本归档产出版本包进制品库
+    "UI-F04",  # 转测消费制品库版本包
+    "UI-F05",  # 审批门禁后发布多套环境
+    "UI-F06",  # 失败→重试/重投/跳过→灰度回滚
 ]
 
 
@@ -59,7 +63,10 @@ class ConsoleDriver:
 
         self._pw = sync_playwright().start()
         self.browser = self._pw.chromium.launch(headless=True)
-        self.page = self.browser.new_page()
+        # 隧道形态下证书与本地端口不匹配（ERR_CERT_AUTHORITY_INVALID）；
+        # 云上环境走的是私有 CA 签发的网关证书，浏览器端按私有 CA 校验，
+        # 与 api 层 verify_tls=false 的裁定一致。
+        self.page = self.browser.new_page(ignore_https_errors=True)
         self.base = web_base_url.rstrip("/")
         self.api_calls: list[str] = []
         self.page.on(
@@ -96,7 +103,35 @@ def ui_suite(
 
     配置取真源夹具：common_config.web_base_url（console 入口）+ api_config
     的 hub 登录凭据（CASE-DESIGN「环境前置」段）；证据落 stable_evidence_dir。
+
+    隧道开关（#35）：与 api 层共用 ``SDP_E2E_API_TUNNEL=1``。本机无公网路径时
+    console 443 直连被拒，经跳板机 SSH direct-tcpip 隧道（本地 8444 → 跳板机 →
+    域名:443）访问；隧道不可达 SKIP（与 api 层语义一致）。域名取自
+    ``common.web_base_url``，跳板机侧 hosts 解析，不写死任何 IP。
     """
+    tunnel = None
+    if os.environ.get("SDP_E2E_API_TUNNEL", "") == "1":
+        from urllib.parse import urlparse
+
+        from common.api_tunnel import ApiTunnel
+
+        parsed = urlparse(common_config.web_base_url)
+        if parsed.hostname:
+            try:
+                tunnel = ApiTunnel(
+                    request.getfixturevalue("ssh_config"),
+                    remote_host=parsed.hostname,
+                    listen_port=UI_TUNNEL_LISTEN_PORT,
+                    remote_port=443,
+                )
+                tunnel.start()
+                common_config.web_base_url = (
+                    f"{parsed.scheme}://{parsed.hostname}:{UI_TUNNEL_LISTEN_PORT}"
+                )
+            except Exception as exc:  # noqa: BLE001 - 隧道不可达属环境前置缺失
+                if tunnel is not None:
+                    tunnel.stop()
+                pytest.skip(f"ui tunnel to jump host unavailable: {exc}")
     from common.contract_runner import ContractSuite
 
     try:
@@ -134,6 +169,8 @@ def ui_suite(
     finally:
         driver.close()
         suite.finish(meta={"flows": FLOW_IDS})
+        if tunnel is not None:
+            tunnel.stop()
 
 
 def _record(suite: Any, case_id: str, name: str, observation: dict[str, Any]) -> None:
