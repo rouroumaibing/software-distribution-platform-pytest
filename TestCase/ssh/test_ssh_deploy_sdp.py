@@ -32,7 +32,8 @@ from common.config_models import DbConfig, VersionRegistry
 
 pytestmark = [pytest.mark.ssh, pytest.mark.destructive]
 
-COMPONENTS = ("hub", "console", "runner")
+COMPONENTS = ("hub", "console", "runner")  # 制品集合（含无 chart 的 exec 镜像）
+CHART_COMPONENTS = ("hub", "console")  # helm 发布集合（runner 已退役为纯 exec 镜像）
 
 _PACKAGE_NAME = re.compile(
     r"^(?P<component>hub|console|runner)_(?P<version>\d{2}\.\d{2}\.\d+)_"
@@ -1497,7 +1498,7 @@ def align_sdp_backend_client_secret(
 # 但 hub 不消费——per-target 凭据是唯一机器身份（RUNNER-ENROLL-ONLY-2026-12-16）。
 PLATFORM_SECRET_NAME = "sdp-platform-secrets"
 PLATFORM_SECRET_PLAN: tuple[tuple[str, str, str], ...] = (
-    ("credential-encryption-key", "hex32", ""),
+    ("credential-encryption-key", "printable32", ""),
     ("gateway-token", "base64_32", ""),
     ("backend-client-secret", "hex32", "backend"),
     ("admin-password", "hex16", "admin"),
@@ -1541,12 +1542,13 @@ def ensure_platform_secret(
     # python3 - <<B ... B\nA' 内层 B 行被执行为代码）；与 align_* 的单层
     # bash -s 先例同型。
     script = (
-        "import base64, json, subprocess\n"
+        "import base64, json, subprocess, sys\n"
         f"NS = {namespace!r}\n"
         f"NAME = {PLATFORM_SECRET_NAME!r}\n"
         f"PLAN = json.loads({json.dumps(plan)!r})\n"
         "ALGS = {\n"
         "    'hex32': ['openssl', 'rand', '-hex', '32'],\n"
+        "    'printable32': ['bash', '-c', 'openssl rand -base64 48 | cut -c1-32'],\n"
         "    'base64_32': ['openssl', 'rand', '-base64', '32'],\n"
         "    'hex16': ['openssl', 'rand', '-hex', '16'],\n"
         "}\n"
@@ -1581,12 +1583,13 @@ def ensure_platform_secret(
         "    cmd = ['kubectl', '-n', NS, 'create', 'secret', 'generic', NAME]\n"
         "    for key, b64v in sorted(data.items()):\n"
         "        cmd.append('--from-literal=%s=%s' % (key, base64.b64decode(b64v).decode()))\n"
-        "    subprocess.check_call(cmd)\n"
+        "    subprocess.check_call(cmd, stdout=sys.stderr)\n"
         "else:\n"
         "    changed = {k: v for k, v in data.items() if cur.get(k) != v}\n"
         "    if changed:\n"
         "        subprocess.check_call(['kubectl', '-n', NS, 'patch', 'secret', NAME,\n"
-        "            '--type', 'merge', '-p', json.dumps({'data': changed})])\n"
+        "            '--type', 'merge', '-p', json.dumps({'data': changed})],\n"
+        "            stdout=sys.stderr)\n"
         "print(json.dumps({'name': NAME, 'mode': mode,\n"
         "                  'keys': sorted(data), 'actions': actions}))\n"
     )
@@ -3838,7 +3841,7 @@ def _run_deploy_combo(
     plans: list[DeployPlan] = []
     monitoring_stack_install_needed = False  # 路径二标记：hub plan 判定集群无 operator，需在 components 前自装监控栈（循环外持有，防迭代重置）
     prometheus_stack_present = common_config.alerting_metrics_enabled  # 最终监控栈在位与否（既有 operator 或自装）：runner 分支据此开 metrics 抓取（循环外持有，防迭代重置）
-    for component in COMPONENTS:
+    for component in CHART_COMPONENTS:
         pkg = prereqs.packages[component]
         selected[component] = pkg.path
 
@@ -3960,7 +3963,7 @@ def _run_deploy_combo(
         clock.stop("alert_delivery")
 
     clock.start("components_commit")
-    # P-9 并行化：三个组件 release 互不依赖（各自 helm install），并发提交；
+    # P-9 并行化：各组件 release 互不依赖（各自 helm install），并发提交；
     # 证据按组件归位，失败原样透出（A3 断言语义不变）。SSHExecutor 经
     # paramiko 多通道并发执行，与 P-9 harbor 后台线程同源先例。
     commit_evidence: dict[str, DeployEvidence] = {}
@@ -3986,7 +3989,7 @@ def _run_deploy_combo(
     state = wait_converged(
         ssh_executor,
         namespace,
-        list(COMPONENTS),
+        list(CHART_COMPONENTS),
         ssh_config.wait_resources_timeout,
         wait_timing.interval,
     )
@@ -3994,7 +3997,7 @@ def _run_deploy_combo(
     clock.stop("converge")
 
     clock.start("post_verify")
-    for component in COMPONENTS:
+    for component in CHART_COMPONENTS:
         assert component in state.releases, f"A4: helm release {component} not found"
         expected_ref = commit_evidence[component].image_ref
         assert state.image_refs.get(component, "") == expected_ref, (
