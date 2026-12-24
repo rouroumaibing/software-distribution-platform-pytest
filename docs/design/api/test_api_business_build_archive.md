@@ -1,7 +1,7 @@
 # test_api_business_build_archive — 构建链路：shell 命令任务、hub 制品闭环、版本回滚（S1 / P1）
 
 > 用例：`TestCase/api/test_api_business_build_archive.py`；
-> 命令任务先例：`TestCase/api/test_api_page_contract_smoke.py` 的 `e2e_task`；
+> 命令任务先例：`TestCase/api/conftest.py` 的 `e2e_task` 夹具（不在 smoke 文件内）；`build_package_args` helper 见 `common/build_package.py`；
 > 前端配置入口：`console/src/components/TaskFormDrawer.vue`、`console/src/api/pipeline.ts`。
 
 ## 1. 设计目的
@@ -15,8 +15,7 @@
 
 - **无预设阶段模板**（缺口 N3）：前端 `kind` 仅分类标签，阶段/任务自由组合。用例显式建 stage(build)+task(Build)，
   不假设「构建流水线自动带归档阶段」。
-- **shell 命令即契约**：task 用 `command:["sh"], args:["-c", "echo build-ok"]`（与 smoke `e2e_task` 的 `command/args` 形态一致），
-  断言日志含 `build-ok`——这是「每个子任务运行代码库 shell 命令」的可观测证据，不是抽象 2xx。
+- **shell 命令即契约**：task 用 `command:["sh"], args: build_package_args("build-ok")`——helper 生成「`echo build-ok` + 产出合规 tar.gz」的 18 行打包脚本（`common/build_package.py:21-45`），与 smoke `e2e_task` 同形态；单行 `echo` 不够是因为 hub Build postflight（`jobbuild/build_postflight*.go`）强制发布包契约，无 tar.gz 产出的 Build 任务会被判失败。断言日志含 `build-ok`——这是「每个子任务运行代码库 shell 命令」的可观测证据，不是抽象 2xx。
 - **判定权分层**：run 终态轮询沿用 smoke 的 `WaitHelper` + `TERMINAL_PHASES`（Succeeded/Failed/Cancelled 任一即达终态）；
   终态契约常量与共享 conftest 同值、文件内定义（跨文件不 import conftest——pytest 特殊模块名，ssh 用例同款先例）。
 - **制品闭环按真源校正**（2026-12-09 审计）：hub 侧上传闭环是两阶段端点
@@ -38,9 +37,9 @@
 
 | 用例 | 前置条件 | 操作 | 断言（期望值来源） |
 | --- | --- | --- | --- |
-| `test_build_pipeline_command_task_reaches_terminal_and_emits_log` | module fixture：pipeline(kind=build)+stage+task(sh -c echo build-ok)；触发 run 轮询终态 | `POST /pipelines/:id/runs {}` → `WaitHelper` 轮询 `GET /runs/:runId` 到终态 → `GET /runs/:runId/tasks` → `GET /runs/:runId/tasks/:taskName/log` | run.phase == Succeeded；tasks 含 taskName `build` 且 phase Succeeded；log `chunk` 拼接含 `build-ok`。**来源**：用户「子任务运行 shell 命令」+ smoke 轮询模式 + `runApi.logs` 契约（`console/src/api/run.ts`） |
+| `test_build_pipeline_command_task_reaches_terminal_and_emits_log` | module fixture：pipeline(kind=build)+stage+task(`args=build_package_args("build-ok")`)；触发 run 轮询终态 | `POST /pipelines/:id/runs {}` → `WaitHelper` 轮询 `GET /runs/:runId` 到终态 → `GET /runs/:runId/tasks` → `GET /runs/:runId/tasks/:taskName/log` | run.phase == Succeeded；tasks 含 taskName `build` 且 phase Succeeded；log `chunk` 拼接含 `build-ok`。**来源**：用户「子任务运行 shell 命令」+ smoke 轮询模式 + `runApi.logs` 契约（`console/src/api/run.ts`） |
 | `test_artifact_upload_stream_registers_into_component_artifacts` | 上例的终态 run（`runs.ComponentOfRun` 需 run 存在，无 phase 前置校验） | `PUT /runs/:runId/artifacts/report.txt`（octet-stream 字节体）→ `GET /artifacts?componentId=` → `DELETE /artifacts/:id` → 再查列表 | 上传 200 且返回行 `pipelineRunId==runId`、`version` 非空、`sizeBytes==len(body)`；列表命中该 id；删除后列表不含。**来源**：hub `internal/artifact/handler/artifact.go` 路由注册（`PUT /runs/:id/artifacts/:name`）+ `UploadStream` 语义；runner 不调用此端点是缺口 N9，用例不为它背书 |
-| `test_pipeline_version_diff_and_rollback_restores_stage_definition` | 同一 module fixture（参数引用 build_run 钉顺序：回滚清结构必须发生在构建 run 终态之后） | 记录编辑前版本基线 → `PUT /tasks/:id` 改 args → `GET /pipelines/:id/versions` → `GET .../versions/:edited/diff?against=:base` → `POST .../versions/:base/rollback` → 按 name 复读 stage/task | 版本数 ≥ 基线+1；diff `identical=false` 且 `summary.tasksModified≥1` 且任务 `build` 的 `args` 字段变化在 fields 中；rollback 返回 `restoredVersion==base`、`newVersion==edited+1`；复读 task `build` 的 args 恢复为 `["-c","echo build-ok"]`。**来源**：`console/src/api/pipeline.ts`（`PipelineVersionDiff`、`VersionRollbackResult`）+ `hub/internal/pipeline/service/version.go`（Publish 去重、Compare 方向、Rollback 重建） |
+| `test_pipeline_version_diff_and_rollback_restores_stage_definition` | 同一 module fixture（参数引用 build_run 钉顺序：回滚清结构必须发生在构建 run 终态之后） | 记录编辑前版本基线 → `PUT /tasks/:id` 改 args → `GET /pipelines/:id/versions` → `GET .../versions/:edited/diff?against=:base` → `POST .../versions/:base/rollback` → 按 name 复读 stage/task | 版本数 ≥ 基线+1；diff `identical=false` 且 `summary.tasksModified≥1` 且任务 `build` 的 `args` 字段变化在 fields 中；rollback 返回 `restoredVersion==base`、`newVersion==edited+1`；复读 task `build` 的 args 恢复为 `build_package_args("build-ok")`（与编辑前逐字相等，py:327）。**来源**：`console/src/api/pipeline.ts`（`PipelineVersionDiff`、`VersionRollbackResult`）+ `hub/internal/pipeline/service/version.go`（Publish 去重、Compare 方向、Rollback 重建） |
 
 ## 4. 一致性校验
 
@@ -64,4 +63,5 @@
 | 日期 | 变更 | 依据 |
 | --- | --- | --- |
 | 2026-12-09 | 初版：构建三命题（shell 日志 / produces 归档 / 版本回滚）设计 | 用户业务流程描述；business-scenario-plan.md §3.2；console pipeline.ts；hub version.go |
+| 2026-12-24 | 对账同步：task args 形态更正为 `build_package_args("build-ok")`（原写 `[-c, echo build-ok]`，与 hub Build postflight 发布包契约不符）；`e2e_task` 先例位置更正为 `TestCase/api/conftest.py` | hub `jobbuild/build_postflight*.go`；`common/build_package.py:21-45` |
 | 2026-12-09 | 代码落地修订：produces 归档用例改写为 hub 两阶段上传闭环用例（真源核实 upload-url 只铸 URL 不登记）；立缺口 N9（runner 无收集上传实现）；版本断言改动态基线 + 按 name 定位；用例 gate 全绿（ruff/format/collect 3/config smoke），线上真跑【未运行验证】 | hub artifact.go 路由与 UploadStream；runner 仓 grep 审计；version.go Publish/Compare/Rollback 语义 |

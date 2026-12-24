@@ -414,10 +414,17 @@ def test_component_access_denied_for_unbound_user(
     )
 
     caps = user["client"].request("GET", f"/components/{comp_id}/capabilities")
-    actions = (caps.json().get("data") or {}).get("actions") or []
-    assert "config:config:update" not in actions, (
-        f"unbound user capabilities still grant config:config:update: {actions}"
+    # 未绑定主体连 capabilities 读也被门禁（与上一用例 after_caps 403 同口径）；
+    # 先验状态码，避免 403 响应体无 data.actions 时 `not in []` 空集恒真（pytest#37）。
+    assert caps.status_code == 403, (
+        f"unbound user capabilities read should be gated: HTTP {caps.status_code} "
+        f"(body: {caps.text[:150]})"
     )
+    if caps.status_code == 200:
+        actions = (caps.json().get("data") or {}).get("actions") or []
+        assert "config:config:update" not in actions, (
+            f"unbound user capabilities still grant config:config:update: {actions}"
+        )
 
 
 @pytest.mark.mutating

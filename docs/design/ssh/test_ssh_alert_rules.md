@@ -8,19 +8,19 @@
 
 | 环节 | 对象 | 断言落点 |
 | --- | --- | --- |
-| 规则下发→评估 | PrometheusRule sdp-alerts（sdp-workflow） | rulefile 挂载进 prometheus-server-0 + `/api/v1/rules` 逐条 health=ok |
-| 指标暴露→抓取 | ServiceMonitor hub-metrics / runner-metrics | `/api/v1/query?query=up` job=hub、job=runner-metrics 均 =1；`sdp_hub_http_requests_total` 序列非空 |
+| 规则下发→评估 | PrometheusRule sdp-alerts（sdp-workflow） | rulefile 挂载进 prometheus-server（pod 名按 label 探测，不写死）+ `/api/v1/rules` 逐条 health=ok |
+| 指标暴露→抓取 | ServiceMonitor hub-metrics（runner 退役后 chart 仅渲染 hub-metrics） | `/api/v1/query?query=up` job=hub =1；`sdp_hub_http_requests_total` 序列非空。查询经 svc ClusterIP 在节点直连 curl（kube-prometheus-stack 镜像无 curl） |
 | 告警投递→接收 | Alertmanager（monitoring ns） | 探针告警 POST 后 active，释放后 active 视图无残留 |
 
 ## 3. 前提与 SKIP 语义
 
 - 模块级 fixture 探测 monitoring.coreos.com/v1 三 CRD（ServiceMonitor/PrometheusRule/Alertmanager）+ Prometheus pod/svc 与 Alertmanager svc 存在性，任一缺失整组 skip（裸集群形态是合法部署形态，对应部署配置 `alerting_rules_enabled=false`）。
-- 指标抓取用例额外断言两个 ServiceMonitor 对象在位（`alerting_metrics_enabled=false` 的环境 skip 而非 error）。
+- 指标抓取用例对 hub-metrics ServiceMonitor 的在位断言是 **`assert` 而非 skip**：CRD 已在位而 SM 缺失属部署坏掉（chart 模板必渲染），不应静默跳过。
 
 ## 4. 期望值来源（authority-first）
 
 - 规则组名与告警名：本地规则真源 `scripts/alerting/sdp-alerts.yaml`（三仓 sha256 对账副本），**不从集群现状回抄**。
-- 抓取目标：chart 渲染的 ServiceMonitor（hub-metrics / runner-metrics）。
+- 抓取目标：chart 渲染的 ServiceMonitor（hub-metrics；hub chart `templates/servicemonitor.yaml` 渲染 `{{ .Values.basic.component }}-metrics`）。
 - Alertmanager 探针告警：自造自清（`endsAt` 拉远/拉过），不依赖预置告警内容；释放时 label set 必须与入库告警完全一致（fingerprint 由 label set 派生，缺标签即新告警）。
 - runner 侧旧镜像仅暴露 controller-runtime 基础指标（`sdp_runner_*` 需指标 registry 修复随版本包发车），故 runner 只断言 up、不断言业务序列。
 
@@ -46,3 +46,4 @@
 | 日期 | 变更 | 依据 |
 | --- | --- | --- |
 | 2026-12-09 | 初版：三用例（规则评估健康度 / 指标抓取 up+series / Alertmanager 收发闭环）真跑通过 | CCE 全栈监控（prometheus-server + alertmanager）就位；ServiceMonitor 双对象经 chart 渲染对账落地；hub 指标 series=8 实测 |
+| 2026-12-24 | 对账同步：runner 退役为纯 exec 镜像后 chart 仅渲染 hub-metrics，删 runner-metrics / job=runner 断言描述（代码早已收敛，pytest#26）；prometheus pod 名改「按 label 探测」；curl 路径改「节点直连 svc ClusterIP」；SM 在位断言口径明确为 assert 而非 skip | hub chart `servicemonitor.yaml`；pytest#26 |
