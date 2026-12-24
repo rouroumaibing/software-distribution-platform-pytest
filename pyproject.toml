@@ -18,15 +18,11 @@ dependencies = [
 dev = [
     "ruff>=0.4",
     "mypy>=1.8",
-    # 分片并行（PERFORMANCE-100X P-4）：api/ui 套件 -n 分片；ssh 部署套件强制串行
-    # （部署独占集群状态，并行互踩）。分片契约见 docs/PARALLEL-EXECUTION.md。
+    # 分片并行：api/ui 套件 -n 分片；ssh 部署套件强制串行（部署独占集群状态，并行互踩）
     "pytest-xdist>=3.5",
 ]
 
-# 锁文件约束（真源 = uv.lock；本段只限制解析范围，不直接决定版本）。
-# bcrypt 5.1.0 的预编译 wheel 只覆盖 cp314/cp315，在本仓支持的 3.10–3.13 上只能从
-# 源码编译，而源码是 Rust 实现、需要 Rust 工具链——CI runner 与开发机都没有。
-# 排除它，让解析落到带 3.10–3.13 wheel 的版本。上游补齐 wheel 后可删掉这条。
+# 防回退：bcrypt>=5.1 在 3.10–3.13 无预编译 wheel，CI 无 Rust 工具链
 [tool.uv]
 constraint-dependencies = ["bcrypt<5.1"]
 

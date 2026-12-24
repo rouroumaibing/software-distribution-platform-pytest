@@ -2,7 +2,7 @@ nodes:                          # 可被测试用例使用的机器；破坏性�
   - ip: ""                      # 节点 IP；空 = 对应类型用例 SKIP
     type: master                # master | node
     os: centos-stream9          # 声明的操作系统；与安装脚本目标不符即 SKIP
-    arch: x86                   # x86 | arm；安装脚本无架构分支，仅登记
+    arch: x86                   # x86 | arm
     status: free                # free=可申请 | allocated=已被用例占用（用例退出自动释放）
   - ip: ""
     type: node
