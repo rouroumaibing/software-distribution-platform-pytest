@@ -1285,6 +1285,26 @@ def deploy_postgresql(
 
 PULL_SECRET_NAME = "sdp-registry-auth"
 
+
+def pod_pull_secret_overrides(pod_name: str) -> str:
+    """``kubectl run --overrides`` payload pinning the registry pull secret.
+
+    The namespace ``default`` ServiceAccount is never patched, so a bare
+    ``kubectl run`` pod has no pull credentials; every probe that starts a
+    private image must carry them in its own Pod spec.
+    """
+    return json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": pod_name},
+            "spec": {
+                "restartPolicy": "Never",
+                "imagePullSecrets": [{"name": PULL_SECRET_NAME}],
+            },
+        }
+    )
+
 _PULL_SECRET_SCRIPT = """\
 import base64, json, os, subprocess
 HOST = "__REGISTRY_HOST__"
@@ -1334,8 +1354,11 @@ def ensure_pull_secret(
     else the harbor-core-envvars secret's random admin password (self-hosted
     harbor). The remote script only prints the generated Secret manifest into
     ``kubectl apply -f -``, so no credential appears in the command string kept
-    in evidence. Returns the secret name; the default SA patch below mirrors the
-    env 真源 pg_phase (patch failure tolerated with the result recorded).
+    in evidence. Returns the secret name. Consumers reference it explicitly:
+    PG via ``imagePullSecrets`` on its manifest, task Jobs via the chart key
+    ``execJob.taskImagePullSecrets`` → ``SDP_TASK_IMAGE_PULL_SECRETS`` → task
+    Pod spec. The namespace ``default`` ServiceAccount is never patched — the
+    platform does not own that identity.
     """
     script = (
         _PULL_SECRET_SCRIPT.replace("__REGISTRY_HOST__", registry_host)
@@ -1351,13 +1374,7 @@ def ensure_pull_secret(
             f"pull secret creation failed for {registry_host}: "
             f"{result.stderr.strip() or result.stdout.strip()}"
         )
-    ns = shlex.quote(namespace)
-    sa_patch = executor.execute(
-        f"kubectl patch serviceaccount default -n {ns} "
-        f"-p '{{\"imagePullSecrets\":[{{\"name\":\"{PULL_SECRET_NAME}\"}}]}}'",
-        timeout=timeout,
-    )
-    return PULL_SECRET_NAME if sa_patch.ok else f"{PULL_SECRET_NAME} (SA patch failed)"
+    return PULL_SECRET_NAME
 
 
 def align_realm_admin_password(
@@ -2992,16 +3009,20 @@ def check_database_ready(
     cluster DNS natively and external addresses are reached over the
     pod-network SNAT path, both without host-side workarounds. Pullability is
     guaranteed by ``ensure_registry_image`` (image pushed) plus
-    ``ensure_pull_secret`` (default SA imagePullSecrets patch, inherited by
-    the probe pod). Covers the in-cluster service address (``db_mode=local``)
+    ``ensure_pull_secret`` (the probe pod references the secret explicitly
+    through ``--overrides``; the default SA is not patched). Covers the
+    in-cluster service address (``db_mode=local``)
     and an external database address (``db_mode=remote``).
     """
     if not db_host:
         pytest.skip("db_host not configured")
     probe_pod = "sdp-db-probe-$(date +%s)"
+    # kubectl run 的探针 Pod 不继承任何 SA 级凭据（default SA 不 patch），拉取
+    # 凭据必须显式写进 Pod spec，否则私有 PG 镜像拉取 401。
     probe = executor.execute(
         f"kubectl -n {shlex.quote(namespace)} run {probe_pod} --rm -i --restart=Never "
-        f"--image={shlex.quote(pg_image_ref)} -- "
+        f"--image={shlex.quote(pg_image_ref)} "
+        f"--overrides={shlex.quote(pod_pull_secret_overrides('sdp-db-probe'))} -- "
         f"pg_isready -h {shlex.quote(db_host)} -p {int(db_port)} -U {shlex.quote(db_user)}",
         timeout=timeout,
     )
@@ -3024,12 +3045,47 @@ def reset_artifact_store_identity(
     PVC 换新盘后，持久外部库里的旧记录必须清掉让新盘重新登记——db_mode=local
     随 PG 清库自然复位，仅外部 DB 组合需要显式清除。经一次性 psql pod 执行
     （与 check_database_ready 同型：pod 网络位置即真实消费方位置）。
+
+    全新空库（首次部署、或库本身被重建）没有 ``platform_settings`` 表，自然也没有
+    旧身份记录：此时视为已复位，不视为失败。只有表存在且 DELETE 未执行成功才报错。
+    表存在性经 ``to_regclass`` 单独探测——DELETE 语句在解析期即校验表名，把守卫
+    塞进 WHERE 救不了不存在的表。
     """
-    probe_pod = "sdp-id-reset-$(date +%s)"
+    # 两个一次性 Pod 需不同名；时间戳在 Python 侧生成，保证 --overrides 里的
+    # metadata.name 与 kubectl run 的 Pod 名一致（远端 shell 展开的时间戳进不了 overrides）。
+    stamp = int(time.time())
+    probe_pod = f"sdp-id-reset-{stamp}"
+    exists_pod = f"sdp-id-reset-{stamp}-exists"
+    # 第一步：探测表是否存在（to_regclass 对缺失表返回 NULL 而非报错）。
+    exists_sql = "SELECT to_regclass('public.platform_settings') IS NOT NULL"
+    # 第二步：仅在表存在时删除旧身份记录。
     sql = "DELETE FROM platform_settings WHERE key='artifact_fs_identity'"
+    exists = executor.execute(
+        f"kubectl -n {shlex.quote(namespace)} run {exists_pod} --rm -i --restart=Never "
+        f"--image={shlex.quote(pg_image_ref)} "
+        f"--overrides={shlex.quote(pod_pull_secret_overrides(exists_pod))} "
+        f"--env=PGPASSWORD={shlex.quote(db.password)} "
+        f"--env=PGSSLMODE={shlex.quote(db.sslmode)} "
+        f"-- psql -h {shlex.quote(db.host)} -p {int(db.port)} -U {shlex.quote(db.user)} "
+        f"-d {shlex.quote(db.dbname)} -tAc {shlex.quote(exists_sql)}",
+        timeout=timeout,
+    )
+    exists_out = (exists.stdout or "").strip()
+    # psql -tAc 每行一个独立 t/f（kubectl run --rm 的 attach 与 fallback 流可能各回放一遍），
+    # 按「行等于 t 或 f」解析，不用 endswith 对整段输出做判断（尾随 kubectl 的 pod deleted 行）。
+    verdicts = {ln.strip() for ln in exists_out.splitlines() if ln.strip() in ("t", "f")}
+    if verdicts == {"f"}:
+        # 表不存在：全新库无需复位。
+        return
+    if verdicts != {"t"}:
+        raise RuntimeError(
+            f"artifact store identity probe failed on external db {db.host}: "
+            f"out={exists_out!r} stderr={(exists.stderr or '').strip()!r}"
+        )
     result = executor.execute(
         f"kubectl -n {shlex.quote(namespace)} run {probe_pod} --rm -i --restart=Never "
         f"--image={shlex.quote(pg_image_ref)} "
+        f"--overrides={shlex.quote(pod_pull_secret_overrides('sdp-id-reset'))} "
         f"--env=PGPASSWORD={shlex.quote(db.password)} "
         f"--env=PGSSLMODE={shlex.quote(db.sslmode)} "
         f"-- psql -h {shlex.quote(db.host)} -p {int(db.port)} -U {shlex.quote(db.user)} "
@@ -3312,8 +3368,9 @@ def ensure_bundle_images(
     hub_package: str,
     registry_base: str,
     timeout: float,
+    include_components: bool = False,
 ) -> list[SSHResult]:
-    """把 hub 发布包内附带的非组件镜像 tar 全量备货到目标 registry。
+    """把发布包内附带的镜像 tar 全量备货到目标 registry。
 
     包内 ``images/<repo-path>/<name>-<tag>.tar``（组件自身 tar 由 commit_deployment
     消费）由 build.sh 打包，文件名与包内 chart / 运行时引用同源——repo/tag 从文件
@@ -3321,6 +3378,9 @@ def ensure_bundle_images(
     ``sdp/busybox``），用例侧不复刻命名约定（消双源漂移；chart 升级换 tag 无须同
     步用例）。registry 已有同名镜像时 pull 探针直接命中；缺失时 load→tag→push，
     部署不依赖上游镜像源可达。load 输出解析实际引用（build.sh 按上游完整引用 save）。
+
+    ``include_components=True`` 时不跳过组件自身 tar——runner 包只含 exec 镜像
+    自身（无 chart、不经 commit_deployment），必须走本路径备货（#33）。
     """
     listing = executor.execute(
         f"tar -tzf {shlex.quote(hub_package)} | grep -E '^images/.+[.]tar$'",
@@ -3338,7 +3398,7 @@ def ensure_bundle_images(
         for line in listing.stdout.splitlines()
         if line.strip().startswith("images/")
         and line.strip().endswith(".tar")
-        and not line.strip().startswith(component_prefixes)
+        and (include_components or not line.strip().startswith(component_prefixes))
     ]
     if not tar_names:
         return []
@@ -3363,12 +3423,16 @@ def ensure_bundle_images(
             base = tar_name.removeprefix("images/").removesuffix(".tar")
             name, tag = base.rsplit("-", 1)
             target_ref = f"{registry_base}/{name}:{tag}"
-            probe = executor.execute(
-                f"{runtime} pull {shlex.quote(target_ref)}", timeout=timeout
-            )
-            steps.append(probe)
-            if probe.ok:
-                continue
+            # 组件自身 tar（include_components=True）不做 pull 探针：节点本地缓存
+            # 命中会让 crictl pull 成功而误判 registry 已有（#34），而 registry 副本
+            # 才是 Pod 消费的权威来源。无条件 load→tag→push，push 对已存在层幂等。
+            if not include_components:
+                probe = executor.execute(
+                    f"{runtime} pull {shlex.quote(target_ref)}", timeout=timeout
+                )
+                steps.append(probe)
+                if probe.ok:
+                    continue
             _step(
                 f"tar -zxf {shlex.quote(hub_package)} -C {shlex.quote(workdir)} "
                 f"{tar_name}"
@@ -3708,7 +3772,8 @@ def _run_deploy_combo(
             f"(status={node_ds.get('status')!r}, see evidence.harbor.node_access_ds)"
         )
 
-        # 平台 ns 拉取凭据：PG manifest imagePullSecrets + default SA patch（env 真源 pg_phase 同构）
+        # 平台 ns 拉取凭据：PG manifest imagePullSecrets 显式引用（不再 patch
+        # default SA——平台不拥有该身份，任务 Job 凭据走 chart 模板键）。
     clock.start("pull_secret")
     pull_secret = ensure_pull_secret(
         ssh_executor, namespace, registry_addr, ssh_config.wait_command_timeout
@@ -3767,6 +3832,21 @@ def _run_deploy_combo(
             ssh_config.wait_command_timeout,
         )
     )
+    # runner exec 镜像备货（#33）：hub 的 EXEC_IMAGE 指向 runner 包内的不可变
+    # tag，但仓库里不一定已有它。runner 包的 images/ 布局与 hub 包同构
+    # （images/<repo>-<tag>.tar），直接复用 ensure_bundle_images 的
+    # 探针→解包→load→tag→push 路径。不备货则 exec Pod ImagePullBackOff（not found）。
+    if "runner" in prereqs.packages:
+        stock_steps.extend(
+            ensure_bundle_images(
+                ssh_executor,
+                prereqs.runtime,
+                prereqs.packages["runner"].path,
+                registry_base,
+                ssh_config.wait_command_timeout,
+                include_components=True,
+            )
+        )
     clock.stop("stock")
 
     clock.start("postgres")
@@ -3871,6 +3951,17 @@ def _run_deploy_combo(
             # （#6 收口：值不进 values/PodSpec，Alertmanager 侧由部署方同值接线）。
             plan.helm_sets.extend(
                 (
+                    # hub -> exec 回调入口：chart publicUrl 默认为空，缺它时
+                    # SDP_CALLBACK_BASE 为空、exec 容器启动即退出（#28）。
+                    "--set", f"publicUrl={common_config.web_base_url}",
+                    # exec Job 自身的镜像拉取凭据：渲染进 exec Job Pod spec
+                    # imagePullSecrets，kubelet 据此拉取 executor 镜像。缺它时
+                    # exec Pod ImagePullBackOff，run 卡 Pending（#32）。
+                    "--set", f"execJob.imagePullSecrets[0]={PULL_SECRET_NAME}",
+                    # 任务 Job（exec 在目标集群 default ns 拉起）的镜像拉取凭据：
+                    # 经 chart 键 → executor env SDP_TASK_IMAGE_PULL_SECRETS → 任务
+                    # Pod spec imagePullSecrets，不改 default SA（hub #97）。
+                    "--set", f"execJob.taskImagePullSecrets[0]={PULL_SECRET_NAME}",
                     "--set", f"credentialEncryptionKeyRef.name={PLATFORM_SECRET_NAME}",
                     "--set", f"auth.adminClientSecretRef.name={PLATFORM_SECRET_NAME}",
                     "--set", f"auth.adminClientSecret={secret_values['backend-client-secret']}",

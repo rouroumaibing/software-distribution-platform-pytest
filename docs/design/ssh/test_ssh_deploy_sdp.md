@@ -56,7 +56,7 @@ sequenceDiagram
         T->>X: deploy_harbor（chart 安装+网关+节点 DNS/login+project）
         X->>R: harbor 就绪（A-harbor）
     end
-    T->>X: ensure_pull_secret（default SA patch）
+    T->>X: ensure_pull_secret（docker-registry secret；不 patch default SA）
     T->>X: keycloak/PG 第三方镜像在位（包内 tar 或 pull 备货）
     opt db_mode=local
         T->>X: deploy_postgresql → A-pg
@@ -300,17 +300,19 @@ def create_certs(executor, namespace, timeout) -> CertEvidence:
 # ---- 拉取凭据与第三方镜像备货 ----
 
 def ensure_pull_secret(executor, namespace, registry_addr, timeout) -> dict:
-    """平台 ns 拉取凭据收敛：docker-registry secret + default SA patch；
+    """平台 ns 拉取凭据收敛：docker-registry secret（不 patch default SA——平台不拥有该身份）；
     凭据全程留在节点（docker config.json 或 harbor-core-envvars Secret），
     命令串无凭据。真源：env pg_phase 的 SA patch 语义。"""
 
 def ensure_registry_image(executor, runtime, image_ref, registry_base, stock, timeout) -> list[SSHResult]:
     """单镜像在位保证：pull 探针兼存在性证明，缺失时按 sdp-node-ops.sh stock 语义备货。"""
 
-def ensure_bundle_images(executor, runtime, hub_package, registry_base, timeout) -> list[SSHResult]:
-    """包内非组件镜像 tar 全量备货：repo/tag 从文件名解析（支持嵌套 repo 路径
+def ensure_bundle_images(executor, runtime, hub_package, registry_base, timeout, include_components=False) -> list[SSHResult]:
+    """包内镜像 tar 全量备货：repo/tag 从文件名解析（支持嵌套 repo 路径
     images/sdp/busybox-1.36.tar → repo sdp/busybox，与 build.sh/chart/运行时
-    引用同源），pull 探针命中跳过，缺失 load→tag→push（load 输出解析实际引用）。"""
+    引用同源），pull 探针命中跳过，缺失 load→tag→push（load 输出解析实际引用）。
+    include_components=True 不跳过组件自身 tar 且不做 pull 探针（runner exec 镜像：
+    节点本地缓存命中会让探针误判 registry 已有，无条件 push 幂等）。"""
 
 def stock_registry_images(executor, runtime, images, registry_base, timeout) -> list[SSHResult]:
     """第三方镜像批量备货（pull/load → tag → push），ensure_registry_image 的底层。"""
@@ -324,8 +326,8 @@ def deploy_postgresql(executor, namespace, image_ref, pull_secret, storage_class
     超时诊断，上传节点执行）；脚本超时不硬失败，终态留 A-pg 断言兜底。"""
 
 def check_database_ready(executor, pg_image_ref, namespace, host, port, user, timeout) -> None:
-    """集群内一次性 pg client pod 探针（kubectl run --rm，默认 SA 已挂
-    imagePullSecrets 保证拉取）：探针 pod 位于消费者 pod 网络——*.svc 经集群
+    """集群内一次性 pg client pod 探针（kubectl run --rm，探针 Pod spec 经
+    --overrides 显式挂 imagePullSecrets 保证拉取，不依赖 default SA）：探针 pod 位于消费者 pod 网络——*.svc 经集群
     DNS 原生解析、外部地址走 pod 网络 SNAT 路径，均无需节点侧绕行；覆盖
     集群内（db_mode=local）/外部（db_mode=remote）地址。"""
 
@@ -433,10 +435,10 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 6. `create_certs`（5 个 TLS/CA secret 幂等重建，恒执行——测试环境统一 cert-build 证书）
 7. 平台入口网关 `ensure_platform_gateway`（GatewayClass 探测 + 缺失时 scripts/gateway 三脚本安装（ELB ID 文件=节点固定路径 /root/elb-id.txt）+ Gateway apply + envoy 资源收敛 + ELB 绑定 + 节点 hosts 固化）→ controller/applied/address/hosts 四断言。
 8. harbor 组合 `deploy_harbor` → A-harbor 三项断言（pods ready / node login / 节点访问 DaemonSet）。
-9. `ensure_pull_secret`（PG manifest imagePullSecrets + default SA patch）。
-10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/**.tar` 全量备货，repo/tag 从文件名解析与 build.sh/chart/agentops 运行时引用同源；含嵌套 repo 路径）+ `ensure_registry_image`（PG 走节点 tar 兜底）。
+9. `ensure_pull_secret`（docker-registry secret；PG manifest 与 kubectl run 探针经 Pod spec 显式引用，任务 Job 经 chart 键 `execJob.taskImagePullSecrets` 引用；不 patch default SA）。
+10. 第三方镜像在位：`ensure_bundle_images`（枚举 hub 包内非组件 `images/**.tar` 全量备货，repo/tag 从文件名解析与 build.sh/chart/agentops 运行时引用同源；含嵌套 repo 路径）+ `ensure_registry_image`（PG 走节点 tar 兜底）+ runner 包备货（`include_components=True`，exec 镜像无条件 load→tag→push——hub 的 `EXEC_IMAGE` 指向此 tag，仓库缺它则 exec Pod ImagePullBackOff）。
 11. `db_mode=local` → `deploy_postgresql` → A-pg 断言。
-12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）；`db_mode=remote` 且全量部署再执行 `reset_artifact_store_identity`（清 `platform_settings.artifact_fs_identity`，clean 换盘后 hub 重新登记；增量跳过 clean 不换盘，无需复位）。
+12. `check_database_ready`（集群内一次性 pg client pod 探针；selfhosted 在 PG 部署后、external 在部署前）；`db_mode=remote` 且全量部署再执行 `reset_artifact_store_identity`（先 `to_regclass` 探测 `platform_settings` 表是否存在，表缺失视为已复位——全新空库首次部署的正常路径；表存在才 DELETE `artifact_fs_identity`，clean 换盘后 hub 重新登记；增量跳过 clean 不换盘，无需复位）。
 13. 逐组件 `verify_package`（A2）→ `build_deploy_plan`：`helm_extra_sets` 环境级附加 → hub 组件按 `detect_prometheus_operator` 结果分两路 wire 告警规则（路径 b 置 `monitoring_stack_install_needed`，components 前先 `ensure_cluster_monitoring_stack` 自装全栈）→ remote 组合追加 `db_helm_sets`（`postgres.*`/`keycloak.database.*`）→ local 组合追加 `keycloak.image.repository` 指自建仓库；追加序保证同键后者覆盖。
 14. `alerting_delivery_webhook_url` 非空且监控栈在位 → `wire_sdp_alert_delivery`（alert_delivery 阶段，AlertmanagerConfig CR 幂等 apply；URL 空 = 不触碰集群监控栈，收发层用例门控不变）。
 15. 逐组件 `commit_deployment`（A3）。
@@ -552,3 +554,4 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | 2026-12-09 | 投递目标语义收敛：hub 通知中枢落地（第二档）——`alerting_delivery_webhook_url` 可填 hub 公网投递端点 `POST /api/v1/alerts/webhook`（免 JWT + 可选共享 token）形成平台内闭环，站内铃铛 + 订阅外发承接；本用例代码零改动，仅语义注记 | 用户拍板第二档（hub 中枢，N+M 模式）；URL 分支【未运行验证】状态不变 |
 | 2026-12-10 | `ensure_bundle_images` 支持嵌套 repo 路径（`images/sdp/<name>-<tag>.tar` → repo `sdp/name`）：hub build.sh 新增 agentops 运行时镜像随包备货（exec busybox 必备 fail-closed + k8s.io ns 缓存兜底；自升级 kubectl 尽力备货），此前 agentops 默认镜像不在任何备货链，exec op ImagePullBackOff（claim 轨 E2E 实测） | agentops 执行体镜像与 keycloak 同属「不在本组件 Dockerfile 构建链上的运行时依赖」，须进包内备货闭环；文件名=目标引用 repo/tag 同源消双源漂移 |
 | 2026-12-10 | 部署链真源自持化（env 仓退役裁定）：内嵌 PG manifest / harbor values / harbor-gateway / harbor-ca-trust DaemonSet 四组模板真源声明由「env 仓」改「本用例内嵌」（原 env 仓脚本语义已由本用例承接）；`ensure_certs` 脚本真源指向 hub 仓 `scripts/cert-build/`（随版本包发布）；PG 兜底 tar 改节点本地执行现场表述（tar 是 ensure_registry_image 的离线备货源：registry-local 全量部署已将 postgres:16-alpine 备进 Harbor、pull 探针命中，无外部凭证依赖——先前「SWR 凭据 401 需恢复后迁移」为误判） | 用户裁定 env 仓完全移除不影响；代码层 env 引用清零（grep 复核），注释/文档层仅存历史溯源表述 |
+| 2026-12-24 | 部署链三缺口修复（云上真实部署暴露）：a) `reset_artifact_store_identity` 全新外置库无 `platform_settings` 表时误判失败 → 先 `to_regclass` 探测表存在性，表缺失视为已复位（pytest#31）；b) 部署计划只设 `execJob.taskImagePullSecrets`（任务 Job 凭据），漏 `execJob.imagePullSecrets`（exec Job 自身拉 executor 镜像的凭据）→ 补齐，exec Pod 不再 ImagePullBackOff（pytest#32）；c) 部署流程不备货 runner exec 镜像（`EXEC_IMAGE` 指向仓库不存在的 tag）→ 备货阶段新增 runner 包 stock，且组件自身 tar 无条件 push（pull 探针命中节点本地缓存会误判 registry 已有，pytest#33/#34）。连带 hub#98：chart 模板对字符串形态 `execJob.imagePullSecrets` 渲染成裸字符串致 `applyContract` 反序列化失败 → 改显式 `- name:` 渲染 | 云上部署 + Release run 端到端验证：exec/任务 Job Pod spec 均含 `sdp-registry-auth`，default SA 保持为空（用户指令），run Succeeded |
