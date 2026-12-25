@@ -487,15 +487,14 @@ def get_artifacts_pvc(executor, namespace, timeout) -> dict:
 | A1 | 三组件包候选集非空，选中路径匹配 glob | hub/console/runner 各 1 条非空路径 | 配置 `version_registry` + 远端事实 | 已实测（四组合） |
 | A2 | 每包含 `charts/<longname>/` 与 `images/<longname>-<version>.tar` | `tar -tzf` exit 0 且列表含两条 | 本用例包结构约定（verify_package 常量） | 已实测（四组合） |
 | A3 | 每条部署命令链 exit 0 | `SSHResult.exit_code == 0` | 原子命令语义 | 已实测（四组合） |
-| A4 | 三个 helm release 存在 | `helm list -n <ns>` 含 hub/runner/console | 配置 namespace | 已实测（四组合） |
+| A4 | 两个 helm release 存在 | `helm list -n <ns>` 含 hub/console | 配置 namespace（`CHART_COMPONENTS`；runner 已退役为纯 exec 镜像，不再有 release） | 已实测（四组合） |
 | A5 | running 镜像 == 包内 chart `imageAddr` 声明（不可变 tag=版本+构建时间戳） | 解包后从 chart values 解析引用，与 kubectl 实测镜像等值比较 | docs 仓 VERSIONING.md §3 | 解析/断言已实现；新 tag 形态真跑【未运行验证】（云重建后） |
-| A6 | 三组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
+| A6 | 两组件 Pods Ready | 全 Running/Ready，轮询不超 `ssh.wait_resources_timeout` | 配置项 | 已实测（四组合） |
 | A-pg | 集群内 PG 就绪（仅 `db_mode=local`） | `deploy/postgres` 全 replica Ready | 本用例内嵌 PG manifest | 已实测（local 两组合） |
 | A-harbor | 自建 harbor 就绪（仅 `registry_mode=local`） | harbor pods 全 Ready + 节点 login 成功 + 节点访问 DaemonSet ready + project API 可达 | 本仓 scripts/harbor/install-harbor.sh | 已实测（local 两组合） |
 | A-sc | helm_extra_sets 指定 storageClassName 时该 SC 在集群中存在 | `kubectl get storageclass` 命中；缺失在变更动作前 FAIL | 云上部署前置预检 | 已实测（配置未指定时不触发） |
 | A-nfs | 制品 PVC 绑定静态 NFS PV 且带 RWX（仅 artifact-nfs 组合） | `*-artifacts` PVC 唯一且 phase=Bound、`spec.volumeName == artifact_nfs.pv_name`、accessModes 含 ReadWriteMany；前置：2049 可达探测 + PV apply exit 0 | config `common.artifact_nfs`（配置权威）+ chart 制品 PVC 命名契约 | 冒烟【未运行验证】（组合首跑待执行；探测/PV 渲染已离线核验） |
 | A-gateway | 平台入口网关部署 + 链路存活 | 部署侧：控制器在位（或按开关安装）+ Gateway applied + status address 非空 + 节点 hosts 固化；验证侧：hub/console HTTPRoute 在位 + `<api_base_url>/users` 返回 200/401/404 | ensure_platform_gateway + e2e-smoke 先例 | 部署侧【未运行验证】（云环境重建后真跑）；验证侧已实测（四组合，entry 404 判活） |
-| A-runner-online | runner 注册链路端到端（console 同款 API 全链路：① join-bundle 取凭证/注册地址（ensure_runner_enroll_secret，helm 前置）→ ② runner helm 部署消费 → ③ GET /targets 查状态） | ③ 段：probe_runner_online 轮询（8 轮 × 15s，总窗 120s）末轮 `status=="online"` 且 `lastHeartbeatAt` 距今 ≤120s；① 段：join-bundle 响应 gatewayUrl/caFingerprint/apiBaseUrl 非空 + expiresIn=="24h" | hub models TargetStatusOnline + runner 心跳 15s（client.go:327）+ e2e-verify.sh:55 心跳新鲜窗口先例；console 判据 = TriggerRunDialog `status==='online'` | 已实现【未运行验证】（真集群首跑采证：实际转 online 时延、节点与 hub 时钟偏差对 age 的影响） |
 
 | A-inc | 增量模式环境在位（仅 `clean_before_install=false`）：certs 五 secret 存在、Gateway `sdp-gateway` 有 status address、节点 hosts 固化、（db_mode=local）PG pods ready + database ready | 在位探针 exit 0 / jsonpath 非空 / `_pods_ready` True | `common.clean_before_install` + 前提「同环境全量成功跑过一次」 | 已实现【未运行验证】（下次增量部署真跑） |
 

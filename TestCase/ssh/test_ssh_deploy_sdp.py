@@ -1150,17 +1150,17 @@ def get_artifacts_pvc(
 def resolve_runner_image_tag(
     executor: SSHExecutor, runner_pkg: Any, timeout: float
 ) -> str:
-    """Resolve the runner image tag (SemVer.stamp) from inside the runner
+    """Resolve the exec image tag (SemVer.stamp) from inside the runner
     delivery package (the chart copy build.sh renders at pack time).
 
-    The version-matrix runner key is a deployment fact: both ends of the
-    upgrade reconciliation (op.Detail and the new runner's agent_version)
-    must equal the image tag. The chart default renders the bare SemVer from
-    versions.yaml, but bare SemVer and immutable image tags are different
-    version namespaces — injecting the bare value would leave ReconcileUpgrade
-    mismatching forever and the patched image unpullable. Empty on resolution
-    failure (deployment proceeds with the chart default; the gated real-upgrade
-    test then SKIPs instead of failing the whole deployment).
+    The package's runner key is a deployment fact: the tag resolved here is
+    injected into hub as EXEC_IMAGE, so the image the hub pulls must be the
+    one actually shipped in the package. The chart default renders the bare
+    SemVer from versions.yaml, but bare SemVer and immutable image tags are
+    different version namespaces — injecting the bare value would leave the
+    patched image unpullable. Empty on resolution failure (deployment
+    proceeds with the chart default; the deployment then fails at image pull
+    if the chart default does not exist in the registry).
     """
     r = executor.execute(
         f"tar -tzf {shlex.quote(runner_pkg.path)} | grep -oE "
