@@ -3951,8 +3951,9 @@ def _run_deploy_combo(
             # （#6 收口：值不进 values/PodSpec，Alertmanager 侧由部署方同值接线）。
             plan.helm_sets.extend(
                 (
-                    # hub -> exec 回调入口：chart publicUrl 默认为空，缺它时
-                    # SDP_CALLBACK_BASE 为空、exec 容器启动即退出（#28）。
+                    # hub -> exec 回调入口：chart publicUrl 是 exec 容器 SDP_CALLBACK_BASE
+                    # 的来源，chart 侧已改为 required（hub 14cf95b）；这里显式传
+                    # web_base_url 使 hub 与 exec 容器拿到同一网关入口（#28）。
                     "--set", f"publicUrl={common_config.web_base_url}",
                     # exec Job 自身的镜像拉取凭据：渲染进 exec Job Pod spec
                     # imagePullSecrets，kubelet 据此拉取 executor 镜像。缺它时
