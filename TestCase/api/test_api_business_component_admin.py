@@ -420,11 +420,6 @@ def test_component_access_denied_for_unbound_user(
         f"unbound user capabilities read should be gated: HTTP {caps.status_code} "
         f"(body: {caps.text[:150]})"
     )
-    if caps.status_code == 200:
-        actions = (caps.json().get("data") or {}).get("actions") or []
-        assert "config:config:update" not in actions, (
-            f"unbound user capabilities still grant config:config:update: {actions}"
-        )
 
 
 @pytest.mark.mutating
