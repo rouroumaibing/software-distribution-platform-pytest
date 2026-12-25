@@ -1,15 +1,18 @@
-"""Business S2: release gate (approval wait/reject), one-shot fan-out, DAG skip propagation.
+"""Business S2: release gate (approval wait/reject), one-shot fan-out, DAG fail propagation.
 
 Design truth: ``docs/design/api/test_api_business_release_gate.md``.
 
 Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - approval wait: a run whose spec contains an Approval task parks at
   ``WaitingApproval`` (runner phase) until ``POST /pipelines/:id/runs/:runId/
-  tasks/:taskName/decision`` (permission gate ``approval:approve`` at the
+  tasks/:taskName/decision`` (permission gate ``pipeline:approval:approve`` at the
   middleware — cmd/hub/main.go). Pending approvals are visible at
   ``GET /approvals?view=pending`` (approval center, subject = 登录态).
 - reject: ``{approved:false}`` flips the PipelineApproval to Rejected and fails
   the run; downstream stages never reach Succeeded.
+- fail propagation (``docs/hub/features/exec-architecture.md`` §3.2): a failed
+  upstream task fails the whole run; downstream TaskRuns are never dispatched
+  and stay ``Pending``. Recovery = fix the task definition and trigger a new run.
 - fan-out: ``POST /pipelines/:id/runs`` with ``targetIds`` creates one
   independent run per target (service.triggerFanout); ``targetId`` is ignored
   when ``targetIds`` set; targets only need to EXIST (durable dispatch queue
