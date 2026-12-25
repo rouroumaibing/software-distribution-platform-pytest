@@ -17,9 +17,9 @@ default:
     alerting_metrics_enabled: true  # 是否下发 ServiceMonitor 采集 hub/runner 指标（需集群已装 prometheus-operator）
     alerting_rule_labels: "role=operator-prometheus"  # 告警规则匹配标签（按监控栈 ruleSelector 配置）
     alerting_delivery_webhook_url: ""  # 告警投递 webhook 地址（空 = 只测告警收发层）
-    db_mode: "remote"                # local=集群内 PG | remote=外部库（db_external）
+    db_mode: "local"                 # local=集群内 PG | remote=外部库（db_external）
     db_external:                    # db_mode=remote 时的外部数据库连接信息
-      host: "192.168.0.68"
+      host: ""                      # 留空 = 相关用例 SKIP（示例：外部 PG 地址）
       port: 5432
       user: "root"
       password: "${DB_EXT_PASSWORD:-}"
@@ -50,9 +50,9 @@ default:
     pg_pod: ""                      # 留空则自动发现 PG pod
     evidence_dir: "tmp/evidence"
   ssh:                              # SDP 部署节点登录凭据
-    public_host: "119.3.183.182"     # 公网地址（优先）
+    public_host: ""                  # 公网地址（优先）
     public_port: 30033
-    private_host: "192.168.0.94"    # 私网地址；纯内网环境两个都填私网地址
+    private_host: ""                 # 私网地址；纯内网环境两个都填私网地址
     username: "root"
     password: "${SDP_SSH_PASSWORD:-}"
     timeout: 10.0
@@ -84,7 +84,7 @@ version_registry:
           amd: /root/sdp/runner_26.12.0*_amd64*.tar.gz
           arm: /root/sdp/runner_26.12.0*_arm64*.tar.gz
 basic_services:                   # linux 基础服务测试配置；必须用独立测试机（安装器会改系统）
-  node_ip: "192.168.0.79"                     # 目标测试机 IP（空 = 相关用例 SKIP）
+  node_ip: ""                       # 目标测试机 IP（空 = 相关用例 SKIP）
   yum:                            # 安装器配置字段
     enable: true
     iso_path: ""                  # 发行版 ISO 的节点路径（空 = yum 用例 SKIP）
