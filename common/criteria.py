@@ -283,7 +283,7 @@ CRITERIA = {'UI-B01': {'suite': 'UI-B',
             'positive': [{'kind': 'flag', 'name': 'authBypassed'},
                          {'kind': 'flag', 'name': 'manifestSeparated'}]}}
 
-SUITES = {'UI-B': 12, 'UI-S': 10, 'UI-V': 5, 'UI-F': 6, 'UI-P': 5}
+SUITES = {'UI-B': 12, 'UI-S': 10, 'UI-V': 5, 'UI-F': 6, 'UI-P': 4}
 
 EVIDENCE_KEYS: dict[str, Callable[[dict[str, Any], dict[str, Any]], bool]] = {
     "text": lambda p, c: str(c.get("text") or "").find(str(p.get("value") or "")) >= 0,

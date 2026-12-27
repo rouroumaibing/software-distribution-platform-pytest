@@ -277,10 +277,18 @@ def test_component_and_env_created_via_ui_become_visible(
         wiz.get_by_role("button", name="下一步").click()
         page.wait_for_timeout(500)
         # Step2：目标与凭据是原生 select。凭据按 value（UUID）选；目标按 option
-        # 文本选（console 渲染为「名称（在线/离线）」，不含 id）。
-        wiz.locator("select").filter(
-            has=page.locator("option", has_text=targets[0]["name"])
-        ).select_option(label=_option_label(wiz, targets[0]["name"]))
+        # 文本选（console 渲染为「名称（在线/离线）」，不含 id）。名称须锚定
+        # 「名称（」形态：多个 target 名互为子串（kind-local / kind-local-2）时，
+        # 纯子串匹配会命中多个 select 触发 strict mode 报错。
+        target_name_re = re.compile(rf"^{re.escape(targets[0]['name'])}（")
+        target_select = wiz.locator("select").filter(
+            has=page.locator("option", has_text=target_name_re)
+        )
+        target_select.select_option(
+            label=target_select.locator(
+                "option", has_text=target_name_re
+            ).first.inner_text()
+        )
         wiz.locator("select").filter(
             has=page.locator("option", has_text=kube_creds[0]["name"])
         ).select_option(value=kube_creds[0]["id"])
@@ -315,11 +323,6 @@ def test_component_and_env_created_via_ui_become_visible(
         "envName": env_name,
     }
     _record(suite, "UI-F01", "组件与环境经 UI 创建后可见", obs)
-
-
-def _option_label(wiz, option_text: str) -> str:
-    """向导里含 ``option_text`` 的首个 option 的完整 label（select_option(label=) 用）。"""
-    return wiz.locator("select option", has_text=option_text).first.inner_text()
 
 
 # ---------------------------------------------------------------- F02–F04 共享前置
@@ -626,7 +629,7 @@ def test_trigger_dialog_version_picker_consumes_artifact_library_version(
 
 
 def test_prod_release_multi_target_selection_fans_out_multiple_runs(
-    ui_suite: tuple, hub_client: Any
+    ui_suite: tuple, ui_f_tree: dict, hub_client: Any
 ) -> None:
     """UI-F05：生产流水线审批门禁 + 多目标勾选发布（N1 新 UI 的 UI 级验收）。
 
