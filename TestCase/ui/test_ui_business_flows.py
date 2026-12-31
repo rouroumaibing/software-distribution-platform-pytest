@@ -192,19 +192,19 @@ def test_component_and_env_created_via_ui_become_visible(
 ) -> None:
     """UI-F01：UI 建组件与对接环境后在树/列表可见可选。
 
-    层级公理（console IA v4.4）：组织 → 服务 → 组件。组件创建入口只在
+    层级公理（console IA v4.4）：服务群 → 服务 → 组件。组件创建入口只在
     **服务节点被选中**后出现（右侧详情面板「＋ 添加组件」），没有页面级
     「新建组件」按钮——用户确认此设计正确，不是缺陷。因此：
-      - 组织 + 服务经 API 建（UI 的前置输入，非被测对象）；
+      - 服务群 + 服务经 API 建（UI 的前置输入，非被测对象）；
       - 组件 + 环境经 UI 建（被测对象），断言 UI 可见性。
-    环境创建是两步向导：Step1 名称/Key → Step2 目标(必填 select) + kubeconfig
-    凭据(必填 select) + 命名空间(必填)。云上须已有 ≥1 个 target 与 ≥1 条
-    type=kubeconfig 凭据，否则 SKIP（环境前置缺失）。
+    环境创建是两步向导：Step1 名称/Key → Step2 kubeconfig 凭据(必填 select)
+    + 命名空间(必填)。云上须已有 ≥1 条 type=kubeconfig 凭据，否则 SKIP
+    （环境前置缺失）。
     """
     suite, driver = ui_suite
     page = driver.page
     suffix = uuid.uuid4().hex[:6]
-    # ---- 前置：组织 + 服务（层级公理，UI 建组件的前提）----
+    # ---- 前置：服务群 + 服务（层级公理，UI 建组件的前提）----
     org = hub_client.create(
         "/orgs",
         {
@@ -212,40 +212,45 @@ def test_component_and_env_created_via_ui_become_visible(
             "slug": f"ui-f01-{suffix}",
         },
     )
-    tree = hub_client.get(f"/orgs/{org['id']}/service-tree")
+    grp = hub_client.create(
+        "/service-groups",
+        {"name": f"UI-F01服务群{suffix}", "orgId": org["id"]},
+    )
     svc = hub_client.create(
         "/services",
         {
-            "serviceTreeId": tree["id"],
+            "serviceGroupId": grp["id"],
             "key": f"ui-f01-svc-{suffix}",
             "name": f"UI-F01服务{suffix}",
         },
     )
-    # 环境向导 Step2 的必填项：至少一个 target + 一条 kubeconfig 凭据。
-    targets = (
-        hub_client.get("/targets", params={"page": 1, "pageSize": 100}).get("items")
-        or []
-    )
+    # 环境向导 Step2 的必填项：一条 kubeconfig 凭据（接入配置经 accessConfig 引用）。
     creds = (
         hub_client.get("/credentials", params={"page": 1, "pageSize": 100}).get("items")
         or []
     )
     kube_creds = [c for c in creds if c.get("type") == "kubeconfig"]
-    if not targets or not kube_creds:
-        pytest.skip("UI-F01 env wizard needs >=1 target and >=1 kubeconfig credential")
+    if not kube_creds:
+        pytest.skip("UI-F01 env wizard needs >=1 kubeconfig credential")
 
     comp_key = f"ui-f01-comp-{suffix}"
     comp_name = f"UI-F01组件{suffix}"
     env_name = f"UI-F01环境{suffix}"
     component_id = ""
     try:
-        # ---- UI 建组件：展开组织 → 选服务 → ＋ 添加组件 → Modal ----
+        # 服务群是服务树的根（服务群 l0 → 服务 l1 → 组件 l2）；组织不在树里，
+        # 只是服务群的归属字段。首个服务群加载后可能已自动展开选中，只在
+        # 服务行尚未出现时才点 marker（再点已展开的 marker 会折叠）。
         page.goto(f"{driver.base}/service-tree")
         page.wait_for_load_state("networkidle", timeout=30_000)
-        # 组织节点懒加载：按名称定位行，点 marker 展开（不点行体，避免只选中不展开）。
-        org_row = page.locator(".tnode.l0", has_text=org["name"])
-        org_row.locator(".marker").click()
+        grp_row = page.locator(".tnode.l0", has_text=grp["name"])
+        grp_row.wait_for(state="visible", timeout=15_000)
         svc_row = page.locator(".tnode.l1", has_text=svc["name"])
+        try:
+            svc_row.wait_for(state="visible", timeout=5_000)
+        except Exception:  # noqa: BLE001 - 未自动展开则点 marker 展开
+            grp_row.locator(".marker").click()
+            svc_row.wait_for(state="visible", timeout=15_000)
         svc_row.wait_for(state="visible", timeout=15_000)
         svc_row.click()
         page.get_by_role("button", name="＋ 添加组件").click()
@@ -276,19 +281,7 @@ def test_component_and_env_created_via_ui_become_visible(
         wiz.get_by_placeholder("如 prod").fill(f"ui-f01-env-{suffix}")
         wiz.get_by_role("button", name="下一步").click()
         page.wait_for_timeout(500)
-        # Step2：目标与凭据是原生 select。凭据按 value（UUID）选；目标按 option
-        # 文本选（console 渲染为「名称（在线/离线）」，不含 id）。名称须锚定
-        # 「名称（」形态：多个 target 名互为子串（kind-local / kind-local-2）时，
-        # 纯子串匹配会命中多个 select 触发 strict mode 报错。
-        target_name_re = re.compile(rf"^{re.escape(targets[0]['name'])}（")
-        target_select = wiz.locator("select").filter(
-            has=page.locator("option", has_text=target_name_re)
-        )
-        target_select.select_option(
-            label=target_select.locator(
-                "option", has_text=target_name_re
-            ).first.inner_text()
-        )
+        # Step2：凭据是原生 select，按 value（UUID）选。
         wiz.locator("select").filter(
             has=page.locator("option", has_text=kube_creds[0]["name"])
         ).select_option(value=kube_creds[0]["id"])
@@ -305,9 +298,10 @@ def test_component_and_env_created_via_ui_become_visible(
             page.locator(".env").get_by_text(env_name, exact=False).first.is_visible()
         )
     finally:
-        # 级联软删：组件 → 服务 → 组织（组织删除级联其下资源，单独删组件是双保险）。
+        # 级联软删：组件 → 服务 → 服务群 → 组织（各级删除均不级联子资源，须自底向上）。
         for path in ([f"/components/{component_id}"] if component_id else []) + [
             f"/services/{svc['id']}",
+            f"/service-groups/{grp['id']}",
             f"/orgs/{org['id']}",
         ]:
             try:
@@ -342,22 +336,34 @@ ARTIFACT_UPLOAD_BODY = b"ui-f-artifact-payload-" + uuid.uuid4().hex.encode()
 
 @pytest.fixture(scope="module")
 def ui_f_tree(ui_suite: tuple, hub_client: Any) -> Iterator[dict[str, Any]]:
-    """F02–F04 的资源树：org → service → component → build pipeline → Build task。
+    """F02–F06 的资源树：org → service group → service → component → build pipeline →
+    Build task，外加两个 kubeconfig 环境（触发对话框 / 多选扇出）。
 
     全部经 API 建（UI 的前置输入）；被测的是 UI 侧的触发/监控/制品/picker。
+    凭据前置在任何创建之前检查：skip 时没有任何资源需要清理。
     finally 逆序清理；run 未终态时组织级联删除可能 409，容忍（与 api 层一致）。
     """
     from common.build_package import build_package_args
+
+    creds = (
+        hub_client.get("/credentials", params={"page": 1, "pageSize": 100}).get("items")
+        or []
+    )
+    kube_cred = next((c for c in creds if c.get("type") == "kubeconfig"), None)
+    if kube_cred is None:
+        pytest.skip("UI-F trigger dialog needs >=1 kubeconfig credential")
 
     suffix = uuid.uuid4().hex[:6]
     org = hub_client.create(
         "/orgs", {"name": f"UI-F组织{suffix}", "slug": f"ui-f-{suffix}"}
     )
-    tree = hub_client.get(f"/orgs/{org['id']}/service-tree")
+    grp = hub_client.create(
+        "/service-groups", {"name": f"UI-F服务群{suffix}", "orgId": org["id"]}
+    )
     svc = hub_client.create(
         "/services",
         {
-            "serviceTreeId": tree["id"],
+            "serviceGroupId": grp["id"],
             "key": f"ui-f-svc-{suffix}",
             "name": f"UI-F服务{suffix}",
         },
@@ -394,6 +400,27 @@ def ui_f_tree(ui_suite: tuple, hub_client: Any) -> Iterator[dict[str, Any]]:
             "displayOrder": 1,
         },
     )
+    # 两个 kubeconfig 环境：F02–F04 的触发对话框默认勾选第一个类型匹配环境，
+    # F05 多选扇出需要 ≥2 个。凭据复用部署脚本注册的 kind-local-kubeconfig。
+    envs = []
+    for tag in ("a", "b"):
+        envs.append(
+            hub_client.create(
+                "/environments",
+                {
+                    "componentId": comp["id"],
+                    "key": f"ui-f-env-{tag}-{suffix}",
+                    "name": f"UI-F环境{tag.upper()}{suffix}",
+                    "type": "test",
+                    "access": "kubeconfig",
+                    "accessConfig": {
+                        "kubeSource": "ref",
+                        "kubeCredRef": kube_cred["id"],
+                    },
+                    "namespace": f"ui-f-{tag}",
+                },
+            )
+        )
     yield {
         "org": org,
         "service": svc,
@@ -401,15 +428,18 @@ def ui_f_tree(ui_suite: tuple, hub_client: Any) -> Iterator[dict[str, Any]]:
         "pipeline": pipe,
         "stage": stage,
         "task": task,
+        "envs": envs,
         "suffix": suffix,
         "marker": f"ui-f-{suffix}",
     }
     for path in (
+        *(f"/environments/{e['id']}" for e in envs),
         f"/tasks/{task['id']}",
         f"/stages/{stage['id']}",
         f"/pipelines/{pipe['id']}",
         f"/components/{comp['id']}",
         f"/services/{svc['id']}",
+        f"/service-groups/{grp['id']}",
         f"/orgs/{org['id']}",
     ):
         try:
@@ -628,34 +658,29 @@ def test_trigger_dialog_version_picker_consumes_artifact_library_version(
     _record(suite, "UI-F04", "转测消费制品库版本包", obs)
 
 
-def test_prod_release_multi_target_selection_fans_out_multiple_runs(
+def test_prod_release_multi_env_selection_fans_out_multiple_runs(
     ui_suite: tuple, ui_f_tree: dict, hub_client: Any
 ) -> None:
-    """UI-F05：生产流水线审批门禁 + 多目标勾选发布（N1 新 UI 的 UI 级验收）。
+    """UI-F05：生产流水线审批门禁 + 多环境勾选发布（N1 新 UI 的 UI 级验收）。
 
-    多目标扇出的 UI 前置是 **≥2 个类型匹配的 target**（checkbox 多选）。云上
-    只注册了 1 个 target 时无法勾选两个——这是环境前置缺失，SKIP 而非假失败；
-    判据本身（approvalGate + multiEnvReleased）不含 knownGap，环境不足时
-    不得记 PASS。
+    多环境扇出的 UI 前置是 **组件下 ≥2 个类型匹配的环境**（checkbox 多选），
+    由 ui_f_tree 建好；凭据缺失时 fixture 已 SKIP。判据本身（approvalGate +
+    multiEnvReleased）不含 knownGap，环境不足时不得记 PASS。
     """
     suite, driver = ui_suite
     page = driver.page
-    targets = (
-        hub_client.get("/targets", params={"page": 1, "pageSize": 100}).get("items")
-        or []
-    )
-    if len(targets) < 2:
-        pytest.skip(
-            f"UI-F05 multi-target fan-out needs >=2 targets, have {len(targets)}"
-        )
     tree = ui_f_tree
+    if len(tree["envs"]) < 2:
+        pytest.skip(
+            f"UI-F05 multi-env fan-out needs >=2 environments, have {len(tree['envs'])}"
+        )
     _open_component_tab(driver, tree["component"]["id"], "pipelines")
     _open_trigger_dialog(page, tree["pipeline"]["name"])
-    # 目标 checkbox 列表随 targetApi.list 异步到达；有界等待后再数。
+    # 环境 checkbox 列表随 environmentApi.list 异步到达；有界等待后再数。
     checkboxes = page.locator(".modal .target-check")
     try:
         checkboxes.first.wait_for(state="visible", timeout=10_000)
-    except Exception:  # noqa: BLE001, S110 - 无目标即 0 个，下方按 <2 处理
+    except Exception:  # noqa: BLE001, S110 - 无环境即 0 个，下方按 <2 处理
         pass
     multi_select_ui = checkboxes.count() >= 2
     approval_gate = False
@@ -720,7 +745,10 @@ def test_failed_run_exposes_retry_and_rollback_entries(
         },
     )
     try:
-        runs = hub_client.create(f"/pipelines/{fail_pipe['id']}/runs", {})
+        runs = hub_client.create(
+            f"/pipelines/{fail_pipe['id']}/runs",
+            {"environmentId": tree["envs"][0]["id"]},
+        )
         runs = runs if isinstance(runs, list) else (runs or [])
         assert runs, "failed-run trigger returned empty run list"
         fail_run_id = runs[0]["id"]

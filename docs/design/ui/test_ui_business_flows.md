@@ -21,7 +21,7 @@
 - **隧道开关（与 api 层共用 `SDP_E2E_API_TUNNEL=1`）**：本机无公网路径时 console 443 直连被拒，UI 隧道
   （本地 8444 → 跳板机 → 域名:443）承接传输可达性；Playwright `ignore_https_errors=True`（私有 CA 证书 +
   本地端口不匹配，与 api 层 `verify_tls=false` 裁定一致）。隧道不可达 SKIP，不影响 CI 直连形态。
-- **N1 已落地使 UI-F05 可真验**：console TriggerRunDialog 已改多目标 checkbox 勾选走 `targetIds`（本次 console 交付），
+- **N1 已落地使 UI-F05 可真验**：console TriggerRunDialog 多环境 checkbox 勾选走 `environmentIds`，
   UI-F05 场景在 UI 层即可勾选两个目标并观察「已扇出触发 2 条运行」——不再如设计期标注的「多目标勾选 UI 缺失」。
   前置是 **≥2 个类型匹配的 target**；环境不足 SKIP（判据不含 knownGap，不得记 PASS）。
 - **层级公理（2026-12-24 用户裁定，不可质疑）**：console IA v4.4 为 组织 → 服务 → 组件 三级。组件创建入口
@@ -62,7 +62,7 @@
 | `UI-F02` | 共享树 `ui_f_tree`（build 流水线 + Build 任务）；knownGap 已登记 | 流水线 tab → 目标行 `<a>运行</a>`（exact）→ 触发对话框「＋ 添加参数」注入 `VERSION=1.0.0` → `▶ 触发` → 自动跳监控页 → 阶段卡 Succeeded → 点 DAG 节点看日志 | `stageGreen` + `deployed` + `logVisible`；Build 流水线无部署语义，`deployed` 与 `stageGreen` 同值（knownGap 照记）。**来源**：UI-F02 + `spec` §六 UI-F02 |
 | `UI-F03` | F02 的 run 已 Succeeded；制品上传腿按 N9 口径由用例驱动 | `PUT /runs/:id/artifacts/ui-f-1.0.0.tar.gz`（模拟 runner 上传）→ 制品 tab | `versionBranch`（SemVer 可见）+ `archived` + `artifactAvailable`。**来源**：UI-F03 + `spec` §六 UI-F03；版本号经 hub#99 修复后为 run 的 VERSION 参数 |
 | `UI-F04` | F03 已登记制品 | 触发对话框 → `.ver-row select`（异步渲染，有界等待）选 `1.0.0` → 校验 VERSION 参数行 → `▶ 触发` → toast「已触发运行」 | `versionConsumed` + `releasedToTest`。**来源**：UI-F04 + `spec` §六 UI-F04；仅 B-20 最小版（VERSION 参数 picker），无制品→发布语义联动（规划 §3.6） |
-| `UI-F05` | **≥2 个类型匹配的 target**（不足 SKIP） | 触发对话框勾选两个 `.target-check` → `▶ 触发` → 观察扇出 toast 或审批 409 refusal | `approvalGate` + `multiEnvReleased`。**来源**：UI-F05 + `spec` §六 UI-F05；N1 多目标勾选已落地（`TriggerRunDialog.vue` checkbox → `targetIds`） |
+| `UI-F05` | **≥2 个类型匹配的 environment**（fixture 自建；凭据缺失 SKIP） | 触发对话框勾选两个 `.target-check` → `▶ 触发` → 观察扇出 toast 或审批 409 refusal | `approvalGate` + `multiEnvReleased`。**来源**：UI-F05 + `spec` §六 UI-F05；N1 多目标勾选已落地（`TriggerRunDialog.vue` checkbox → `targetIds`） |
 | `UI-F06` | 共享树 + 用例自造失败流水线（`exit 1` 任务，API 触发等 Failed） | 运行中心筛「失败」→ 行「监控 →」→ 监控页「↻ 重新投递」→ toast「已重新投递」；回滚入口探测 `/runs?view=releases` → `/releases/:id` 的「↩ 回滚」 | `failureInjected` + `retried` + `rolledBack`；回滚入口仅 Release 运行有，共享树无 Release 运行时 `rolledBack=False` → knownGap 判定。**来源**：UI-F06 + `spec` §六 UI-F06 / ui-04 §6.2 + hub `exec-architecture.md` §3.2 |
 
 ## 4. 一致性校验

@@ -84,11 +84,14 @@ def perf_pipeline(hub_client: HubClient) -> Iterator[dict[str, Any]]:
 
     try:
         org = _post("/orgs", {"name": f"性能度量{suffix}", "slug": f"perf-{suffix}"}, "org")
-        tree = hub_client.get(f"/orgs/{org['id']}/service-tree")
-        assert tree.get("id"), "org service-tree returned no data.id"
+        grp = _post(
+            "/service-groups",
+            {"name": f"性能度量服务群{suffix}", "orgId": org["id"]},
+            "service-group",
+        )
         svc = _post(
             "/services",
-            {"serviceTreeId": tree["id"], "key": f"perf-svc-{suffix}", "name": "性能度量服务"},
+            {"serviceGroupId": grp["id"], "key": f"perf-svc-{suffix}", "name": "性能度量服务"},
             "service",
         )
         comp = _post(
@@ -113,7 +116,27 @@ def perf_pipeline(hub_client: HubClient) -> Iterator[dict[str, Any]]:
             },
             "task",
         )
-        yield pipe
+        # 触发须指定环境；run 的 namespace 来自环境行（请求不能覆盖）。
+        creds = hub_client.get("/credentials", params={"page": 1, "pageSize": 100})
+        kube_cred = next(
+            (c for c in creds.get("items") or [] if c.get("type") == "kubeconfig"), None
+        )
+        if kube_cred is None:
+            pytest.skip("perf smoke needs >=1 kubeconfig credential")
+        env = _post(
+            "/environments",
+            {
+                "componentId": comp["id"],
+                "key": f"perf-env-{suffix}",
+                "name": "性能度量环境",
+                "type": "test",
+                "access": "kubeconfig",
+                "accessConfig": {"kubeSource": "ref", "kubeCredRef": kube_cred["id"]},
+                "namespace": TARGET_NAMESPACE,
+            },
+            "environment",
+        )
+        yield {**pipe, "environmentId": env["id"]}
     finally:
         for path, label in reversed(created):
             try:
@@ -141,7 +164,7 @@ def test_t1_claim_latency_p95_under_200ms(
     perf_pipeline: dict[str, Any], perf_local_ready: None,
 ) -> None:
     run_ids = t_metrics.fire_runs(
-        hub_client, perf_pipeline["id"], RUNS, CONCURRENCY, TARGET_NAMESPACE
+        hub_client, perf_pipeline["id"], RUNS, CONCURRENCY, perf_pipeline["environmentId"]
     )
     assert len(run_ids) == RUNS
 
@@ -158,7 +181,8 @@ def test_t5_single_pod_cold_start_under_5s(
 ) -> None:
     sample, snapshot = t_metrics.make_t5_sampler(api_config.namespace, time.time() - 5)
     run_ids = t_metrics.fire_runs(
-        hub_client, perf_pipeline["id"], RUNS, CONCURRENCY, TARGET_NAMESPACE, sampler=sample
+        hub_client, perf_pipeline["id"], RUNS, CONCURRENCY, perf_pipeline["environmentId"],
+        sampler=sample,
     )
     assert len(run_ids) == RUNS
 

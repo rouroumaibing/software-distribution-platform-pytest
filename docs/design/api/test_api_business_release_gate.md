@@ -16,8 +16,8 @@
 
 ## 2. 设计逻辑
 
-- **一次扇出的核心断言是版本身份一致**（跨领域 build-once/promote-everywhere）：`POST /pipelines/:id/runs` 带 `targetIds=[...]` 恒返回
-  `PipelineRun[]`，断言条数==targetIds 长度、targetId 集合与请求一致、targetId 分属不同环境。
+- **一次扇出的核心断言是版本身份一致**（跨领域 build-once/promote-everywhere）：`POST /pipelines/:id/runs` 带 `environmentIds=[...]` 恒返回
+  `PipelineRun[]`，断言条数==environmentIds 长度、environmentId 集合与请求一致、各 run 分属不同环境。
   只数 run 条数不够——那是「发了多次」而非「一个包发多地」。
   **落地校正**：run 模型没有 `artifactRef`/`repoRef` 字段（hub `models.PipelineRun`）——版本身份证据 =
   `pipelineVersion` + `commitSha` 两集合各恰一个值（同一 spec 快照的产物），artifact 级同源由 S1/S5 制品闭环承载。
@@ -36,7 +36,7 @@
 | --- | --- | --- | --- |
 | `test_release_pipeline_waits_for_approval_then_resumes` | module fixture：comp→pipeline(kind=release)；stage(approval)+task(Approval, allowedApprovers)→stage(deploy)+task(Release) | 触发 run → 轮询到 `WaitingApproval` → `GET /approvals?view=pending` → decision `{approved:true, approver}` → 继续轮询 | run.phase 到 WaitingApproval；pending 列表含该 run；决策 200；相位离开 WaitingApproval。**来源**：`run.ts` `PipelineRunPhase` / `runApi.approve` / `approval.ts` `listPending` |
 | `test_release_pipeline_rejected_approval_blocks_downstream` | 同上 | decision `{approved:false, reason}` | 决策非 2xx **或** run 离开 WaitingApproval 进入终态；部署 task 不出现 Succeeded。**来源**：UI-F05 approvalGate + `criteria.py`；精确拒绝码【未运行验证】 |
-| `test_one_version_package_fans_out_to_multiple_environments` | GET /targets 登记表 ≥2 条（不足 SKIP——环境前提） | `POST /pipelines/:id/runs {targetIds:[t1,t2]}`（复用共享链 build pipeline） | 返回数组长度==2；targetId 集合==请求集合；`pipelineVersion` 与 `commitSha` 各恰一个值（build-once 证据）。**来源**：用户裁定「一次扇出」+ hub `triggerFanout`（TargetIDs 优先/目标只需存在/durable dispatch）+ `models.PipelineRun` 字段（无 artifactRef——落地校正见 §2）【未运行验证】 |
+| `test_one_version_package_fans_out_to_multiple_environments` | 该组件下 ≥2 个 kubeconfig 环境（fixture `fanout_env_b` 自建） | `POST /pipelines/:id/runs {environmentIds:[e1,e2]}`（复用共享链 build pipeline） | 返回数组长度==2；environmentId 集合==请求集合；`pipelineVersion` 恰一个非空值、`commitSha` 各恰一个值（build-once 证据）。**来源**：用户裁定「一次扇出」+ hub `triggerFanout`（TargetIDs 优先/目标只需存在/durable dispatch）+ `models.PipelineRun` 字段（无 artifactRef——落地校正见 §2）【未运行验证】 |
 | `test_failed_task_blocks_downstream_and_recovers` | pipeline：stage1 task(Build, `sh -c "exit 1"`) → stage2 task(Build)，显式编排依赖顺序 | 触发 run → 轮询终态 → `GET /runs/:rid/tasks` → 修复上游任务定义 → 触发新 run → 再查 | run.phase == `Failed`、stage2 的 TaskRun.phase == `Pending`（未调度）；新 run 双任务 Succeeded。**来源**：`docs/hub/features/exec-architecture.md` §3.2 + `internal/run/service/orchestrator.go::Decide`（重试耗尽直接 ActionFail，无部分失败语义） |
 | `test_rollout_pause_promote_advances_weight`（ssh 套件） | `workload_baseline(WORKLOAD)` 复位；canary_tree | setWeight 50 窗口内 `POST .../rollout {action:pause}` → 冻结观测 → `{action:promote}` | pause 后连续两轮询间隔权重仍 50；promote 后 currentWeight→100、run Succeeded。**来源**：console `runApi.rollout` + rollout CR status（runner 消费动作后落盘真实状态）【未运行验证】 |
 | `test_rollout_rollback_returns_weight_to_zero`（ssh 套件） | 同上 | 50% 窗口 `{action:rollback}` | currentWeight→0、canary 副本清零、run 走向终态。**来源**：`runApi.rollout` 注释（rollback=回滚到 0%）+ rollout CR / canary deployment 真实状态【未运行验证】 |

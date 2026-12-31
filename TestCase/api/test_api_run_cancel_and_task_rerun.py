@@ -2,8 +2,9 @@
 
 Scenario truth source: ``env/test/e2e-cancel-rerun.sh`` (11 PASS items, cloud
 live trace). Same fixture-tree pattern as ``test_api_page_contract_smoke.py``:
-module-scoped org -> service-tree -> service -> component -> environment
-(bound to first online target so the run dispatches to the online runner),
+module-scoped org -> service group -> service -> component -> environment
+(kubeconfig access bound to the local cluster credential so the run
+dispatches to the local exec),
 plus two build pipelines -- one long-running (``sleep 600``) for the cancel
 segment, one failing (``sleep 4; exit 1``) for the rerun segment.
 
@@ -79,18 +80,27 @@ def cancel_org(hub_client: HubClient) -> Iterator[dict[str, Any]]:
 
 
 @pytest.fixture(scope="module")
-def cancel_tree(hub_client: HubClient, cancel_org: dict) -> dict[str, Any]:
-    tree = hub_client.get(f"/orgs/{cancel_org['id']}/service-tree")
-    assert tree.get("id"), "org service-tree returned no data.id"
-    return tree
+def cancel_group(hub_client: HubClient, cancel_org: dict) -> Iterator[dict[str, Any]]:
+    grp = hub_client.create(
+        "/service-groups",
+        {"name": "取消重跑契约服务群", "orgId": cancel_org["id"]},
+    )
+    assert grp.get("id"), "service-group create returned no data.id"
+    try:
+        yield grp
+    finally:
+        try:
+            hub_client.delete(f"/service-groups/{grp['id']}")
+        except RuntimeError as exc:  # 下仍有服务时 409（环境性，非断言）
+            print(f"[cleanup] service-group delete tolerated failure: {exc}")
 
 
 @pytest.fixture(scope="module")
-def cancel_service(hub_client: HubClient, cancel_tree: dict) -> Iterator[dict]:
+def cancel_service(hub_client: HubClient, cancel_group: dict) -> Iterator[dict]:
     svc = hub_client.create(
         "/services",
         {
-            "serviceTreeId": cancel_tree["id"],
+            "serviceGroupId": cancel_group["id"],
             "key": "e2e-cancel-svc",
             "name": "取消重跑契约服务",
         },
@@ -128,17 +138,8 @@ def cancel_component(hub_client: HubClient, cancel_service: dict) -> Iterator[di
 
 
 @pytest.fixture(scope="module")
-def cancel_online_target_id(hub_client: HubClient) -> str:
-    page = hub_client.get("/targets", params={"page": 1, "pageSize": 100})
-    items = [i for i in (page.get("items") or []) if i.get("status") == "online"]
-    if not items:
-        pytest.skip("no online target: run cannot dispatch to a runner")
-    return items[0]["id"]
-
-
-@pytest.fixture(scope="module")
 def cancel_environment(
-    hub_client: HubClient, cancel_component: dict, cancel_online_target_id: str
+    hub_client: HubClient, cancel_component: dict, e2e_kube_cred_id: str
 ) -> Iterator[dict]:
     env = hub_client.create(
         "/environments",
@@ -148,7 +149,7 @@ def cancel_environment(
             "name": "取消重跑契约环境",
             "type": "test",
             "access": "kubeconfig",
-            "targetId": cancel_online_target_id,
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
             "namespace": _unique("e2e-cancel"),
         },
     )
@@ -258,9 +259,11 @@ def rerun_pipeline(hub_client: HubClient, cancel_component: dict) -> Iterator[di
                 print(f"[cleanup] {path} delete tolerated failure: {exc}")
 
 
-def _trigger_run(hub_client: HubClient, pipeline_id: str) -> str:
-    """触发 run；契约：data 是数组取 [0].id。"""
-    page = hub_client.create(f"/pipelines/{pipeline_id}/runs", {})
+def _trigger_run(hub_client: HubClient, pipeline_id: str, environment_id: str) -> str:
+    """触发 run；契约：须带 environmentId，data 是数组取 [0].id。"""
+    page = hub_client.create(
+        f"/pipelines/{pipeline_id}/runs", {"environmentId": environment_id}
+    )
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "trigger returned empty run list (contract: data is array)"
     run_id = runs[0].get("id")
@@ -310,10 +313,12 @@ def _wait_phase(
 
 
 def test_running_run_cancels_to_cancelled_and_rejects_second_cancel_with_409(
-    hub_client: HubClient, cancel_pipeline: dict
+    hub_client: HubClient, cancel_pipeline: dict, cancel_environment: dict
 ) -> None:
     """Running 态 run 可取消到 Cancelled；终态重复取消被 409 拒绝。"""
-    run_id = _trigger_run(hub_client, cancel_pipeline["pipeline"]["id"])
+    run_id = _trigger_run(
+        hub_client, cancel_pipeline["pipeline"]["id"], cancel_environment["id"]
+    )
     try:
         final = _wait_phase(hub_client, run_id, ("Running",), RUN_RUNNING_TIMEOUT)
         assert final == "Running", f"run never entered Running (phase={final})"
@@ -345,10 +350,12 @@ def test_running_run_cancels_to_cancelled_and_rejects_second_cancel_with_409(
 
 
 def test_cancelled_run_tasks_no_longer_report_running_phase(
-    hub_client: HubClient, cancel_pipeline: dict
+    hub_client: HubClient, cancel_pipeline: dict, cancel_environment: dict
 ) -> None:
     """取消后在途 TaskRun 被清理：run tasks 的 phase 不再是 Running。"""
-    run_id = _trigger_run(hub_client, cancel_pipeline["pipeline"]["id"])
+    run_id = _trigger_run(
+        hub_client, cancel_pipeline["pipeline"]["id"], cancel_environment["id"]
+    )
     try:
         _wait_phase(hub_client, run_id, ("Running",), RUN_RUNNING_TIMEOUT)
         # 多副本路由态（503 ErrRunnerOffline / 500 ERR.09503003）统一重试
@@ -377,10 +384,12 @@ def test_cancelled_run_tasks_no_longer_report_running_phase(
 
 
 def test_failed_run_task_rerun_starts_new_attempt(
-    hub_client: HubClient, rerun_pipeline: dict
+    hub_client: HubClient, rerun_pipeline: dict, cancel_environment: dict
 ) -> None:
     """Failed run 的单任务重跑：200 且出现新一次尝试（完成时间被清空/相位离开 Failed）。"""
-    run_id = _trigger_run(hub_client, rerun_pipeline["pipeline"]["id"])
+    run_id = _trigger_run(
+        hub_client, rerun_pipeline["pipeline"]["id"], cancel_environment["id"]
+    )
     got = _wait_phase(hub_client, run_id, ("Failed",), RUN_FAILED_TIMEOUT)
     assert got == "Failed", f"run never reached Failed (phase={got})"
 
@@ -442,10 +451,12 @@ def test_rerun_unknown_task_name_is_rejected(
 
 
 def test_task_attempts_empty_before_any_rerun(
-    hub_client: HubClient, rerun_pipeline: dict
+    hub_client: HubClient, rerun_pipeline: dict, cancel_environment: dict
 ) -> None:
     """未重跑的任务历史为空（当前态/历史分离：当前仍在 /tasks，不在 attempts）。"""
-    run_id = _trigger_run(hub_client, rerun_pipeline["pipeline"]["id"])
+    run_id = _trigger_run(
+        hub_client, rerun_pipeline["pipeline"]["id"], cancel_environment["id"]
+    )
     body = hub_client.get(
         f"/runs/{run_id}/tasks/{rerun_pipeline['task_name']}/attempts"
     )
@@ -458,10 +469,12 @@ def test_task_attempts_empty_before_any_rerun(
 
 
 def test_rerun_revived_run_rejects_second_rerun_with_409(
-    hub_client: HubClient, rerun_pipeline: dict
+    hub_client: HubClient, rerun_pipeline: dict, cancel_environment: dict
 ) -> None:
     """rerun 把 Failed/Succeeded CAS 成 Running；并发/第二次 rerun 撞 CAS → 409。"""
-    run_id = _trigger_run(hub_client, rerun_pipeline["pipeline"]["id"])
+    run_id = _trigger_run(
+        hub_client, rerun_pipeline["pipeline"]["id"], cancel_environment["id"]
+    )
     got = _wait_phase(hub_client, run_id, ("Failed",), RUN_FAILED_TIMEOUT)
     assert got == "Failed", f"run never reached Failed (phase={got})"
 

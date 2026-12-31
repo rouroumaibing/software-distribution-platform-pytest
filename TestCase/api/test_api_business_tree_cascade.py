@@ -36,8 +36,8 @@ def _list_items(payload: Any) -> list[dict[str, Any]]:
 def _assert_parent(detail: dict[str, Any], field: str, expected: str, ctx: str) -> None:
     """断言 detail[field] == expected；失败报出实际键集，便于首跑定位字段名偏差。
 
-    父级字段回显名按 create payload 的回显约定（如 service 以 serviceTreeId
-    提交则 detail 回显同名键）；字段名首跑需对照契约快照核对【未运行验证】。
+    父级字段回显名按 create payload 的回显约定（如 service 以 serviceGroupId
+    提交则 detail 回显同名键）。
     """
     actual = detail.get(field)
     assert actual == expected, (
@@ -50,7 +50,7 @@ def _assert_parent(detail: dict[str, Any], field: str, expected: str, ctx: str) 
 def test_tree_children_keep_parent_ids(
     hub_client: HubClient,
     e2e_org: dict,
-    e2e_service_tree: dict,
+    e2e_service_group: dict,
     e2e_service: dict,
     e2e_component: dict,
     e2e_environment: dict,
@@ -58,20 +58,22 @@ def test_tree_children_keep_parent_ids(
     e2e_task: dict[str, Any],
     e2e_run: dict[str, Any],
 ) -> None:
-    """逐级核对资源树相邻两级的归属一致性（org→tree→service→component→env→pipeline→stage→task→run）。"""
-    # 链条顶端锚点：org 详情 + service-tree（经 org 子路径取——hub 无
-    # GET /service-trees/:id 明细端点，真源=catalog/handler/service.go 路由表）
+    """逐级核对资源树相邻两级的归属一致性（org→group→service→component→env→pipeline→stage→task→run）。"""
+    # 链条顶端锚点：org 详情 + service-group 详情
     assert hub_client.get(f"/orgs/{e2e_org['id']}")["id"] == e2e_org["id"], (
         "org detail id mismatch"
     )
-    tree_detail = hub_client.get(f"/orgs/{e2e_org['id']}/service-tree")
-    assert tree_detail.get("id") == e2e_service_tree["id"], (
-        "service-tree detail id mismatch"
+    grp_detail = hub_client.get(f"/service-groups/{e2e_service_group['id']}")
+    assert grp_detail.get("id") == e2e_service_group["id"], (
+        "service-group detail id mismatch"
     )
 
-    # service -> service-tree
+    # service-group -> org
+    _assert_parent(grp_detail, "orgId", e2e_org["id"], "service-group->org")
+
+    # service -> service-group
     svc = hub_client.get(f"/services/{e2e_service['id']}")
-    _assert_parent(svc, "serviceTreeId", e2e_service_tree["id"], "service->service-tree")
+    _assert_parent(svc, "serviceGroupId", e2e_service_group["id"], "service->service-group")
 
     # component -> service
     comp = hub_client.get(f"/components/{e2e_component['id']}")

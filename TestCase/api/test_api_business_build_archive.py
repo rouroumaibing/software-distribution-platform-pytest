@@ -111,12 +111,18 @@ def build_task(hub_client: HubClient, build_pipeline: dict) -> Iterator[dict[str
 
 @pytest.fixture(scope="module")
 def build_run(
-    hub_client: HubClient, build_pipeline: dict, build_task: dict[str, Any]
+    hub_client: HubClient,
+    build_pipeline: dict,
+    build_task: dict[str, Any],
+    e2e_environment: dict,
 ) -> dict[str, Any]:
     """触发 run 并轮询到终态；终态契约与轮询参数取值同共享 conftest。"""
     from testkit.utils.wait import WaitHelper
 
-    page = hub_client.create(f"/pipelines/{build_pipeline['id']}/runs", {})
+    page = hub_client.create(
+        f"/pipelines/{build_pipeline['id']}/runs",
+        {"environmentId": e2e_environment["id"]},
+    )
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "build trigger returned empty run list"
     run_id = runs[0].get("id")

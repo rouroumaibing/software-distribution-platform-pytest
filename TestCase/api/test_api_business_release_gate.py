@@ -13,10 +13,11 @@ Endpoint truth (console api + hub handlers, verified 2026-12-09):
 - fail propagation (``docs/hub/features/exec-architecture.md`` §3.2): a failed
   upstream task fails the whole run; downstream TaskRuns are never dispatched
   and stay ``Pending``. Recovery = fix the task definition and trigger a new run.
-- fan-out: ``POST /pipelines/:id/runs`` with ``targetIds`` creates one
-  independent run per target (service.triggerFanout); ``targetId`` is ignored
-  when ``targetIds`` set; targets only need to EXIST (durable dispatch queue
-  delivers when the runner reconnects). Every run shares the same spec snapshot
+- fan-out: ``POST /pipelines/:id/runs`` with ``environmentIds`` creates one
+  independent run per environment (service.triggerFanout); ``environmentId``
+  is ignored when ``environmentIds`` set; environments only need to EXIST
+  (durable dispatch queue delivers when the runner reconnects). Every run
+  shares the same spec snapshot
   → same ``pipelineVersion`` (build-once evidence; runs carry no artifactRef —
   the version identity fields are pipelineVersion/commitSha, models.PipelineRun).
 - DAG failure propagation: a Failed task with exhausted retries makes
@@ -52,6 +53,33 @@ def _unique(key: str) -> str:
 
 
 # ------------------------------------------------------------ 资源夹具
+
+
+@pytest.fixture(scope="module")
+def fanout_env_b(
+    hub_client: HubClient, e2e_component: dict, e2e_environment: dict, e2e_kube_cred_id: str
+) -> Iterator[dict]:
+    """扇出用例的第二个环境（第一个复用共享链 e2e_environment）。"""
+    env = hub_client.create(
+        "/environments",
+        {
+            "componentId": e2e_component["id"],
+            "key": _unique("e2e-fanout-env"),
+            "name": "E2E扇出契约环境B",
+            "type": "test",
+            "access": "kubeconfig",
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
+            "namespace": "e2e-fanout",
+        },
+    )
+    assert env.get("id"), "fanout env create returned no data.id"
+    try:
+        yield env
+    finally:
+        try:
+            hub_client.delete(f"/environments/{env['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] fanout env delete tolerated failure: {exc}")
 
 
 @pytest.fixture(scope="module")
@@ -165,11 +193,11 @@ def _task_phases(hub_client: HubClient, run_id: str) -> dict[str, str]:
 
 @pytest.mark.mutating
 def test_release_pipeline_waits_for_approval_then_resumes(
-    hub_client: HubClient, gate_pipeline: dict[str, Any]
+    hub_client: HubClient, gate_pipeline: dict[str, Any], e2e_environment: dict
 ) -> None:
     """审批门：run 停在 WaitingApproval → 审批中心 pending 视图含它 → 通过后离相继续跑。"""
     pipe = gate_pipeline
-    page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+    page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {"environmentId": e2e_environment["id"]})
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "gate trigger returned empty run list"
     run_id = runs[0]["id"]
@@ -211,11 +239,11 @@ def test_release_pipeline_waits_for_approval_then_resumes(
 
 @pytest.mark.mutating
 def test_release_pipeline_rejected_approval_blocks_downstream(
-    hub_client: HubClient, gate_pipeline: dict[str, Any]
+    hub_client: HubClient, gate_pipeline: dict[str, Any], e2e_environment: dict
 ) -> None:
     """拒绝路径：approved:false 后 run 离开 WaitingApproval 进终态，下游任务不 Succeeded。"""
     pipe = gate_pipeline
-    page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+    page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {"environmentId": e2e_environment["id"]})
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "gate trigger returned empty run list"
     run_id = runs[0]["id"]
@@ -245,40 +273,37 @@ def test_release_pipeline_rejected_approval_blocks_downstream(
 
 @pytest.mark.mutating
 def test_one_version_package_fans_out_to_multiple_environments(
-    hub_client: HubClient, e2e_pipeline: dict, e2e_task: dict[str, Any]
+    hub_client: HubClient,
+    e2e_pipeline: dict,
+    e2e_task: dict[str, Any],
+    e2e_environment: dict,
+    fanout_env_b: dict,
 ) -> None:
-    """一次扇出（build-once, promote everywhere）：targetIds 一条请求产出每目标一条
+    """一次扇出（build-once, promote everywhere）：environmentIds 一条请求产出每环境一条
     独立 run，全部共享同一 pipelineVersion/commitSha（同一定义快照的产物）。
 
-    环境前提：≥2 个已注册 target（扇出对象）；不足 → SKIP。
     期望值来源：用户裁定「一次扇出，一个版本包发多环境」+ hub triggerFanout
-    （targetIds 优先、目标只需存在、durable dispatch）+ models.PipelineRun 字段
+    （environmentIds 扇出、durable dispatch）+ models.PipelineRun 字段
     （run 无 artifactRef 字段——同版本证据 = pipelineVersion + commitSha）。
     """
-    targets_page = hub_client.get("/targets", params={"page": 1, "pageSize": 100})
-    target_ids = [t["id"] for t in (targets_page.get("items") or []) if t.get("id")]
-    if len(target_ids) < 2:
-        pytest.skip(
-            f"fan-out needs >=2 registered targets, environment has {len(target_ids)}"
-        )
+    env_ids = [e2e_environment["id"], fanout_env_b["id"]]
 
     page = hub_client.create(
         f"/pipelines/{e2e_pipeline['id']}/runs",
-        {
-            "targetIds": target_ids[:2],
-        },
+        {"environmentIds": env_ids},
     )
     runs = page if isinstance(page, list) else (page or [])
     assert len(runs) == 2, (
-        f"fan-out with 2 targetIds returned {len(runs)} runs (contract: one run per target)"
+        f"fan-out with 2 environmentIds returned {len(runs)} runs "
+        "(contract: one run per environment)"
     )
-    run_target_ids = {r.get("targetId") for r in runs}
-    assert run_target_ids == set(target_ids[:2]), (
-        f"fan-out run targetIds mismatch: {run_target_ids} != {set(target_ids[:2])}"
+    run_env_ids = {r.get("environmentId") for r in runs}
+    assert run_env_ids == set(env_ids), (
+        f"fan-out run environmentIds mismatch: {run_env_ids} != {set(env_ids)}"
     )
     versions = {r.get("pipelineVersion") for r in runs}
-    assert len(versions) == 1, (
-        f"fan-out runs carry different pipelineVersion (build-once violated): {versions}"
+    assert len(versions) == 1 and None not in versions and "" not in versions, (
+        f"fan-out runs carry different or missing pipelineVersion (build-once violated): {versions}"
     )
     commit_shas = {r.get("commitSha") or "" for r in runs}
     assert len(commit_shas) == 1, (
@@ -288,7 +313,7 @@ def test_one_version_package_fans_out_to_multiple_environments(
 
 @pytest.mark.mutating
 def test_failed_task_blocks_downstream_and_recovers(
-    hub_client: HubClient, e2e_component: dict
+    hub_client: HubClient, e2e_component: dict, e2e_environment: dict
 ) -> None:
     """DAG 失败传播：stage1 必败（exit 1, 无重试）→ run 终态 Failed 且下游
     从未调度（保持 Pending）；修复任务定义后触发新 run 恢复。
@@ -352,7 +377,7 @@ def test_failed_task_blocks_downstream_and_recovers(
         )
         assert t2.get("id"), f"downstream task create returned no data.id: {t2}"
 
-        page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+        page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {"environmentId": e2e_environment["id"]})
         runs = page if isinstance(page, list) else (page or [])
         assert runs, "propagation trigger returned empty run list"
         run_id = runs[0]["id"]
@@ -388,7 +413,7 @@ def test_failed_task_blocks_downstream_and_recovers(
             f"task template fix failed: HTTP {fixed.status_code} "
             f"(body: {fixed.text[:200]})"
         )
-        page2 = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+        page2 = hub_client.create(f"/pipelines/{pipe['id']}/runs", {"environmentId": e2e_environment["id"]})
         runs2 = page2 if isinstance(page2, list) else (page2 or [])
         assert runs2, "recovery trigger returned empty run list"
         run2_id = runs2[0]["id"]

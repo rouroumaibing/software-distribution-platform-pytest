@@ -16,8 +16,8 @@
 
 用法（pytest 仓根目录，用项目 venv）：
     .venv/bin/python scripts/performance/t_metrics.py --pipeline-id <uuid> \
-        [--runs 20] [--concurrency 5] [--target-namespace perf-smoke] \
-        [--t1|--t5|both] [--output tmp/evidence/performance]
+        --environment-id <uuid> [--runs 20] [--concurrency 5] \
+        [--mode t1|t5|both] [--output tmp/evidence/performance]
 
 认证复用 api 用例同一真源：``testkit.ConfigRegistry`` 读 ``config.yaml``（``${VAR}``
 占位与 ``.env`` 自动替换），``SDP_API_BASE_URL`` 覆盖 base URL 指向本地 port-forward：
@@ -126,7 +126,7 @@ def fire_runs(
     pipeline_id: str,
     n: int,
     concurrency: int,
-    target_namespace: str,
+    environment_id: str,
     sampler: Any | None = None,
 ) -> list[str]:
     """Trigger n runs in waves of `concurrency`; each wave waits for terminal.
@@ -134,13 +134,15 @@ def fire_runs(
     `sampler()`, when given, is invoked right after each wave is fired and
     again while the wave runs — exec pods are deleted as soon as their Job
     completes, so a T-5 sampler must observe them during the wave, not after.
+    The run's namespace comes from the environment row (hub#117: a trigger
+    must name an environment and cannot override the namespace).
     """
     run_ids: list[str] = []
     for start in range(0, n, concurrency):
         wave: list[str] = []
         for _ in range(min(concurrency, n - start)):
             created = hub.create(
-                f"/pipelines/{pipeline_id}/runs", {"targetNamespace": target_namespace}
+                f"/pipelines/{pipeline_id}/runs", {"environmentId": environment_id}
             )
             created = created if isinstance(created, list) else [created]
             wave.append(str(created[0]["id"]))
@@ -355,7 +357,8 @@ def main() -> int:
     parser.add_argument("--pipeline-id", required=True)
     parser.add_argument("--runs", type=int, default=100)
     parser.add_argument("--concurrency", type=int, default=5)
-    parser.add_argument("--target-namespace", default="perf-smoke")
+    parser.add_argument("--environment-id", required=True,
+                        help="environment the perf runs deploy to (namespace comes from it)")
     parser.add_argument("--mode", choices=["t1", "t5", "both"], default="both")
     parser.add_argument("--output", default="tmp/evidence/performance")
     args = parser.parse_args()
@@ -371,7 +374,7 @@ def main() -> int:
         # T-5 must observe pods while the wave runs (see make_t5_sampler).
         sample, snapshot = make_t5_sampler(namespace, since)
     run_ids = fire_runs(
-        hub, args.pipeline_id, args.runs, args.concurrency, args.target_namespace,
+        hub, args.pipeline_id, args.runs, args.concurrency, args.environment_id,
         sampler=sample,
     )
     print(f"fired {len(run_ids)} triggers", flush=True)

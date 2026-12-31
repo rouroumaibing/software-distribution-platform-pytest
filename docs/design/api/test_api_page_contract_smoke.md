@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | `test_org_pages_list_detail_and_service_tree_navigation` | 组织列表/详情 + org→service-tree→tree services 导航 | api |
 | `test_service_and_component_pages_detail_and_children` | 服务/组件 detail + 子组件列表 | api |
-| `test_environment_page_binds_online_target_and_persists` | 环境绑定 online target 并列入 component environments | api |
+| `test_env_crud_binds_kube_cred_and_env_type` | 环境 CRUD 绑定 kubeconfig 凭据与 env 类型并列入 component environments | api |
 | `test_pipeline_stage_task_pages_full_crud_contract` | 流水线/阶段/任务 detail+列表+task 更新落盘 | api |
 | `test_global_pipeline_list_filters_by_component_kind_and_name` | 全局流水线列表四筛选变体（smoke §5.6） | api |
 | `test_run_page_triggers_build_run_and_runner_reaches_terminal_phase` | 触发真实执行→轮询终态（runner 真派发验证） | api+mutating |

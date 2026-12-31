@@ -2,13 +2,13 @@
 """SDP 性能基线度量（PERFORMANCE-100X §5 / M-1 M-2 M-4）。
 
 用法（pytest 仓根目录）：
-    python3 scripts/performance/baseline.py --pipeline-id <uuid> --targets <uuid,uuid,...> \
+    python3 scripts/performance/baseline.py --pipeline-id <uuid> --environments <uuid,uuid,...> \
         [--runs 5] [--output tmp/evidence/performance]
 
 产出：tmp/evidence/performance/baseline-<env>-<时间戳>.json
   - M-1 触发→运行启动延迟：trigger 响应 → run.tasks 首个 startTime 的毫秒差（P50/P95）
   - M-2 感知延迟代理：trigger → progress SSE 首个事件到达的毫秒差
-  - M-4 扇出：同批 N target 并发触发的各 run 启动延迟分布 + 全批启动完成时间
+  - M-4 扇出：同批 N environment 并发触发的各 run 启动延迟分布 + 全批启动完成时间
 
 M-3（冷/热构建）与 M-5（Job Created→Running）不在 HTTP 域：
   - M-3 用 scripts/performance/build-bench.sh（构建分段计时）
@@ -75,10 +75,10 @@ class HubSession:
                 raise RuntimeError("hub login succeeded but no sdp_sess cookie")
             self.http.cookies.set("sdp_sess", sess)
 
-    def trigger(self, pipeline_id: str, target_ids: list[str]) -> list[dict[str, Any]]:
+    def trigger(self, pipeline_id: str, environment_ids: list[str]) -> list[dict[str, Any]]:
         resp = self.http.post(
             f"{self.base}/pipelines/{pipeline_id}/runs",
-            json={"targetIds": target_ids},
+            json={"environmentIds": environment_ids},
             timeout=60,
         )
         resp.raise_for_status()
@@ -145,18 +145,18 @@ def _pctl(values: list[float], q: float) -> float:
 def measure_m1_m2_m4(
     hub: HubSession,
     pipeline_id: str,
-    targets: list[str],
+    environment_ids: list[str],
     runs: int,
     wait_timeout: float,
     interval: float,
 ) -> dict[str, Any]:
     m1: list[float] = []  # 触发→启动 (ms)
     m2: list[float] = []  # 触发→SSE 首事件 (ms)
-    m4: dict[str, Any] = {"batch_size": len(targets), "batches": []}
+    m4: dict[str, Any] = {"batch_size": len(environment_ids), "batches": []}
 
     for _ in range(runs):
         t0 = time.monotonic()
-        created = hub.trigger(pipeline_id, targets)
+        created = hub.trigger(pipeline_id, environment_ids)
         m4_start = time.monotonic()
         batch_started: list[float | None] = []
         for row in created:
@@ -191,7 +191,7 @@ def measure_m1_m2_m4(
 def main() -> int:
     parser = argparse.ArgumentParser(description="SDP performance baseline (M-1/M-2/M-4)")
     parser.add_argument("--pipeline-id", required=True)
-    parser.add_argument("--targets", required=True, help="逗号分隔的 target UUID（M-4 扇出批）")
+    parser.add_argument("--environments", required=True, help="逗号分隔的 environment UUID（M-4 扇出批；须属于该流水线的组件）")
     parser.add_argument("--runs", type=int, default=5, help="触发轮数（默认 5）")
     parser.add_argument("--wait-timeout", type=float, default=120.0)
     parser.add_argument("--interval", type=float, default=1.0)
@@ -203,11 +203,11 @@ def main() -> int:
     hub = HubSession(
         api["api_base_url"], api["user"], api["password"], api.get("verify_tls", False)
     )
-    targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    environments = [e.strip() for e in args.environments.split(",") if e.strip()]
     result = measure_m1_m2_m4(
         hub,
         args.pipeline_id,
-        targets,
+        environments,
         args.runs,
         args.wait_timeout,
         args.interval,
@@ -220,7 +220,7 @@ def main() -> int:
     payload = {
         "measuredAt": stamp,
         "pipelineId": args.pipeline_id,
-        "targets": targets,
+        "environments": environments,
         "runs": args.runs,
         **result,
     }

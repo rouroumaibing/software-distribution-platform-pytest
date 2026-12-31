@@ -253,11 +253,13 @@ def _build_release_tree(
 ) -> dict:
     ts = int(time.time())
     org = hub.create("/orgs", {"name": f"{cn_name}{ts}", "slug": f"{prefix}-{ts}"})
-    tree_id = hub.get(f"/orgs/{org['id']}/service-tree")["id"]
+    grp = hub.create(
+        "/service-groups", {"name": f"{cn_name}服务群{ts}", "orgId": org["id"]}
+    )
     svc = hub.create(
         "/services",
         {
-            "serviceTreeId": tree_id,
+            "serviceGroupId": grp["id"],
             "key": f"{prefix}-svc-{ts}",
             "name": f"{cn_name}服务",
         },
@@ -272,18 +274,23 @@ def _build_release_tree(
             "defaultBranch": "main",
         },
     )
-    targets = hub.get("/targets", params={"page": 1, "pageSize": 50})
-    online = [t["id"] for t in targets["items"] if t.get("status") == "online"]
-    assert online, "no online target for rollout dispatch"
-    # env 建立即生效（rollout 派发的 namespace 上下文），无需持有 id
-    hub.create(
+    # 接入凭据复用部署脚本注册的 kind-local-kubeconfig（kubeconfig 环境经
+    # accessConfig.kubeCredRef 引用，rollout 派发到该集群的 namespace）。
+    creds = hub.get("/credentials", params={"page": 1, "pageSize": 100})
+    kube_cred = next(
+        (c for c in creds.get("items") or [] if c.get("type") == "kubeconfig"), None
+    )
+    if kube_cred is None:
+        pytest.skip("no kubeconfig credential for rollout dispatch")
+    env = hub.create(
         "/environments",
         {
             "componentId": comp["id"],
             "key": f"{prefix}-env-{ts}",
             "name": f"{cn_name}环境",
             "type": "test",
-            "targetId": online[0],
+            "access": "kubeconfig",
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": kube_cred["id"]},
             "namespace": "sdp-workflow",
         },
     )
@@ -314,7 +321,12 @@ def _build_release_tree(
     )
     return {
         "org": org["id"],
+        "group": grp["id"],
+        "service": svc["id"],
+        "component": comp["id"],
+        "env": env["id"],
         "pipeline": pipe["id"],
+        "stage": stage["id"],
         "task": task["id"],
         "task_name": task_name,
     }
@@ -352,10 +364,22 @@ def canary_tree(rollout_hub_client: HubClient) -> dict:
         rollout_hub_client, "canary-e2e", "Canary验收", WORKLOAD, "canary-task"
     )
     yield tree
-    try:
-        rollout_hub_client.delete(f"/orgs/{tree['org']}")
-    except RuntimeError as exc:
-        print(f"[cleanup] org delete tolerated failure: {exc}")
+    # 各级删除均不级联子资源，须自底向上：task → stage → pipeline → service
+    # （级联组件 / 环境）→ 服务群 → org；任一步 tolerated 不阻断后续清理
+    for path in (
+        f"/environments/{tree['env']}",
+        f"/tasks/{tree['task']}",
+        f"/stages/{tree['stage']}",
+        f"/pipelines/{tree['pipeline']}",
+        f"/components/{tree['component']}",
+        f"/services/{tree['service']}",
+        f"/service-groups/{tree['group']}",
+        f"/orgs/{tree['org']}",
+    ):
+        try:
+            rollout_hub_client.delete(path)
+        except RuntimeError as exc:
+            print(f"[cleanup] {path} delete tolerated failure: {exc}")
 
 
 @pytest.fixture(scope="module")
@@ -364,10 +388,22 @@ def example_tree(rollout_hub_client: HubClient) -> dict:
         rollout_hub_client, "ex-rel-e2e", "Example发布", EXAMPLE_WORKLOAD, "rel-task"
     )
     yield tree
-    try:
-        rollout_hub_client.delete(f"/orgs/{tree['org']}")
-    except RuntimeError as exc:
-        print(f"[cleanup] org delete tolerated failure: {exc}")
+    # 各级删除均不级联子资源，须自底向上：task → stage → pipeline → service
+    # （级联组件 / 环境）→ 服务群 → org；任一步 tolerated 不阻断后续清理
+    for path in (
+        f"/environments/{tree['env']}",
+        f"/tasks/{tree['task']}",
+        f"/stages/{tree['stage']}",
+        f"/pipelines/{tree['pipeline']}",
+        f"/components/{tree['component']}",
+        f"/services/{tree['service']}",
+        f"/service-groups/{tree['group']}",
+        f"/orgs/{tree['org']}",
+    ):
+        try:
+            rollout_hub_client.delete(path)
+        except RuntimeError as exc:
+            print(f"[cleanup] {path} delete tolerated failure: {exc}")
 
 
 @pytest.fixture
@@ -398,7 +434,10 @@ def test_canary_rollout_dual_version_traffic_at_50_window_and_full_occupancy_at_
     ex = deploy_ssh_executor
     hub = rollout_hub_client
 
-    triggered = hub.create(f"/pipelines/{canary_tree['pipeline']}/runs", {})
+    triggered = hub.create(
+        f"/pipelines/{canary_tree['pipeline']}/runs",
+        {"environmentId": canary_tree["env"]},
+    )
     runs = triggered if isinstance(triggered, list) else (triggered or [])
     assert runs, "trigger returned empty run list (contract: data is array)"
     run_id = runs[0]["id"]
@@ -482,7 +521,10 @@ def test_example_release_rollout_fills_canary_and_drains_stable_at_weight_100(
     ex = deploy_ssh_executor
     hub = rollout_hub_client
 
-    triggered = hub.create(f"/pipelines/{example_tree['pipeline']}/runs", {})
+    triggered = hub.create(
+        f"/pipelines/{example_tree['pipeline']}/runs",
+        {"environmentId": example_tree["env"]},
+    )
     runs = triggered if isinstance(triggered, list) else (triggered or [])
     assert runs, "trigger returned empty run list (contract: data is array)"
     run_id = runs[0]["id"]
@@ -521,7 +563,10 @@ def wait_rollout_weight(
 
 def trigger_canary_run(hub: HubClient, canary_tree: dict) -> tuple[str, str]:
     """触发 canary run 并取 (run_id, crName)。"""
-    triggered = hub.create(f"/pipelines/{canary_tree['pipeline']}/runs", {})
+    triggered = hub.create(
+        f"/pipelines/{canary_tree['pipeline']}/runs",
+        {"environmentId": canary_tree["env"]},
+    )
     runs = triggered if isinstance(triggered, list) else (triggered or [])
     assert runs, "trigger returned empty run list (contract: data is array)"
     run_id = runs[0]["id"]

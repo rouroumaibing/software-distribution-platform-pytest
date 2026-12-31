@@ -136,12 +136,16 @@ TEST_TASK_RUN_POLL = 5.0
 TERMINAL_RUN_PHASES = ("Succeeded", "Failed", "Cancelled")
 
 
-def _trigger_and_wait(hub_client: HubClient, pipeline_id: str) -> tuple[str, str]:
+def _trigger_and_wait(
+    hub_client: HubClient, pipeline_id: str, environment_id: str
+) -> tuple[str, str]:
     """触发 run 并轮询到终态；返回 ``(run_id, phase)``。
 
     轮询超时由 WaitHelper 抛 WaitTimeout（用例失败即信号）。
     """
-    page = hub_client.create(f"/pipelines/{pipeline_id}/runs", {})
+    page = hub_client.create(
+        f"/pipelines/{pipeline_id}/runs", {"environmentId": environment_id}
+    )
     runs = page if isinstance(page, list) else (page or [])
     assert runs, (
         "trigger returned empty run list (contract: Created(runs) -> data is array)"
@@ -208,7 +212,9 @@ def test_test_task_runs_to_succeeded(
         )
         created_tasks.append(task["id"])
 
-        run_id, phase = _trigger_and_wait(hub_client, pipeline_id)
+        run_id, phase = _trigger_and_wait(
+            hub_client, pipeline_id, e2e_environment["id"]
+        )
         assert phase == "Succeeded", (
             f"run {run_id} must reach Succeeded, got {phase!r}; message="
             f"{hub_client.get(f'/runs/{run_id}').get('message')!r}"

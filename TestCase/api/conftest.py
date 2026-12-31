@@ -10,7 +10,7 @@ api_base_url 覆盖为 :8443 形态——契约语义不变（Gateway API hostna
 启用开关：``SDP_E2E_API_TUNNEL=1``（未设置时维持 config.yaml 直连形态，不
 影响 CI 或可达网络下的运行）。
 
-共享资源树 fixture 链（e2e_org → e2e_service_tree → e2e_service →
+共享资源树 fixture 链（e2e_org → e2e_service_group → e2e_service →
 e2e_component → e2e_environment → e2e_pipeline → e2e_task → e2e_run）：
 module 级、自造唯一数据、finally 逆序自清理。页面契约 smoke 与业务级联
 用例共用同一份链语义（设计真源 docs/design/api/test_api_business_tree_cascade.md）。
@@ -19,6 +19,8 @@ module 级、自造唯一数据、finally 逆序自清理。页面契约 smoke �
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import time
 import uuid
 from collections.abc import Iterator
@@ -109,16 +111,25 @@ def e2e_org(hub_client: HubClient) -> Iterator[dict[str, Any]]:
 
 
 @pytest.fixture(scope="module")
-def e2e_service_tree(hub_client: HubClient, e2e_org: dict) -> dict[str, Any]:
-    tree = hub_client.get(f"/orgs/{e2e_org['id']}/service-tree")
-    assert tree.get("id"), "org service-tree returned no data.id"
-    return tree
+def e2e_service_group(hub_client: HubClient, e2e_org: dict) -> Iterator[dict[str, Any]]:
+    grp = hub_client.create("/service-groups", {
+        "name": "E2E页面契约服务群",
+        "orgId": e2e_org["id"],
+    })
+    assert grp.get("id"), "service-group create returned no data.id"
+    try:
+        yield grp
+    finally:
+        try:
+            hub_client.delete(f"/service-groups/{grp['id']}")
+        except RuntimeError as exc:  # 下仍有服务时 409（环境性，非断言）
+            print(f"[cleanup] service-group delete tolerated failure: {exc}")
 
 
 @pytest.fixture(scope="module")
-def e2e_service(hub_client: HubClient, e2e_service_tree: dict) -> Iterator[dict]:
+def e2e_service(hub_client: HubClient, e2e_service_group: dict) -> Iterator[dict]:
     svc = hub_client.create("/services", {
-        "serviceTreeId": e2e_service_tree["id"],
+        "serviceGroupId": e2e_service_group["id"],
         "key": "e2e-page-svc",
         "name": "E2E页面契约服务",
     })
@@ -151,19 +162,61 @@ def e2e_component(hub_client: HubClient, e2e_service: dict) -> Iterator[dict]:
             print(f"[cleanup] component delete tolerated failure: {exc}")
 
 
+_KUBECONFIG_REUSE_NAME = "kind-local-kubeconfig"
+
+
+def _local_kubeconfig_value() -> str:
+    """宿主机 kubeconfig 原始 YAML，server 改写为 control-plane 节点 IP:6443。
+
+    exec 容器内 127.0.0.1 指向容器自身，宿主机端口映射也不通；control-plane IP
+    在 API server 证书 SAN 内，容器内可直接路由。提交原始 YAML 而非 Base64
+    （hub Decrypt 对无加密前缀的值原样返回，Base64 文本会让 exec 解析失败）。
+    """
+    raw = subprocess.run(
+        ["kubectl", "config", "view", "--raw", "--minify", "--flatten"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    cp_ip = subprocess.run(
+        ["kubectl", "get", "nodes", "-l", "node-role.kubernetes.io/control-plane",
+         "-o", "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    if not raw.startswith("apiVersion:") or not cp_ip:
+        pytest.skip("kubeconfig not extractable or control-plane IP not found")
+    return re.sub(r"(server:\s*)https?://\S+", rf"\1https://{cp_ip[0]}:6443", raw)
+
+
 @pytest.fixture(scope="module")
-def e2e_online_target_id(hub_client: HubClient) -> str:
-    """首个 target 的 id；无 target 属环境前置缺失 → SKIP（POST /environments 的 FK）。"""
-    page = hub_client.get("/targets", params={"page": 1, "pageSize": 100})
-    items = page.get("items") or []
-    if not items:
-        pytest.skip("no target registered (GET /targets empty): environment segment needs one")
-    return items[0]["id"]
+def e2e_kube_cred_id(hub_client: HubClient) -> Iterator[str]:
+    """kubeconfig 凭据 id（POST /environments 的 accessConfig.kubeCredRef）。
+
+    优先复用本机部署脚本注册的 kind-local-kubeconfig；没有则自建一条并在
+    teardown 删除。取不到 kubeconfig 属环境前置缺失 → SKIP。
+    """
+    page = hub_client.get("/credentials", params={"page": 1, "pageSize": 100})
+    for item in page.get("items") or []:
+        if item.get("name") == _KUBECONFIG_REUSE_NAME:
+            yield item["id"]
+            return
+    value = _local_kubeconfig_value()
+    cred = hub_client.create("/credentials", {
+        "name": f"e2e-kubeconfig-{uuid.uuid4().hex[:8]}",
+        "type": "kubeconfig",
+        "value": value,
+    })
+    assert cred.get("id"), "credential create returned no data.id"
+    try:
+        yield cred["id"]
+    finally:
+        try:
+            hub_client.delete(f"/credentials/{cred['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] credential delete tolerated failure: {exc}")
 
 
 @pytest.fixture(scope="module")
 def e2e_environment(
-    hub_client: HubClient, e2e_component: dict, e2e_online_target_id: str
+    hub_client: HubClient, e2e_component: dict, e2e_kube_cred_id: str
 ) -> Iterator[dict]:
     env = hub_client.create("/environments", {
         "componentId": e2e_component["id"],
@@ -171,7 +224,7 @@ def e2e_environment(
         "name": "E2E页面契约环境",
         "type": "test",
         "access": "kubeconfig",
-        "targetId": e2e_online_target_id,
+        "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
         "namespace": "e2e-page",
     })
     assert env.get("id"), "environment create returned no data.id"
@@ -226,13 +279,20 @@ def e2e_task(hub_client: HubClient, e2e_pipeline: dict) -> Iterator[dict[str, An
 
 @pytest.fixture(scope="module")
 def e2e_run(
-    hub_client: HubClient, e2e_pipeline: dict, e2e_task: dict[str, Any]
+    hub_client: HubClient,
+    e2e_pipeline: dict,
+    e2e_task: dict[str, Any],
+    e2e_environment: dict,
 ) -> dict[str, Any]:
     """触发 run 并轮询到终态（真实派发 runner 执行）；run 列表契约：data 是数组取 [0].id。
 
-    轮询超时由 WaitHelper 抛 WaitTimeout（用例失败即信号），不另设双钟。
+    触发须指定环境（TriggerRequest.environmentId，hub#117）；轮询超时由
+    WaitHelper 抛 WaitTimeout（用例失败即信号），不另设双钟。
     """
-    page = hub_client.create(f"/pipelines/{e2e_pipeline['id']}/runs", {})
+    page = hub_client.create(
+        f"/pipelines/{e2e_pipeline['id']}/runs",
+        {"environmentId": e2e_environment["id"]},
+    )
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "trigger returned empty run list (contract: Created(runs) -> data is array)"
     run_id = runs[0].get("id")

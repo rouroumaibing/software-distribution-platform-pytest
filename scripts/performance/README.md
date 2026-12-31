@@ -6,21 +6,15 @@
 
 ```bash
 python3 scripts/performance/baseline.py \
-    --pipeline-id <uuid> --targets <uuid,uuid,...> --runs 5
+    --pipeline-id <uuid> --environments <uuid,uuid,...> --runs 5
 ```
 
 - M-1 触发→运行启动延迟（任意 task startTime；P50/P95）
 - M-2 感知延迟代理：trigger → progress SSE 首事件到达
-- M-4 扇出：N target 并发触发的启动延迟分布 + 全批完成时间
+- M-4 扇出：N environment 并发触发的启动延迟分布 + 全批完成时间
 
-M-4 批次要求目标可达：每个离线 target 须有一个 runner 实例认领。集群内备料用
-`m4_runner_pods.py`（部署节点上执行；从已部署 runner Deployment 模板派生 N 个
-单 target runner Pod，同 SA 复用 RBAC，仅覆写 TARGET_NAME）：
-
-```bash
-kubectl -n sdp-workflow get deploy runner -o yaml > /tmp/perf-runner-deploy-ref.yaml
-python3 scripts/performance/m4_runner_pods.py    # 节点侧执行；benchmark 后删 pod 回收
-```
+M-4 批次要求每个 environment 属于该流水线的组件且接入可用（kubeconfig / ssh 凭据有效）；
+hub 对每个 environment 各起一个 run，由 exec Job 直接下发，无需额外备料。
 
 认证与端点取自根 `config.yaml` api 段（密码 `${VAR}` 经 `.env` 注入，与用例同源）。
 
@@ -58,10 +52,12 @@ M-x 是 PERFORMANCE-100X 的原始度量项；T-x 是 hub issue #39 重新评估
 kubectl port-forward -n sdp-workflow svc/hub 18443:8080 &
 SDP_API_BASE_URL=https://127.0.0.1:18443/api/v1 \
     .venv/bin/python scripts/performance/t_metrics.py \
-    --pipeline-id <uuid> [--runs 100] [--concurrency 5] [--target-namespace perf-smoke] \
+    --pipeline-id <uuid> --environment-id <uuid> [--runs 100] [--concurrency 5] \
     [--mode t1|t5|both] [--output tmp/evidence/performance]
 ```
 
+`--environment-id` 是性能 run 发往的环境（run 的 namespace 取自该环境行，
+请求不能覆盖）；`--pipeline-id` 的流水线须属于同一组件。
 - **T-1 触发 → executor 领取**：`dispatch_jobs.claimed_at - created_at`，两列都由
   postgres `now()` 写入，差值不离开 DB 时钟。**不要**用 `updated_at`（含整个 Job 执行
   时间，早期量出 P50 10.9s）或 hub 日志时间戳配对（容器时钟偏差量出负值）。

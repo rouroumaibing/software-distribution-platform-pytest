@@ -87,7 +87,7 @@ def artifact_run(
     hub = artifact_hub_client
     # GET /components 全局列表不存在（真源：console 也走 /services/:id/components）；
     # GET /orgs 是 L1 管理端点（普通身份 401）。组件锚点全链自建（与 rollout
-    # 套件 _build_release_tree 同型）：org → service-tree → service → component。
+    # 套件 _build_release_tree 同型）：org → service-group → service → component。
     org = hub.create(
         "/orgs",
         {
@@ -96,12 +96,15 @@ def artifact_run(
         },
     )
     assert org.get("id"), f"S5 org create returned no data.id: {org}"
-    tree = hub.get(f"/orgs/{org['id']}/service-tree")
-    assert tree.get("id"), f"S5 org service-tree returned no data.id: {tree}"
+    grp = hub.create(
+        "/service-groups",
+        {"name": "E2E制品落盘服务群", "orgId": org["id"]},
+    )
+    assert grp.get("id"), f"S5 service-group create returned no data.id: {grp}"
     svc = hub.create(
         "/services",
         {
-            "serviceTreeId": tree["id"],
+            "serviceGroupId": grp["id"],
             "key": f"e2e-s5-svc-{uuid.uuid4().hex[:8]}",
             "name": "E2E制品落盘服务",
         },
@@ -119,6 +122,26 @@ def artifact_run(
     )
     assert comp.get("id"), f"S5 component create returned no data.id: {comp}"
     comp_id = comp["id"]
+    # 触发 run 须指定环境；凭据复用部署脚本注册的 kind-local-kubeconfig。
+    creds = hub.get("/credentials", params={"page": 1, "pageSize": 100})
+    kube_cred = next(
+        (c for c in creds.get("items") or [] if c.get("type") == "kubeconfig"), None
+    )
+    if kube_cred is None:
+        pytest.skip("S5 needs >=1 kubeconfig credential to trigger a run")
+    env = hub.create(
+        "/environments",
+        {
+            "componentId": comp_id,
+            "key": f"e2e-s5-env-{uuid.uuid4().hex[:8]}",
+            "name": "E2E制品落盘环境",
+            "type": "test",
+            "access": "kubeconfig",
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": kube_cred["id"]},
+            "namespace": "e2e-s5",
+        },
+    )
+    assert env.get("id"), f"S5 environment create returned no data.id: {env}"
 
     pipe = hub.create(
         "/pipelines",
@@ -152,7 +175,9 @@ def artifact_run(
             },
         )
         assert task.get("id"), f"S5 task create returned no data.id: {task}"
-        page = hub.create(f"/pipelines/{pipe['id']}/runs", {})
+        page = hub.create(
+            f"/pipelines/{pipe['id']}/runs", {"environmentId": env["id"]}
+        )
         runs = page if isinstance(page, list) else (page or [])
         assert runs, "S5 trigger returned empty run list"
         run_id = runs[0]["id"]
@@ -198,6 +223,10 @@ def artifact_run(
         except RuntimeError as exc:
             print(f"[cleanup] S5 pipeline delete tolerated failure: {exc}")
         try:
+            hub.delete(f"/environments/{env['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 environment delete tolerated failure: {exc}")
+        try:
             hub.delete(f"/components/{comp_id}")
         except RuntimeError as exc:
             print(f"[cleanup] S5 component delete tolerated failure: {exc}")
@@ -205,6 +234,10 @@ def artifact_run(
             hub.delete(f"/services/{svc['id']}")
         except RuntimeError as exc:
             print(f"[cleanup] S5 service delete tolerated failure: {exc}")
+        try:
+            hub.delete(f"/service-groups/{grp['id']}")
+        except RuntimeError as exc:
+            print(f"[cleanup] S5 service-group delete tolerated failure: {exc}")
         try:
             hub.delete(f"/orgs/{org['id']}")
         except RuntimeError as exc:

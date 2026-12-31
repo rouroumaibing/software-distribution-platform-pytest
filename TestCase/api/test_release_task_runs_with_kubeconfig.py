@@ -24,13 +24,17 @@ from common.clients import HubClient
 TERMINAL_RUN_PHASES = {"Succeeded", "Failed", "Cancelled"}
 RUN_TERMINAL_TIMEOUT = 240
 RUN_POLL_INTERVAL = 3
-# task Jobs land in the target cluster's `default` namespace (the platform
-# owns no namespace there); the manifest below is applied into the same one.
-TARGET_NAMESPACE = "default"
+# task Jobs land in the environment's namespace (the run namespace comes from
+# the environment row). The cluster-side checks read the namespace off the
+# environment fixture so they inspect the namespace the Job actually ran in.
 
 
-def _trigger_and_wait(hub_client: HubClient, pipeline_id: str) -> tuple[str, str]:
-    page = hub_client.create(f"/pipelines/{pipeline_id}/runs", {})
+def _trigger_and_wait(
+    hub_client: HubClient, pipeline_id: str, environment_id: str
+) -> tuple[str, str]:
+    page = hub_client.create(
+        f"/pipelines/{pipeline_id}/runs", {"environmentId": environment_id}
+    )
     runs = page if isinstance(page, list) else (page or [])
     assert runs, "trigger returned empty run list"
     run_id = runs[0]["id"]
@@ -107,9 +111,13 @@ def _names(kind: str, namespace: str) -> list[str] | None:
 
 @pytest.mark.mutating
 def test_release_task_runs_without_any_preset_rbac(
-    hub_client: HubClient, release_pipeline: dict[str, Any]
+    hub_client: HubClient,
+    release_pipeline: dict[str, Any],
+    e2e_environment: dict[str, Any],
 ) -> None:
-    run_id, phase = _trigger_and_wait(hub_client, release_pipeline["pipeline"]["id"])
+    run_id, phase = _trigger_and_wait(
+        hub_client, release_pipeline["pipeline"]["id"], e2e_environment["id"]
+    )
     message = hub_client.get(f"/runs/{run_id}").get("message")
     assert phase == "Succeeded", (
         f"run {run_id} must reach Succeeded with the kubeconfig identity alone, "
@@ -126,17 +134,18 @@ def test_release_task_runs_without_any_preset_rbac(
     # make that result mean "no preset authorization was needed". Both need
     # the local kind cluster — on any other environment they are skipped,
     # and the test then only proves the run phase.
-    cms = _names("configmap", TARGET_NAMESPACE)
+    ns = e2e_environment["namespace"]
+    cms = _names("configmap", ns)
     if cms is None:
         pytest.skip("cluster-side verification needs the local kind cluster")
     applied = [n for n in cms if n.startswith("sdp-release-smoke-")]
     assert applied, (
         "the Release task must have applied the ConfigMap through the kubeconfig "
-        f"identity; no sdp-release-smoke-* ConfigMap in {TARGET_NAMESPACE!r}"
+        f"identity; no sdp-release-smoke-* ConfigMap in {ns!r}"
     )
 
     for kind, allowed in (("serviceaccount", {"default"}), ("role", set()), ("rolebinding", set())):
-        found = set(_names(kind, TARGET_NAMESPACE) or [])
+        found = set(_names(kind, ns) or [])
         extra = found - allowed
         assert not extra, (
             f"the platform must not create {kind} objects in the target namespace; "
@@ -144,5 +153,5 @@ def test_release_task_runs_without_any_preset_rbac(
         )
     # No task-owned object may outlive the task: the kubeconfig Secret holds a
     # credential and is garbage-collected with its Job.
-    leftovers = [n for n in (_names("secret", TARGET_NAMESPACE) or []) if n.startswith("sdp-kubeconfig-")]
+    leftovers = [n for n in (_names("secret", ns) or []) if n.startswith("sdp-kubeconfig-")]
     assert not leftovers, f"kubeconfig Secrets left in the target namespace: {leftovers}"

@@ -3,7 +3,7 @@
 Scenario truth source: ``env/test/e2e-smoke.sh`` (cloud PASS=15 live trace,
 records in docs ``plans/DONE.md``).
 
-Structure: the module-scoped resource-tree fixture chain (org -> service-tree
+Structure: the module-scoped resource-tree fixture chain (org -> service group
 -> service -> component -> environment -> pipeline -> stage -> task, self-made
 unique data, reverse teardown) lives in ``TestCase/api/conftest.py`` — shared
 verbatim with the business cascade cases. The tree is the **shared
@@ -36,18 +36,29 @@ TERMINAL_PHASES = ("Succeeded", "Failed", "Cancelled")
 
 
 def test_org_pages_list_detail_and_service_tree_navigation(
-    hub_client: HubClient, e2e_org: dict, e2e_service_tree: dict
+    hub_client: HubClient, e2e_org: dict, e2e_service_group: dict
 ) -> None:
-    """组织页 + 服务树页导航契约：分页列表 items / 详情 / org→service-tree→tree services。"""
+    """组织页 + 服务树页导航契约：分页列表 items / 详情 / org→service-group→group services。"""
     page = hub_client.get("/orgs", params={"page": 1, "pageSize": 100})
     assert isinstance(page.get("items"), list), "GET /orgs data.items not a list"
     detail = hub_client.get(f"/orgs/{e2e_org['id']}")
     assert detail.get("id") == e2e_org["id"], "org detail id mismatch"
-    tree_services = hub_client.get(
-        f"/service-trees/{e2e_service_tree['id']}/services",
+    # GET /service-groups 返回裸数组（common.OK），按 orgId 过滤
+    groups_by_org = hub_client.get(
+        "/service-groups",
+        params={"orgId": e2e_org["id"], "page": 1, "pageSize": 100},
+    )
+    assert isinstance(groups_by_org, list), "GET /service-groups data is not a list"
+    group_ids = {g.get("id") for g in groups_by_org}
+    assert e2e_service_group["id"] in group_ids, (
+        f"created service group {e2e_service_group['id']} not listed under org filter"
+    )
+    # 子服务列表是分页形态（common.OKPaged）
+    group_services = hub_client.get(
+        f"/service-groups/{e2e_service_group['id']}/services",
         params={"page": 1, "pageSize": 100},
     )
-    assert isinstance(tree_services.get("items"), list), "tree services items not a list"
+    assert isinstance(group_services.get("items"), list), "group services items not a list"
 
 
 def test_service_and_component_pages_detail_and_children(
@@ -62,10 +73,10 @@ def test_service_and_component_pages_detail_and_children(
     assert isinstance(children.get("items"), list), "service components items not a list"
 
 
-def test_environment_page_binds_online_target_and_persists(
+def test_environment_page_binds_kube_cred_and_persists(
     hub_client: HubClient, e2e_component: dict, e2e_environment: dict
 ) -> None:
-    """环境页契约：component environments 列表含刚创建并绑定 target 的环境。"""
+    """环境页契约：component environments 列表含刚创建并绑定 kubeconfig 凭据的环境。"""
     page = hub_client.get(
         f"/components/{e2e_component['id']}/environments",
         params={"page": 1, "pageSize": 100},

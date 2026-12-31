@@ -53,10 +53,10 @@ def admin_env_key() -> str:
 def admin_env(
     hub_client: HubClient,
     e2e_component: dict,
-    e2e_online_target_id: str,
+    e2e_kube_cred_id: str,
     admin_env_key: str,
 ) -> Iterator[dict[str, Any]]:
-    """组件管理用例专用的环境（复用共享链的 component 与 target）。"""
+    """组件管理用例专用的环境（复用共享链的 component 与 kubeconfig 凭据）。"""
     env = hub_client.create(
         "/environments",
         {
@@ -65,7 +65,7 @@ def admin_env(
             "name": "组件管理契约环境",
             "type": "test",
             "access": "kubeconfig",
-            "targetId": e2e_online_target_id,
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
             "namespace": "biz-admin",
         },
     )
@@ -181,12 +181,12 @@ def autotest_user(
 
 
 @pytest.mark.mutating
-def test_env_crud_binds_target_and_env_type(
+def test_env_crud_binds_kube_cred_and_env_type(
     hub_client: HubClient,
     e2e_component: dict,
-    e2e_online_target_id: str,
+    e2e_kube_cred_id: str,
 ) -> None:
-    """环境 CRUD：创建绑定 target -> 列表命中 -> 详情回显 -> 更新落盘 -> 删除后 404。"""
+    """环境 CRUD：创建绑定 kubeconfig 凭据 -> 列表命中 -> 详情回显 -> 更新落盘 -> 删除后 404。"""
     env = hub_client.create(
         "/environments",
         {
@@ -195,7 +195,7 @@ def test_env_crud_binds_target_and_env_type(
             "name": "环境CRUD契约环境",
             "type": "test",
             "access": "kubeconfig",
-            "targetId": e2e_online_target_id,
+            "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
             "namespace": "biz-admin-crud",
         },
     )
@@ -217,8 +217,9 @@ def test_env_crud_binds_target_and_env_type(
             f"env detail type={detail.get('type')!r} != created 'test' "
             f"(keys: {sorted(detail.keys())})"
         )
-        assert detail.get("targetId") == e2e_online_target_id, (
-            f"env detail targetId={detail.get('targetId')!r} != bound target"
+        assert (detail.get("accessConfig") or {}).get("kubeCredRef") == e2e_kube_cred_id, (
+            f"env detail accessConfig.kubeCredRef="
+            f"{(detail.get('accessConfig') or {}).get('kubeCredRef')!r} != bound credential"
         )
         updated = hub_client.update(
             f"/environments/{env_id}",
@@ -228,7 +229,7 @@ def test_env_crud_binds_target_and_env_type(
                 "name": "环境CRUD契约环境-v2",
                 "type": "test",
                 "access": "kubeconfig",
-                "targetId": e2e_online_target_id,
+                "accessConfig": {"kubeSource": "ref", "kubeCredRef": e2e_kube_cred_id},
                 "namespace": "biz-admin-crud",
             },
         )
@@ -426,7 +427,7 @@ def test_component_access_denied_for_unbound_user(
 def test_approval_decision_gate_and_self_review_allowed(
     hub_client: HubClient,
     e2e_component: dict,
-    e2e_online_target_id: str,
+    e2e_environment: dict,
     autotest_user: dict[str, Any],
 ) -> None:
     """审批门 + 自审放行（§4.4 反转语义）：
@@ -466,7 +467,9 @@ def test_approval_decision_gate_and_self_review_allowed(
         )
         assert task.get("id"), f"approval task create returned no data.id: {task}"
 
-        page = hub_client.create(f"/pipelines/{pipe['id']}/runs", {})
+        page = hub_client.create(
+            f"/pipelines/{pipe['id']}/runs", {"environmentId": e2e_environment["id"]}
+        )
         runs = page if isinstance(page, list) else (page or [])
         assert runs, "approval trigger returned empty run list"
         run_id = runs[0].get("id")
